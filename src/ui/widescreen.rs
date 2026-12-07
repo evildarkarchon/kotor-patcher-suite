@@ -1,0 +1,404 @@
+//! Widescreen & Edge-Anchored HUD view.
+
+use crate::display::{self, Mode};
+use crate::hud;
+use crate::patch;
+use crate::ui::theme;
+use crate::ui::{PreviewMode, SuiteApp};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+
+pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
+    // --- Card 1: Display Configuration ---
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::section_header(
+                    ui,
+                    "Display & Resolution",
+                    Some("Pick any 32-bit mode your monitor offers. The 3D camera natively uses Hor+ widescreen."),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if let Some((dw, dh, dhz)) = app.desktop {
+                    theme::pill(ui, &format!("Desktop: {dw}×{dh} @ {dhz} Hz"), theme::CYAN);
+                }
+            });
+        });
+
+        // Filter bar + refresh / fullscreen controls
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut app.only_wide, true, "Widescreen (16:9 / 16:10 / Ultrawide)");
+            ui.selectable_value(&mut app.only_wide, false, "All Monitor Modes");
+            ui.separator();
+
+            ui.label(RichText::new("Refresh:").color(theme::MUTED));
+            let rates = app.mode(app.selected).map(|m| m.refresh_rates.clone()).unwrap_or_else(|| vec![60]);
+            egui::ComboBox::from_id_salt("ws_hz")
+                .selected_text(format!("{} Hz", app.refresh))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for r in rates {
+                        let label = if r == display::SAFE_HZ {
+                            format!("{r} Hz (recommended)")
+                        } else if r > display::SAFE_HZ {
+                            format!("{r} Hz (may crash)")
+                        } else {
+                            format!("{r} Hz")
+                        };
+                        ui.selectable_value(&mut app.refresh, r, label);
+                    }
+                });
+
+            ui.separator();
+            ui.radio_value(&mut app.fullscreen, true, "Full screen");
+            let windowed_ok = app.windowed_ok();
+            if !windowed_ok {
+                app.fullscreen = true;
+            }
+            ui.add_enabled_ui(windowed_ok, |ui| {
+                ui.radio_value(&mut app.fullscreen, false, "Windowed");
+            })
+            .response
+            .on_disabled_hover_text("KotOR only honors windowed mode when the desktop is strictly larger than the chosen resolution in both dimensions.");
+        });
+
+        ui.add_space(6.0);
+
+        // Filtered resolution chip grid inside a neat bounded scroll box
+        let modes: Vec<Mode> = app
+            .modes
+            .iter()
+            .filter(|m| !app.only_wide || m.is_widescreen())
+            .cloned()
+            .collect();
+
+        theme::sub_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("res_grid").max_height(88.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for m in &modes {
+                        let size = (m.width, m.height);
+                        let is_selected = app.selected == size;
+                        let is_desktop = app.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
+                        let is_native = display::allowed_by_original_game(m.width, m.height);
+
+                        let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
+                        if is_desktop {
+                            label.push_str(" [Native]");
+                        }
+
+                        let text_col = if is_selected {
+                            theme::BG_DEEP
+                        } else if is_native {
+                            theme::MUTED
+                        } else {
+                            theme::TEXT
+                        };
+                        let fill = if is_selected {
+                            theme::GOLD
+                        } else if is_desktop {
+                            theme::CYAN.gamma_multiply(0.14)
+                        } else {
+                            theme::BG_CARD_ALT
+                        };
+                        let stroke = if is_selected {
+                            Stroke::new(1.0, theme::GOLD)
+                        } else if is_desktop {
+                            Stroke::new(1.0, theme::CYAN.gamma_multiply(0.55))
+                        } else {
+                            Stroke::new(1.0, theme::BORDER_SUBTLE)
+                        };
+
+                        let btn = egui::Button::new(RichText::new(label).size(12.5).monospace().color(text_col))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6));
+                        let tip = if is_desktop {
+                            "Matches your current desktop resolution"
+                        } else if is_native {
+                            "Built-in KotOR resolution (uses native game HUD)"
+                        } else {
+                            "Custom resolution (uses edge-anchored generated HUD)"
+                        };
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            app.selected = size;
+                            app.fix_refresh();
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(4.0);
+        if app.refresh > display::SAFE_HZ {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "▲ {} Hz runs KotOR at {} FPS; high refresh rates can cause OpenGL driver crashes.",
+                        app.refresh, app.refresh
+                    ))
+                    .size(12.0)
+                    .color(theme::WARN),
+                );
+                if ui.small_button("Switch to 60 Hz").clicked() {
+                    app.refresh = display::SAFE_HZ;
+                    app.fix_refresh();
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("[Native] Current desktop  ·  Muted chips are built-in KotOR sizes  ·  60 Hz + V-Sync is the most stable frame cap.")
+                    .size(11.5)
+                    .color(theme::MUTED),
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // --- Card 2: Interactive HUD Preview ---
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Interactive HUD Layout Preview").size(15.5).strong().color(theme::GOLD));
+            ui.add_space(10.0);
+            ui.selectable_value(&mut app.preview, PreviewMode::Before, "Original Game");
+            ui.selectable_value(&mut app.preview, PreviewMode::After, "With Suite HUD");
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                theme::pill(ui, "640×480 Menus", theme::MUTED);
+                theme::pill(ui, "Panels", theme::CYAN);
+                theme::pill(ui, "Buttons", theme::GOLD);
+            });
+        });
+        ui.add_space(4.0);
+        draw_hud_preview(app, ui, Vec2::new(ui.available_width(), 248.0));
+    });
+
+    ui.add_space(10.0);
+
+    // --- Card 3: Widescreen Patches & Apply Bar ---
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Widescreen & HUD Binary Patches").size(15.0).strong().color(theme::GOLD));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hud_txt = match &app.hud_installed_for {
+                    Some(sz) => format!("Override HUD: {sz}"),
+                    None => "Override HUD: none".into(),
+                };
+                let hud_col = if app.hud_installed_for.is_some() { theme::OK } else { theme::MUTED };
+                theme::pill(ui, &hud_txt, hud_col);
+            });
+        });
+        ui.add_space(4.0);
+
+        let mut pending_toggle: Option<(patch::PatchId, bool)> = None;
+        if let Some(Ok(r)) = &app.report {
+            ui.columns(3, |cols| {
+                for (i, &id) in patch::WIDESCREEN_PATCH_IDS.iter().enumerate() {
+                    let def = patch::definition(id);
+                    let st = r.state(id);
+                    let mut on = st.is_applied();
+                    cols[i].vertical(|ui| {
+                        theme::sub_card().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let resp = ui
+                                    .add_enabled(st.is_modifiable(), egui::Checkbox::new(&mut on, RichText::new(def.short_name).strong()))
+                                    .on_hover_text(format!("{}\n\nAddresses: {}", def.explanation, def.addresses()));
+                                if resp.changed() {
+                                    pending_toggle = Some((id, on));
+                                }
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    theme::pill(ui, st.label(), theme::state_color(st));
+                                });
+                            });
+                            theme::code_pill(ui, &def.addresses());
+                        });
+                    });
+                }
+            });
+        } else {
+            ui.label(RichText::new("Select a valid KotOR folder above to inspect and toggle widescreen patches.").color(theme::MUTED));
+        }
+        if let Some((id, on)) = pending_toggle {
+            app.toggle_single_patch(id, on);
+        }
+
+        ui.add_space(10.0);
+        let can_apply = matches!(&app.report, Some(Ok(r)) if r.all_widescreen_recognised());
+        let (w, h) = app.selected;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(can_apply, theme::primary_button(&format!("Apply Widescreen ({w}×{h})"), 220.0))
+                .on_hover_text("Patches swkotor.exe widescreen sites, generates edge-anchored HUD files in Override/, and updates swkotor.ini.")
+                .clicked()
+            {
+                app.apply_widescreen_workflow(false);
+            }
+            if ui
+                .add_enabled(can_apply, theme::secondary_button("Restore Widescreen Only", 180.0))
+                .clicked()
+            {
+                app.activity_notes.clear();
+                app.activity_notes.push(crate::ui::note(patch::apply_widescreen(&app.exe_path(), false)));
+                let _ = hud::remove_ours(&app.game_root().join("Override"));
+                app.refresh_game();
+            }
+        });
+    });
+}
+
+fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
+    let (w, h) = app.selected;
+    let preview = app.preview;
+    let rects: Result<Vec<(String, [i32; 4])>, String> = match preview {
+        PreviewMode::Before => app
+            .base_rects
+            .clone()
+            .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into())),
+        PreviewMode::After => {
+            if hud::has_builtin_hud(w, h) {
+                app.base_rects
+                    .clone()
+                    .map(|r| r.map(|v| scale_rects(v, w, h)))
+                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
+            } else {
+                app.fitted_rects()
+                    .cloned()
+                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
+            }
+        }
+    };
+
+    let shown = match preview {
+        PreviewMode::Before if !display::allowed_by_original_game(w, h) => (800, 600),
+        _ => (w, h),
+    };
+
+    let aspect = shown.0 as f32 / shown.1 as f32;
+    let caption_h = 26.0;
+    let avail_h = (max.y - caption_h).max(160.0);
+    let mut size = Vec2::new(max.x, max.x / aspect);
+    if size.y > avail_h {
+        size = Vec2::new(avail_h * aspect, avail_h);
+    }
+
+    let (outer, resp) = ui.allocate_exact_size(Vec2::new(max.x, size.y + caption_h), egui::Sense::hover());
+    let screen = Rect::from_min_size(Pos2::new(outer.center().x - size.x / 2.0, outer.min.y), size);
+    let p = ui.painter_at(outer);
+    let k = size.x / shown.0 as f32;
+    let to = |r: [i32; 4]| {
+        Rect::from_min_size(
+            screen.min + Vec2::new(r[0] as f32 * k, r[1] as f32 * k),
+            Vec2::new(r[2] as f32 * k, r[3] as f32 * k),
+        )
+    };
+
+    // Subtle viewport background gradient
+    let top = Color32::from_rgb(0x13, 0x22, 0x3B);
+    let bottom = Color32::from_rgb(0x2D, 0x23, 0x20);
+    let bands = 24;
+    for i in 0..bands {
+        let t0 = i as f32 / bands as f32;
+        let t1 = (i + 1) as f32 / bands as f32;
+        let band = Rect::from_min_max(
+            Pos2::new(screen.min.x, screen.min.y + screen.height() * t0),
+            Pos2::new(screen.max.x, screen.min.y + screen.height() * t1 + 1.0),
+        );
+        p.rect_filled(band, CornerRadius::ZERO, lerp(top, bottom, t0));
+    }
+    p.rect_stroke(screen, CornerRadius::same(3), Stroke::new(1.8, theme::GOLD.gamma_multiply(0.85)), StrokeKind::Outside);
+
+    // Centered 640x480 menu area
+    let menu = to([(shown.0 as i32 - 640) / 2, (shown.1 as i32 - 480) / 2, 640, 480]);
+    p.rect_stroke(menu, CornerRadius::same(4), Stroke::new(1.0, Color32::from_white_alpha(65)), StrokeKind::Inside);
+    p.text(
+        menu.center_bottom() - Vec2::new(0.0, 6.0),
+        egui::Align2::CENTER_BOTTOM,
+        "640×480 centered menus",
+        egui::FontId::proportional(11.5),
+        Color32::from_white_alpha(110),
+    );
+
+    let pointer = resp.hover_pos();
+    let mut hovered_info: Option<String> = None;
+
+    match rects {
+        Ok(list) => {
+            for (tag, r) in &list {
+                if tag.contains("ARROW_MARGIN") || tag.contains("CMBTMSG") || tag.contains("CMBTMODE") || tag == "LBL_MAP" {
+                    continue;
+                }
+                let rr = to(*r);
+                let is_hovered = pointer.is_some_and(|pos| rr.contains(pos));
+                if is_hovered {
+                    hovered_info = Some(format!("{tag}  [{}, {}  {}×{} px]", r[0], r[1], r[2], r[3]));
+                }
+                let base_col = if tag.starts_with("BTN") || tag.starts_with("TB_") {
+                    theme::GOLD
+                } else {
+                    theme::CYAN
+                };
+                p.rect_filled(rr, CornerRadius::same(2), base_col.gamma_multiply(if is_hovered { 0.55 } else { 0.24 }));
+                p.rect_stroke(
+                    rr,
+                    CornerRadius::same(2),
+                    Stroke::new(if is_hovered { 1.8 } else { 1.0 }, base_col.gamma_multiply(0.95)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        Err(e) => {
+            p.text(screen.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.5), theme::MUTED);
+        }
+    }
+
+    let caption = if let Some(info) = hovered_info {
+        info
+    } else {
+        match preview {
+            PreviewMode::Before if !display::allowed_by_original_game(w, h) => {
+                format!("Original game rejects {w}×{h} and falls back to 800×600")
+            }
+            PreviewMode::Before => format!("Original game at {w}×{h}"),
+            PreviewMode::After if hud::has_builtin_hud(w, h) => format!("{w}×{h} — native built-in HUD"),
+            PreviewMode::After => format!(
+                "{w}×{h} ({}) — edge-anchored HUD (hover any element to inspect coordinates)",
+                display::aspect_name(w, h)
+            ),
+        }
+    };
+    p.text(
+        screen.center_bottom() + Vec2::new(0.0, 7.0),
+        egui::Align2::CENTER_TOP,
+        caption,
+        egui::FontId::proportional(12.5),
+        theme::TEXT,
+    );
+}
+
+fn scale_rects(v: Vec<(String, [i32; 4])>, w: u32, h: u32) -> Vec<(String, [i32; 4])> {
+    let sx = w as f32 / 800.0;
+    let sy = h as f32 / 600.0;
+    v.into_iter()
+        .map(|(t, r)| {
+            (
+                t,
+                [
+                    (r[0] as f32 * sx) as i32,
+                    (r[1] as f32 * sy) as i32,
+                    (r[2] as f32 * sx.min(sy)) as i32,
+                    (r[3] as f32 * sx.min(sy)) as i32,
+                ],
+            )
+        })
+        .collect()
+}
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
