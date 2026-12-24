@@ -105,21 +105,10 @@ impl PatchId {
     ];
 
     /// Returns static, zero-allocation metadata for this **Patch** from the `OnceLock` catalog.
-    pub fn meta(self) -> &'static PatchMeta {
-        &catalog::entry(self).meta
+    pub fn meta(&self) -> &'static PatchMeta {
+        &catalog::entry(*self).meta
     }
 }
-
-/// Temporary compatibility group slices (migrated to `PatchId::*` in #8).
-pub const ALL_PATCH_IDS: &[PatchId] = PatchId::ALL;
-pub const WIDESCREEN_PATCH_IDS: &[PatchId] = PatchId::WIDESCREEN;
-pub const PAZAAK_PATCH_IDS: &[PatchId] = PatchId::PAZAAK;
-pub const STABILITY_PATCH_IDS: &[PatchId] = PatchId::STABILITY;
-
-const EXPERIMENT_PATCH_IDS: &[PatchId] = &[
-    PatchId::ReleaseHeldKeys,
-    PatchId::MoviesKeepScreen,
-];
 
 /// Static zero-allocation metadata for one binary **Patch**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,114 +121,48 @@ pub struct PatchMeta {
     pub experimental: bool,
     pub explanation: &'static str,
     pub addresses: &'static str,
-    #[allow(dead_code)] // Consumed by UI callers in #8
     pub hook_addresses: &'static str,
     pub cave_addresses: Option<&'static str>,
-}
-
-/// Temporary compatibility site descriptor for `definition()`; removed in #8.
-#[derive(Clone, Debug)]
-pub struct Site {
-    pub virtual_address: u32,
-    #[cfg(test)]
-    pub file_offset: usize,
-}
-
-/// Temporary compatibility view for `definition()`; removed in #8.
-#[derive(Clone, Debug)]
-pub struct PatchDef {
-    #[allow(dead_code)]
-    pub id: PatchId,
-    pub slug: &'static str,
-    pub name: &'static str,
-    pub short_name: &'static str,
-    pub category: PatchCategory,
-    pub experimental: bool,
-    pub explanation: &'static str,
-    pub sites: Vec<Site>,
-    addresses_str: &'static str,
-    cave_addresses_str: &'static str,
-}
-
-impl PatchDef {
-    /// Formatted list of virtual addresses touched by this patch.
-    pub fn addresses(&self) -> &'static str {
-        self.addresses_str
-    }
-
-    /// Formatted list of cave virtual addresses (empty if no caves are used).
-    pub fn cave_addresses(&self) -> &'static str {
-        self.cave_addresses_str
-    }
-}
-
-/// Temporary compatibility lookup backed by the `OnceLock` catalog (never re-assembles x86 caves);
-/// removed in #8 in favor of [`PatchId::meta`].
-pub fn definition(id: PatchId) -> PatchDef {
-    let entry = catalog::entry(id);
-    let meta = &entry.meta;
-    let sites = entry
-        .sites
-        .iter()
-        .map(|s| Site {
-            virtual_address: s.virtual_address,
-            #[cfg(test)]
-            file_offset: (s.virtual_address - catalog::IMAGE_BASE) as usize,
-        })
-        .collect();
-    PatchDef {
-        id: meta.id,
-        slug: meta.slug,
-        name: meta.name,
-        short_name: meta.short_name,
-        category: meta.category,
-        experimental: meta.experimental,
-        explanation: meta.explanation,
-        sites,
-        addresses_str: meta.addresses,
-        cave_addresses_str: meta.cave_addresses.unwrap_or(""),
-    }
 }
 
 /// Current byte-level status of a **Patch** in `swkotor.exe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchState {
-    Original,
-    Patched,
+    Stock,
+    Applied,
     /// Installed by an earlier version or standalone script; can be cleanly upgraded or reverted.
     Legacy,
-    /// Some sites original, some patched (e.g. interrupted edit); still safe to finish or undo.
+    /// Some sites stock, some applied (e.g. interrupted edit); still safe to finish or undo.
     Partial,
     /// Unexpected bytes at one or more sites (different build or conflicting mod). Never modified.
-    Unknown,
+    Conflict,
 }
 
 impl PatchState {
     pub fn is_applied(self) -> bool {
-        matches!(self, Self::Patched | Self::Legacy)
+        matches!(self, Self::Applied | Self::Legacy)
     }
 
     pub fn is_modifiable(self) -> bool {
-        !matches!(self, Self::Unknown)
+        !matches!(self, Self::Conflict)
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Original => "Stock",
-            Self::Patched => "Applied",
+            Self::Stock => "Stock",
+            Self::Applied => "Applied",
             Self::Legacy => "Legacy",
             Self::Partial => "Partial",
-            Self::Unknown => "Conflict",
+            Self::Conflict => "Conflict",
         }
     }
 }
 
-/// Complete inspection report for `swkotor.exe`.
+/// Pure in-memory inspection report for `swkotor.exe`.
 #[derive(Clone, Debug)]
 pub struct ExeReport {
     pub sha256: String,
     pub states: Vec<(PatchId, PatchState)>,
-    pub backup_path: Option<PathBuf>,
     pub checksum_valid: bool,
 }
 
@@ -253,7 +176,7 @@ impl ExeReport {
             .iter()
             .find(|(k, _)| *k == id)
             .map(|(_, s)| *s)
-            .unwrap_or(PatchState::Unknown)
+            .unwrap_or(PatchState::Conflict)
     }
 
     pub fn category_recognised(&self, ids: &[PatchId]) -> bool {
@@ -276,13 +199,9 @@ impl ExeReport {
         self.applied_count(PatchId::ALL)
     }
 
-    pub fn any_legacy(&self) -> bool {
-        self.states.iter().any(|(_, s)| *s == PatchState::Legacy)
-    }
-
     #[cfg(test)]
-    pub fn all_original(&self) -> bool {
-        self.states.iter().all(|(_, s)| *s == PatchState::Original)
+    pub fn all_stock(&self) -> bool {
+        self.states.iter().all(|(_, s)| *s == PatchState::Stock)
     }
 }
 
@@ -319,7 +238,6 @@ impl ExeImage {
         ExeReport {
             sha256,
             states,
-            backup_path: None,
             checksum_valid: self.checksum_valid(),
         }
     }
@@ -340,7 +258,7 @@ impl ExeImage {
         let removable: Vec<PatchId> = PatchId::ALL
             .iter()
             .copied()
-            .filter(|&id| matches!(self.state(id), PatchState::Patched | PatchState::Legacy | PatchState::Partial))
+            .filter(|&id| matches!(self.state(id), PatchState::Applied | PatchState::Legacy | PatchState::Partial))
             .collect();
         self.restore(&removable)
     }
@@ -368,7 +286,7 @@ impl ExeImage {
             let entry = catalog::entry(id);
             let current_pe = staged.as_ref().unwrap_or(&self.pe);
             let st = state_in(current_pe, id);
-            if st == PatchState::Unknown {
+            if st == PatchState::Conflict {
                 let verb = if enable { "applied" } else { "reverted" };
                 if id == PatchId::ReleaseHeldKeys && is_legacy_python_reseed(current_pe) {
                     return Err(format!(
@@ -381,10 +299,10 @@ impl ExeImage {
                     entry.meta.name, entry.meta.addresses
                 ));
             }
-            if enable && st == PatchState::Patched {
+            if enable && st == PatchState::Applied {
                 continue;
             }
-            if !enable && st == PatchState::Original {
+            if !enable && st == PatchState::Stock {
                 continue;
             }
 
@@ -419,6 +337,10 @@ impl ExeImage {
 /// Resolves a CLI slug or category alias (`widescreen`, `pazaak`, `stability`, `experiments`, `all`)
 /// to patch IDs.
 pub fn resolve_selector(spec: &str) -> Result<Vec<PatchId>, String> {
+    const EXPERIMENT_PATCH_IDS: &[PatchId] = &[
+        PatchId::ReleaseHeldKeys,
+        PatchId::MoviesKeepScreen,
+    ];
     let mut out = Vec::new();
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.to_ascii_lowercase();
@@ -519,15 +441,15 @@ fn state_in(pe: &PeImage, id: PatchId) -> PatchState {
             Some(found) if found == s.original.as_slice() => originals += 1,
             Some(found) if found == s.patched.as_slice() => patched += 1,
             Some(found) if catalog::is_legacy_site(id, s.virtual_address, found) => legacy += 1,
-            _ => return PatchState::Unknown,
+            _ => return PatchState::Conflict,
         }
     }
     if patched + legacy == 0 {
-        PatchState::Original
+        PatchState::Stock
     } else if originals == 0 && legacy > 0 {
         PatchState::Legacy
     } else if originals == 0 {
-        PatchState::Patched
+        PatchState::Applied
     } else {
         PatchState::Partial
     }
@@ -536,7 +458,7 @@ fn state_in(pe: &PeImage, id: PatchId) -> PatchState {
 // --- Thin Disk Wrappers ---------------------------------------------------------------------------
 
 /// Primary one-time **Stock Backup** path written next to `swkotor.exe`.
-pub fn backup_path(exe: &Path) -> PathBuf {
+fn backup_path(exe: &Path) -> PathBuf {
     exe.with_file_name("swkotor.exe.suite-backup")
 }
 
@@ -559,10 +481,7 @@ pub fn find_backup(exe: &Path) -> Option<PathBuf> {
 /// images.
 pub fn inspect(exe: &Path) -> Result<ExeReport, String> {
     let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
-    let image = ExeImage::from_bytes(bytes)?;
-    let mut report = image.inspect();
-    report.backup_path = find_backup(exe);
-    Ok(report)
+    Ok(ExeImage::from_bytes(bytes)?.inspect())
 }
 
 /// Pre-validated in-memory executable patch transaction ready to commit to disk.
@@ -577,7 +496,7 @@ pub fn plan_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<PatchPl
     let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
     let mut image = ExeImage::from_bytes(bytes)?;
 
-    let all_stock = PatchId::ALL.iter().all(|&id| image.state(id) == PatchState::Original);
+    let all_stock = PatchId::ALL.iter().all(|&id| image.state(id) == PatchState::Stock);
     let changed = if enable { image.apply(ids)? } else { image.restore(ids)? };
 
     if changed.is_empty() {
@@ -681,6 +600,20 @@ pub(crate) mod tests {
         path
     }
 
+    /// Overwrites the first site of `id` in `exe` with `0x90` NOPs via PE section translation so
+    /// `GameInstall` integration tests can induce a `Conflict` without coupling to raw site offsets.
+    pub(crate) fn corrupt_patch_site(exe: &Path, id: PatchId) {
+        let bytes = fs::read(exe).unwrap();
+        let mut pe = PeImage::parse(bytes).unwrap();
+        let site = &catalog::entry(id).sites[0];
+        let off = pe
+            .va_to_file_offset(site.virtual_address, site.original.len())
+            .expect("patch site must map into PE image");
+        pe.data[off..off + site.original.len()].fill(0x90);
+        assert_eq!(state_in(&pe, id), PatchState::Conflict);
+        fs::write(exe, &pe.data).unwrap();
+    }
+
     #[test]
     fn from_bytes_fails_fast_on_invalid_truncated_overflowing_and_non_x86_buffers() {
         // Empty / non-MZ
@@ -717,9 +650,8 @@ pub(crate) mod tests {
         let mut img = ExeImage::from_bytes(stock.clone()).unwrap();
 
         let initial = img.inspect();
-        assert!(initial.all_original());
+        assert!(initial.all_stock());
         assert!(initial.checksum_valid);
-        assert!(initial.backup_path.is_none());
         assert_eq!(initial.sha256.len(), 64);
 
         let applied = img.apply(PatchId::ALL).unwrap();
@@ -736,7 +668,7 @@ pub(crate) mod tests {
         // Full Undo returns byte-identical stock image including PE checksum
         let restored = img.restore_all().unwrap();
         assert_eq!(restored, PatchId::ALL);
-        assert!(img.inspect().all_original());
+        assert!(img.inspect().all_stock());
         assert!(img.checksum_valid());
         assert_eq!(img.into_bytes(), stock);
     }
@@ -749,7 +681,7 @@ pub(crate) mod tests {
         let stock = synthetic_stock_pe_with_layout(0x1000, 0x5000);
         let mut img = ExeImage::from_bytes(stock.clone()).unwrap();
 
-        assert!(img.inspect().all_original());
+        assert!(img.inspect().all_stock());
         let applied = img.apply(PatchId::ALL).unwrap();
         assert_eq!(applied.len(), PatchId::ALL.len());
         assert!(img.checksum_valid());
@@ -868,20 +800,20 @@ pub(crate) mod tests {
             // Single-batch apply relocates legacy reseed-shuffle and applies release-held-keys
             let mut img = ExeImage::from_bytes(legacy_bytes.clone()).unwrap();
             assert_eq!(img.state(PatchId::PazaakReseedShuffle), PatchState::Legacy);
-            assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Unknown);
+            assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Conflict);
 
             let changed = img.apply(&order).unwrap();
             assert_eq!(changed, vec![PatchId::PazaakReseedShuffle, PatchId::ReleaseHeldKeys]);
-            assert_eq!(img.state(PatchId::PazaakReseedShuffle), PatchState::Patched);
-            assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Patched);
+            assert_eq!(img.state(PatchId::PazaakReseedShuffle), PatchState::Applied);
+            assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Applied);
             assert!(img.checksum_valid());
 
             // Single-batch restore from the legacy state clears 0x73CF00 without aborting on release-held-keys
             let mut img_restore = ExeImage::from_bytes(legacy_bytes.clone()).unwrap();
             let restored = img_restore.restore(&order).unwrap();
             assert_eq!(restored, vec![PatchId::PazaakReseedShuffle]);
-            assert_eq!(img_restore.state(PatchId::PazaakReseedShuffle), PatchState::Original);
-            assert_eq!(img_restore.state(PatchId::ReleaseHeldKeys), PatchState::Original);
+            assert_eq!(img_restore.state(PatchId::PazaakReseedShuffle), PatchState::Stock);
+            assert_eq!(img_restore.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
             assert!(img_restore.checksum_valid());
             assert_eq!(img_restore.into_bytes(), stock);
         }
@@ -936,14 +868,14 @@ pub(crate) mod tests {
         let mut img_up = ExeImage::from_bytes(legacy.clone()).unwrap();
         assert_eq!(img_up.state(PatchId::ReleaseHeldKeys), PatchState::Legacy);
         assert_eq!(img_up.state(PatchId::MoviesKeepScreen), PatchState::Legacy);
-        assert!(img_up.inspect().any_legacy());
+        assert!(img_up.inspect().states.iter().any(|(_, s)| *s == PatchState::Legacy));
 
         let upgraded = img_up
             .apply(&[PatchId::ReleaseHeldKeys, PatchId::MoviesKeepScreen])
             .unwrap();
         assert_eq!(upgraded, vec![PatchId::ReleaseHeldKeys, PatchId::MoviesKeepScreen]);
-        assert_eq!(img_up.state(PatchId::ReleaseHeldKeys), PatchState::Patched);
-        assert_eq!(img_up.state(PatchId::MoviesKeepScreen), PatchState::Patched);
+        assert_eq!(img_up.state(PatchId::ReleaseHeldKeys), PatchState::Applied);
+        assert_eq!(img_up.state(PatchId::MoviesKeepScreen), PatchState::Applied);
         assert!(img_up.checksum_valid());
 
         // Restore directly from legacy returns byte-identical stock image
@@ -952,8 +884,8 @@ pub(crate) mod tests {
             .restore(&[PatchId::ReleaseHeldKeys, PatchId::MoviesKeepScreen])
             .unwrap();
         assert_eq!(restored, vec![PatchId::ReleaseHeldKeys, PatchId::MoviesKeepScreen]);
-        assert_eq!(img_down.state(PatchId::ReleaseHeldKeys), PatchState::Original);
-        assert_eq!(img_down.state(PatchId::MoviesKeepScreen), PatchState::Original);
+        assert_eq!(img_down.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        assert_eq!(img_down.state(PatchId::MoviesKeepScreen), PatchState::Stock);
         assert!(img_down.checksum_valid());
         assert_eq!(img_down.into_bytes(), stock);
     }
@@ -970,7 +902,7 @@ pub(crate) mod tests {
             .apply(&[PatchId::ResolutionGate, PatchId::HudRouting])
             .unwrap_err();
         assert!(err.contains("unexpected bytes"), "unexpected error: {err}");
-        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Original);
+        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Stock);
         assert_eq!(img.as_bytes(), before.as_slice());
 
         // Restore rollback: ResolutionGate is applied, then HudRouting conflicts
@@ -980,7 +912,7 @@ pub(crate) mod tests {
             .restore(&[PatchId::ResolutionGate, PatchId::HudRouting])
             .unwrap_err();
         assert!(err.contains("unexpected bytes"), "unexpected error: {err}");
-        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Patched);
+        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Applied);
         assert_eq!(img.as_bytes(), before_restore.as_slice());
 
         // Legacy-first rollback: legacy reseed-shuffle runs first, then corrupted ResolutionGate aborts
@@ -1019,14 +951,14 @@ pub(crate) mod tests {
         bytes[0x1F_0C60..0x1F_0C68].copy_from_slice(&foreign);
 
         let mut img = ExeImage::from_bytes(bytes).unwrap();
-        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Unknown);
-        assert_eq!(img.state(PatchId::HudRouting), PatchState::Patched);
-        assert_eq!(img.state(PatchId::LargeAddressAware), PatchState::Patched);
+        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Conflict);
+        assert_eq!(img.state(PatchId::HudRouting), PatchState::Applied);
+        assert_eq!(img.state(PatchId::LargeAddressAware), PatchState::Applied);
         assert_eq!(img.state(PatchId::PazaakAlternateFirstTurn), PatchState::Partial);
         assert_eq!(img.state(PatchId::PazaakReseedShuffle), PatchState::Legacy);
         assert_eq!(img.state(PatchId::MoviesKeepScreen), PatchState::Legacy);
-        assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Unknown);
-        assert_eq!(img.state(PatchId::TooltipRouting), PatchState::Original);
+        assert_eq!(img.state(PatchId::ReleaseHeldKeys), PatchState::Conflict);
+        assert_eq!(img.state(PatchId::TooltipRouting), PatchState::Stock);
 
         let restored = img.restore_all().unwrap();
         assert_eq!(restored.len(), 5);
@@ -1041,11 +973,11 @@ pub(crate) mod tests {
         }
 
         // Unrelated conflict bytes remain untouched; every other patch returns to stock
-        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Unknown);
+        assert_eq!(img.state(PatchId::ResolutionGate), PatchState::Conflict);
         assert_eq!(&img.as_bytes()[0x1F_0C60..0x1F_0C68], &foreign);
         for &id in PatchId::ALL {
             if id != PatchId::ResolutionGate {
-                assert_eq!(img.state(id), PatchState::Original, "{id:?} should be stock");
+                assert_eq!(img.state(id), PatchState::Stock, "{id:?} should be stock");
             }
         }
         assert!(img.checksum_valid());
@@ -1091,8 +1023,15 @@ pub(crate) mod tests {
     fn catalog_layout_is_disjoint_and_metadata_is_cached_once() {
         catalog::validate_layout().unwrap();
 
-        for &id in PatchId::ALL {
-            let meta = id.meta();
+        let mut grouped = Vec::new();
+        grouped.extend_from_slice(PatchId::WIDESCREEN);
+        grouped.extend_from_slice(PatchId::PAZAAK);
+        grouped.extend_from_slice(PatchId::STABILITY);
+        assert_eq!(grouped, PatchId::ALL);
+
+        let metas: Vec<&'static PatchMeta> = PatchId::ALL.iter().map(PatchId::meta).collect();
+        assert_eq!(metas.len(), 8);
+        for (&id, meta) in PatchId::ALL.iter().zip(metas) {
             assert!(std::ptr::eq(meta, id.meta()), "PatchMeta must be served from static OnceLock");
             assert_eq!(meta.id, id);
             assert!(!meta.slug.is_empty());
@@ -1113,6 +1052,19 @@ pub(crate) mod tests {
         assert_eq!(alt.cave_addresses, Some("0x73cf20"));
 
         assert_eq!(PatchId::ResolutionGate.meta().cave_addresses, None);
+
+        // Glossary-aligned PatchState labels and predicates
+        for (state, label, applied, modifiable) in [
+            (PatchState::Stock, "Stock", false, true),
+            (PatchState::Applied, "Applied", true, true),
+            (PatchState::Legacy, "Legacy", true, true),
+            (PatchState::Partial, "Partial", false, true),
+            (PatchState::Conflict, "Conflict", false, false),
+        ] {
+            assert_eq!(state.label(), label);
+            assert_eq!(state.is_applied(), applied);
+            assert_eq!(state.is_modifiable(), modifiable);
+        }
     }
 
     #[test]
@@ -1214,7 +1166,8 @@ pub(crate) mod tests {
         assert_eq!(changed, vec![PatchId::ResolutionGate]);
         let bpath = backup_path(&exe);
         assert_eq!(fs::read(&bpath).unwrap(), stock);
-        assert_eq!(inspect(&exe).unwrap().backup_path, Some(bpath.clone()));
+        assert_eq!(find_backup(&exe), Some(bpath.clone()));
+        assert_eq!(inspect(&exe).unwrap().state(PatchId::ResolutionGate), PatchState::Applied);
         let entries: Vec<String> = fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())

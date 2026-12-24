@@ -17,6 +17,7 @@ mod prefs;
 mod ui;
 
 use crate::install::{ApplyRequest, GameInstall, HudOutcome};
+use crate::patch::PatchId;
 use std::path::PathBuf;
 
 /// Frames drawn before capturing in `--screenshot` mode.
@@ -161,8 +162,8 @@ fn cli_status(args: &[String]) -> i32 {
     println!(
         "  PE checksum: {}   Backup: {}",
         if report.checksum_valid { "valid" } else { "mismatch" },
-        report
-            .backup_path
+        status
+            .exe_backup
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
@@ -189,10 +190,10 @@ fn cli_status(args: &[String]) -> i32 {
     } else if let Some(b) = status.ini_backup.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
         println!("  INI backup: {b}");
     }
-    for &id in patch::ALL_PATCH_IDS {
-        let def = patch::definition(id);
+    for &id in PatchId::ALL {
+        let meta = id.meta();
         let st = report.state(id);
-        println!("  {:22} [{:16}] {:10} {}", def.slug, def.category.label(), st.label(), def.name);
+        println!("  {:22} [{:16}] {:10} {}", meta.slug, meta.category.label(), st.label(), meta.name);
     }
     0
 }
@@ -215,8 +216,8 @@ fn cli_apply(args: &[String]) -> i32 {
         },
         None => {
             // Default apply: Widescreen + Pazaak (safe non-experimental core patches)
-            let mut v = patch::WIDESCREEN_PATCH_IDS.to_vec();
-            v.extend_from_slice(patch::PAZAAK_PATCH_IDS);
+            let mut v = PatchId::WIDESCREEN.to_vec();
+            v.extend_from_slice(PatchId::PAZAAK);
             v
         }
     };
@@ -237,7 +238,7 @@ fn cli_apply(args: &[String]) -> i32 {
                 println!("Nothing to do; selected patches are already applied.");
             } else {
                 for id in &out.patches_changed {
-                    println!("Applied {}", patch::definition(*id).slug);
+                    println!("Applied {}", id.meta().slug);
                 }
                 match out.hud {
                     HudOutcome::Installed { width, height } => {
@@ -300,7 +301,7 @@ fn cli_restore(args: &[String]) -> i32 {
                 println!("Nothing to do; selected patches are already at stock.");
             } else {
                 for id in &out.patches_restored {
-                    println!("Restored {}", patch::definition(*id).slug);
+                    println!("Restored {}", id.meta().slug);
                 }
                 if out.hud_removed {
                     println!("Removed generated Override HUD files.");

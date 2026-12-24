@@ -1,7 +1,7 @@
 //! Stability, NVIDIA OpenGL Profile, and Experimental Executable Fixes view.
 
 use crate::nvidia;
-use crate::patch::{self, PatchId};
+use crate::patch::PatchId;
 use crate::prefs;
 use crate::ui::theme;
 use crate::ui::{Note, SuiteApp};
@@ -111,8 +111,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         let mut play_with_changed = false;
 
         if let Some(Ok(r)) = &app.report {
-            for &id in patch::STABILITY_PATCH_IDS {
-                let def = patch::definition(id);
+            for &id in PatchId::STABILITY {
+                let meta = id.meta();
                 let st = r.state(id);
                 let mut on = st.is_applied();
 
@@ -121,12 +121,12 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let resp = ui.add_enabled(
                             st.is_modifiable(),
-                            egui::Checkbox::new(&mut on, RichText::new(def.name).size(14.0).strong()),
+                            egui::Checkbox::new(&mut on, RichText::new(meta.name).size(14.0).strong()),
                         );
                         if resp.changed() {
                             pending_toggle = Some((id, on));
                         }
-                        if def.experimental {
+                        if meta.experimental {
                             theme::pill(ui, "Experimental", theme::WARN);
                         } else {
                             theme::pill(ui, "Recommended", theme::OK);
@@ -136,19 +136,19 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         });
                     });
                     ui.add_space(3.0);
-                    ui.label(RichText::new(def.explanation).size(12.5).color(theme::MUTED));
+                    ui.label(RichText::new(meta.explanation).size(12.5).color(theme::MUTED));
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let mut with_suite = app.play_with.iter().any(|s| s == def.slug);
+                        let mut with_suite = app.play_with.iter().any(|s| s == meta.slug);
                         if ui.checkbox(&mut with_suite, "Include in Apply Suite").changed() {
-                            app.play_with.retain(|s| s != def.slug);
+                            app.play_with.retain(|s| s != meta.slug);
                             if with_suite {
-                                app.play_with.push(def.slug.to_string());
+                                app.play_with.push(meta.slug.to_string());
                             }
                             play_with_changed = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            theme::code_pill(ui, &def.addresses());
+                            theme::code_pill(ui, meta.addresses);
                         });
                     });
                 });

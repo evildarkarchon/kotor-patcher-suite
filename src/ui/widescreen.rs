@@ -2,7 +2,7 @@
 
 use crate::display::{self, Mode};
 use crate::hud;
-use crate::patch;
+use crate::patch::PatchId;
 use crate::ui::theme;
 use crate::ui::{PreviewMode, SuiteApp};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
@@ -194,11 +194,11 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         });
         ui.add_space(4.0);
 
-        let mut pending_toggle: Option<(patch::PatchId, bool)> = None;
+        let mut pending_toggle: Option<(PatchId, bool)> = None;
         if let Some(Ok(r)) = &app.report {
             ui.columns(3, |cols| {
-                for (i, &id) in patch::WIDESCREEN_PATCH_IDS.iter().enumerate() {
-                    let def = patch::definition(id);
+                for (i, &id) in PatchId::WIDESCREEN.iter().enumerate() {
+                    let meta = id.meta();
                     let st = r.state(id);
                     let mut on = st.is_applied();
                     cols[i].vertical(|ui| {
@@ -206,8 +206,10 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 let resp = ui
-                                    .add_enabled(st.is_modifiable(), egui::Checkbox::new(&mut on, RichText::new(def.short_name).strong()))
-                                    .on_hover_text(format!("{}\n\nAddresses: {}", def.explanation, def.addresses()));
+                                    .add_enabled(st.is_modifiable(), egui::Checkbox::new(&mut on, RichText::new(meta.short_name).strong()))
+                                    .on_hover_ui(|ui| {
+                                        ui.label(format!("{}\n\nAddresses: {}", meta.explanation, meta.addresses));
+                                    });
                                 if resp.changed() {
                                     pending_toggle = Some((id, on));
                                 }
@@ -215,7 +217,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                                     theme::pill(ui, st.label(), theme::state_color(st));
                                 });
                             });
-                            theme::code_pill(ui, &def.addresses());
+                            theme::code_pill(ui, meta.addresses);
                         });
                     });
                 }

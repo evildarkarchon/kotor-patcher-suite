@@ -1,6 +1,6 @@
 //! Dedicated Pazaak Mini-Game Fixes view.
 
-use crate::patch::{self, PatchId, PatchState};
+use crate::patch::{PatchId, PatchState};
 use crate::ui::theme;
 use crate::ui::SuiteApp;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
@@ -19,9 +19,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if let Some(Ok(r)) = &app.report {
-                    let count = r.applied_count(patch::PAZAAK_PATCH_IDS);
-                    let col = if count == patch::PAZAAK_PATCH_IDS.len() { theme::OK } else { theme::MUTED };
-                    theme::pill(ui, &format!("{count}/{} Applied", patch::PAZAAK_PATCH_IDS.len()), col);
+                    let count = r.applied_count(PatchId::PAZAAK);
+                    let col = if count == PatchId::PAZAAK.len() { theme::OK } else { theme::MUTED };
+                    theme::pill(ui, &format!("{count}/{} Applied", PatchId::PAZAAK.len()), col);
                 }
             });
         });
@@ -34,7 +34,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             if has_legacy_reseed {
                 theme::sub_card().show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        theme::pill(ui, "Legacy Layout", theme::CYAN);
+                        theme::pill(ui, "Legacy Patch", theme::CYAN);
                         ui.label(
                             RichText::new("Detected standalone Python pazaak_patcher.py cave at 0x73cf00. Click Apply All Pazaak Fixes to relocate its helper to 0x73cfa0 so it coexists cleanly with Stability patches.")
                                 .size(12.5)
@@ -46,8 +46,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             }
 
             ui.columns(2, |cols| {
-                for (i, &id) in patch::PAZAAK_PATCH_IDS.iter().enumerate() {
-                    let def = patch::definition(id);
+                for (i, &id) in PatchId::PAZAAK.iter().enumerate() {
+                    let meta = id.meta();
                     let st = r.state(id);
                     let mut on = st.is_applied();
                     cols[i].vertical(|ui| {
@@ -56,7 +56,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                             ui.horizontal(|ui| {
                                 let resp = ui.add_enabled(
                                     st.is_modifiable(),
-                                    egui::Checkbox::new(&mut on, RichText::new(def.short_name).size(14.0).strong()),
+                                    egui::Checkbox::new(&mut on, RichText::new(meta.short_name).size(14.0).strong()),
                                 );
                                 if resp.changed() {
                                     pending_toggle = Some((id, on));
@@ -66,12 +66,14 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                                 });
                             });
                             ui.add_space(4.0);
-                            ui.label(RichText::new(def.explanation).size(12.5).color(theme::MUTED));
+                            ui.label(RichText::new(meta.explanation).size(12.5).color(theme::MUTED));
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                theme::code_pill(ui, &format!("hook: {}", def.sites[0].virtual_address_hex()));
-                                if !def.cave_addresses().is_empty() {
-                                    theme::code_pill(ui, &format!("caves: {}", def.cave_addresses()));
+                                let hook_label = if meta.hook_addresses.contains(',') { "hooks" } else { "hook" };
+                                theme::code_pill(ui, &format!("{hook_label}: {}", meta.hook_addresses));
+                                if let Some(caves) = meta.cave_addresses {
+                                    let cave_label = if caves.contains(',') { "caves" } else { "cave" };
+                                    theme::code_pill(ui, &format!("{cave_label}: {caves}"));
                                 }
                             });
                         });
@@ -158,16 +160,6 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 });
             });
     });
-}
-
-trait SiteAddrHex {
-    fn virtual_address_hex(&self) -> String;
-}
-
-impl SiteAddrHex for patch::Site {
-    fn virtual_address_hex(&self) -> String {
-        format!("0x{:x}", self.virtual_address)
-    }
 }
 
 fn draw_turn_order_diagram(ui: &mut egui::Ui) {

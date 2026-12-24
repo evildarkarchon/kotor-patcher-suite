@@ -147,10 +147,10 @@ pub fn status_line(ui: &mut egui::Ui, ok: bool, text: &str) {
 /// Semantic color for a `PatchState`.
 pub fn state_color(state: crate::patch::PatchState) -> Color32 {
     match state {
-        crate::patch::PatchState::Patched => OK,
-        crate::patch::PatchState::Original => MUTED,
+        crate::patch::PatchState::Applied => OK,
+        crate::patch::PatchState::Stock => MUTED,
         crate::patch::PatchState::Legacy => CYAN,
         crate::patch::PatchState::Partial => WARN,
-        crate::patch::PatchState::Unknown => DANGER,
+        crate::patch::PatchState::Conflict => DANGER,
     }
 }

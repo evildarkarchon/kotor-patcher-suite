@@ -9,10 +9,6 @@ use std::sync::OnceLock;
 pub(super) const KNOWN_ORIGINAL_SHA256: &str =
     "9c10e0450a6eeca417e036e3cde7474fed1f0a92aab018446d156944dea91435";
 
-/// Image base of stock GOG v1.03 `swkotor.exe` (used only by the temporary compatibility shim).
-#[cfg(test)]
-pub(super) const IMAGE_BASE: u32 = 0x0040_0000;
-
 /// Verified zero-padding region at the end of executable `.text` (`0x401000..0x73D000`).
 const CAVE_REGION_START: u32 = 0x0073_C1D0;
 const CAVE_REGION_END: u32 = 0x0073_D000;

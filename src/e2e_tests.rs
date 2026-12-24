@@ -5,7 +5,7 @@
 
 use crate::ini::ScreenSettings;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome};
-use crate::patch;
+use crate::patch::PatchId;
 use std::path::Path;
 
 #[test]
@@ -21,14 +21,14 @@ fn full_suite_flow_on_scratch_copy() {
 
     // Apply ALL 8 patches + 2560x1440 Override HUD + swkotor.ini through GameInstall
     let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
-    let out = install.apply(&ApplyRequest::with_screen(patch::ALL_PATCH_IDS, screen)).unwrap();
-    assert_eq!(out.patches_changed.len(), patch::ALL_PATCH_IDS.len());
+    let out = install.apply(&ApplyRequest::with_screen(PatchId::ALL, screen)).unwrap();
+    assert_eq!(out.patches_changed.len(), PatchId::ALL.len());
     assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
 
     let after = install.inspect().unwrap();
-    assert_eq!(after.exe.total_applied(), patch::ALL_PATCH_IDS.len());
+    assert_eq!(after.exe.total_applied(), PatchId::ALL.len());
     assert!(after.exe.checksum_valid, "patched executable must have a valid PE checksum");
-    assert!(after.exe.backup_path.is_some());
+    assert!(after.exe_backup.is_some());
     assert!(after.ini_backup.is_some());
     assert_eq!(after.hud_installed_for.as_deref(), Some("2560x1440"));
     assert_eq!(after.screen.as_ref().map(|s| (s.width, s.height)), Some((2560, 1440)));
@@ -36,7 +36,7 @@ fn full_suite_flow_on_scratch_copy() {
     // Native resolution removes generated Override HUD files
     let native = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
     let out_native = install
-        .apply(&ApplyRequest::with_screen(patch::WIDESCREEN_PATCH_IDS, native))
+        .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, native))
         .unwrap();
     assert_eq!(
         out_native.hud,
@@ -46,7 +46,7 @@ fn full_suite_flow_on_scratch_copy() {
 
     // Full Undo restores exact stock executable (byte-for-byte including PE checksum)
     let undone = install.undo_all().unwrap();
-    assert_eq!(undone.patches_restored.len(), patch::ALL_PATCH_IDS.len());
+    assert_eq!(undone.patches_restored.len(), PatchId::ALL.len());
     assert_eq!(
         std::fs::read(install.exe_path()).unwrap(),
         stock_bytes,
