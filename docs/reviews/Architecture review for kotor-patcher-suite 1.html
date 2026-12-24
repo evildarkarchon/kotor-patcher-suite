@@ -1,0 +1,962 @@
+<!DOCTYPE html>
+<!-- saved from url=(0082)file:///C:/Users/evild/AppData/Local/Temp/architecture-review-20261223-194726.html -->
+<html lang="en"><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Architecture review for kotor-patcher-suite</title>
+    <script src="./Architecture review for kotor-patcher-suite 1_files/saved_resource"></script>
+    <script src="./Architecture review for kotor-patcher-suite 1_files/mermaid.min.js.download"></script>
+    <script>
+      mermaid.initialize({
+        startOnLoad: true,
+        theme: "neutral",
+        securityLevel: "loose",
+        flowchart: { curve: "basis", useMaxWidth: true, nodeSpacing: 18, rankSpacing: 26, padding: 8 },
+        sequence: { useMaxWidth: true, diagramMarginX: 8, diagramMarginY: 8, actorMargin: 22, width: 108, height: 34, boxMargin: 6, messageMargin: 24, messageFontSize: 12, noteFontSize: 11, actorFontSize: 12 }
+      });
+    </script>
+    <style>
+      .seam-line {
+        stroke: #475569;
+        stroke-width: 2;
+        stroke-dasharray: 5 5;
+      }
+      .seam-border {
+        border: 2px dashed #475569;
+      }
+      .leak-stroke {
+        stroke: #dc2626;
+        stroke-width: 1.75;
+      }
+      .flow-stroke {
+        stroke: #64748b;
+        stroke-width: 1.5;
+      }
+      .deep-module {
+        background: linear-gradient(145deg, #0f172a 0%, #1e293b 100%);
+        border: 2.5px solid #020617;
+        box-shadow: 0 10px 24px -10px rgba(15, 23, 42, 0.45);
+      }
+      .mermaid {
+        width: 100%;
+        margin: 0;
+        display: block;
+      }
+      .mermaid svg {
+        display: block;
+        margin: 0 auto;
+        width: 100%;
+        height: auto;
+        max-height: 320px;
+      }
+      .diag-panel {
+        min-height: 332px;
+      }
+    </style>
+  <style>*, ::before, ::after{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }::backdrop{--tw-border-spacing-x:0;--tw-border-spacing-y:0;--tw-translate-x:0;--tw-translate-y:0;--tw-rotate:0;--tw-skew-x:0;--tw-skew-y:0;--tw-scale-x:1;--tw-scale-y:1;--tw-pan-x: ;--tw-pan-y: ;--tw-pinch-zoom: ;--tw-scroll-snap-strictness:proximity;--tw-gradient-from-position: ;--tw-gradient-via-position: ;--tw-gradient-to-position: ;--tw-ordinal: ;--tw-slashed-zero: ;--tw-numeric-figure: ;--tw-numeric-spacing: ;--tw-numeric-fraction: ;--tw-ring-inset: ;--tw-ring-offset-width:0px;--tw-ring-offset-color:#fff;--tw-ring-color:rgb(59 130 246 / 0.5);--tw-ring-offset-shadow:0 0 #0000;--tw-ring-shadow:0 0 #0000;--tw-shadow:0 0 #0000;--tw-shadow-colored:0 0 #0000;--tw-blur: ;--tw-brightness: ;--tw-contrast: ;--tw-grayscale: ;--tw-hue-rotate: ;--tw-invert: ;--tw-saturate: ;--tw-sepia: ;--tw-drop-shadow: ;--tw-backdrop-blur: ;--tw-backdrop-brightness: ;--tw-backdrop-contrast: ;--tw-backdrop-grayscale: ;--tw-backdrop-hue-rotate: ;--tw-backdrop-invert: ;--tw-backdrop-opacity: ;--tw-backdrop-saturate: ;--tw-backdrop-sepia: ;--tw-contain-size: ;--tw-contain-layout: ;--tw-contain-paint: ;--tw-contain-style: }/* ! tailwindcss v3.4.17 | MIT License | https://tailwindcss.com */*,::after,::before{box-sizing:border-box;border-width:0;border-style:solid;border-color:#e5e7eb}::after,::before{--tw-content:''}:host,html{line-height:1.5;-webkit-text-size-adjust:100%;-moz-tab-size:4;tab-size:4;font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";font-feature-settings:normal;font-variation-settings:normal;-webkit-tap-highlight-color:transparent}body{margin:0;line-height:inherit}hr{height:0;color:inherit;border-top-width:1px}abbr:where([title]){-webkit-text-decoration:underline dotted;text-decoration:underline dotted}h1,h2,h3,h4,h5,h6{font-size:inherit;font-weight:inherit}a{color:inherit;text-decoration:inherit}b,strong{font-weight:bolder}code,kbd,pre,samp{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;font-feature-settings:normal;font-variation-settings:normal;font-size:1em}small{font-size:80%}sub,sup{font-size:75%;line-height:0;position:relative;vertical-align:baseline}sub{bottom:-.25em}sup{top:-.5em}table{text-indent:0;border-color:inherit;border-collapse:collapse}button,input,optgroup,select,textarea{font-family:inherit;font-feature-settings:inherit;font-variation-settings:inherit;font-size:100%;font-weight:inherit;line-height:inherit;letter-spacing:inherit;color:inherit;margin:0;padding:0}button,select{text-transform:none}button,input:where([type=button]),input:where([type=reset]),input:where([type=submit]){-webkit-appearance:button;background-color:transparent;background-image:none}:-moz-focusring{outline:auto}:-moz-ui-invalid{box-shadow:none}progress{vertical-align:baseline}::-webkit-inner-spin-button,::-webkit-outer-spin-button{height:auto}[type=search]{-webkit-appearance:textfield;outline-offset:-2px}::-webkit-search-decoration{-webkit-appearance:none}::-webkit-file-upload-button{-webkit-appearance:button;font:inherit}summary{display:list-item}blockquote,dd,dl,figure,h1,h2,h3,h4,h5,h6,hr,p,pre{margin:0}fieldset{margin:0;padding:0}legend{padding:0}menu,ol,ul{list-style:none;margin:0;padding:0}dialog{padding:0}textarea{resize:vertical}input::placeholder,textarea::placeholder{opacity:1;color:#9ca3af}[role=button],button{cursor:pointer}:disabled{cursor:default}audio,canvas,embed,iframe,img,object,svg,video{display:block;vertical-align:middle}img,video{max-width:100%;height:auto}[hidden]:where(:not([hidden=until-found])){display:none}.pointer-events-none{pointer-events:none}.absolute{position:absolute}.relative{position:relative}.inset-0{inset:0px}.bottom-2{bottom:0.5rem}.left-0{left:0px}.left-4{left:1rem}.right-0{right:0px}.right-2{right:0.5rem}.top-1{top:0.25rem}.top-2{top:0.5rem}.top-\[106px\]{top:106px}.col-span-2{grid-column:span 2 / span 2}.col-span-3{grid-column:span 3 / span 3}.col-span-6{grid-column:span 6 / span 6}.mx-auto{margin-left:auto;margin-right:auto}.my-2{margin-top:0.5rem;margin-bottom:0.5rem}.-ml-3{margin-left:-0.75rem}.mb-1{margin-bottom:0.25rem}.mb-2{margin-bottom:0.5rem}.mb-3{margin-bottom:0.75rem}.mt-0\.5{margin-top:0.125rem}.mt-1{margin-top:0.25rem}.mt-1\.5{margin-top:0.375rem}.mt-3{margin-top:0.75rem}.inline-block{display:inline-block}.flex{display:flex}.inline-flex{display:inline-flex}.grid{display:grid}.h-10{height:2.5rem}.h-3\.5{height:0.875rem}.h-\[72\%\]{height:72%}.h-\[84\%\]{height:84%}.h-full{height:100%}.min-h-\[280px\]{min-height:280px}.w-5{width:1.25rem}.w-6{width:1.5rem}.w-\[30\%\]{width:30%}.w-\[33\%\]{width:33%}.w-\[36\%\]{width:36%}.w-\[37\%\]{width:37%}.w-\[48\%\]{width:48%}.w-\[82\%\]{width:82%}.w-full{width:100%}.max-w-2xl{max-width:42rem}.max-w-5xl{max-width:64rem}.flex-1{flex:1 1 0%}.flex-\[3\]{flex:3}.flex-\[4\]{flex:4}.flex-\[5\]{flex:5}.shrink-0{flex-shrink:0}.rotate-\[-90deg\]{--tw-rotate:-90deg;transform:translate(var(--tw-translate-x), var(--tw-translate-y)) rotate(var(--tw-rotate)) skewX(var(--tw-skew-x)) skewY(var(--tw-skew-y)) scaleX(var(--tw-scale-x)) scaleY(var(--tw-scale-y))}.grid-cols-1{grid-template-columns:repeat(1, minmax(0, 1fr))}.grid-cols-12{grid-template-columns:repeat(12, minmax(0, 1fr))}.grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.flex-col{flex-direction:column}.flex-wrap{flex-wrap:wrap}.items-start{align-items:flex-start}.items-end{align-items:flex-end}.items-center{align-items:center}.items-baseline{align-items:baseline}.items-stretch{align-items:stretch}.justify-center{justify-content:center}.justify-between{justify-content:space-between}.gap-1\.5{gap:0.375rem}.gap-2{gap:0.5rem}.gap-2\.5{gap:0.625rem}.gap-3{gap:0.75rem}.gap-4{gap:1rem}.gap-6{gap:1.5rem}.gap-x-3{column-gap:0.75rem}.gap-x-6{column-gap:1.5rem}.gap-y-1{row-gap:0.25rem}.gap-y-2{row-gap:0.5rem}.space-y-0\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.125rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.125rem * var(--tw-space-y-reverse))}.space-y-1 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.25rem * var(--tw-space-y-reverse))}.space-y-10 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(2.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(2.5rem * var(--tw-space-y-reverse))}.space-y-12 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(3rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(3rem * var(--tw-space-y-reverse))}.space-y-2 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.5rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.5rem * var(--tw-space-y-reverse))}.space-y-3\.5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(0.875rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(0.875rem * var(--tw-space-y-reverse))}.space-y-4 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1rem * var(--tw-space-y-reverse))}.space-y-5 > :not([hidden]) ~ :not([hidden]){--tw-space-y-reverse:0;margin-top:calc(1.25rem * calc(1 - var(--tw-space-y-reverse)));margin-bottom:calc(1.25rem * var(--tw-space-y-reverse))}.whitespace-nowrap{white-space:nowrap}.rounded{border-radius:0.25rem}.rounded-full{border-radius:9999px}.rounded-lg{border-radius:0.5rem}.rounded-sm{border-radius:0.125rem}.rounded-xl{border-radius:0.75rem}.rounded-b-lg{border-bottom-right-radius:0.5rem;border-bottom-left-radius:0.5rem}.rounded-b-md{border-bottom-right-radius:0.375rem;border-bottom-left-radius:0.375rem}.rounded-r{border-top-right-radius:0.25rem;border-bottom-right-radius:0.25rem}.rounded-t-lg{border-top-left-radius:0.5rem;border-top-right-radius:0.5rem}.rounded-t-md{border-top-left-radius:0.375rem;border-top-right-radius:0.375rem}.border{border-width:1px}.border-2{border-width:2px}.border-x{border-left-width:1px;border-right-width:1px}.border-b{border-bottom-width:1px}.border-l-2{border-left-width:2px}.border-l-4{border-left-width:4px}.border-t{border-top-width:1px}.border-t-2{border-top-width:2px}.border-dashed{border-style:dashed}.border-amber-200{--tw-border-opacity:1;border-color:rgb(253 230 138 / var(--tw-border-opacity, 1))}.border-amber-300{--tw-border-opacity:1;border-color:rgb(252 211 77 / var(--tw-border-opacity, 1))}.border-amber-400{--tw-border-opacity:1;border-color:rgb(251 191 36 / var(--tw-border-opacity, 1))}.border-amber-500{--tw-border-opacity:1;border-color:rgb(245 158 11 / var(--tw-border-opacity, 1))}.border-emerald-200{--tw-border-opacity:1;border-color:rgb(167 243 208 / var(--tw-border-opacity, 1))}.border-emerald-300{--tw-border-opacity:1;border-color:rgb(110 231 183 / var(--tw-border-opacity, 1))}.border-emerald-400{--tw-border-opacity:1;border-color:rgb(52 211 153 / var(--tw-border-opacity, 1))}.border-emerald-600{--tw-border-opacity:1;border-color:rgb(5 150 105 / var(--tw-border-opacity, 1))}.border-red-200{--tw-border-opacity:1;border-color:rgb(254 202 202 / var(--tw-border-opacity, 1))}.border-red-400{--tw-border-opacity:1;border-color:rgb(248 113 113 / var(--tw-border-opacity, 1))}.border-red-500{--tw-border-opacity:1;border-color:rgb(239 68 68 / var(--tw-border-opacity, 1))}.border-slate-300{--tw-border-opacity:1;border-color:rgb(203 213 225 / var(--tw-border-opacity, 1))}.border-slate-400{--tw-border-opacity:1;border-color:rgb(148 163 184 / var(--tw-border-opacity, 1))}.border-slate-500{--tw-border-opacity:1;border-color:rgb(100 116 139 / var(--tw-border-opacity, 1))}.border-slate-600{--tw-border-opacity:1;border-color:rgb(71 85 105 / var(--tw-border-opacity, 1))}.border-slate-700{--tw-border-opacity:1;border-color:rgb(51 65 85 / var(--tw-border-opacity, 1))}.border-slate-700\/80{border-color:rgb(51 65 85 / 0.8)}.border-stone-100{--tw-border-opacity:1;border-color:rgb(245 245 244 / var(--tw-border-opacity, 1))}.border-stone-200{--tw-border-opacity:1;border-color:rgb(231 229 228 / var(--tw-border-opacity, 1))}.bg-amber-100{--tw-bg-opacity:1;background-color:rgb(254 243 199 / var(--tw-bg-opacity, 1))}.bg-amber-50{--tw-bg-opacity:1;background-color:rgb(255 251 235 / var(--tw-bg-opacity, 1))}.bg-emerald-100{--tw-bg-opacity:1;background-color:rgb(209 250 229 / var(--tw-bg-opacity, 1))}.bg-emerald-200\/70{background-color:rgb(167 243 208 / 0.7)}.bg-emerald-50{--tw-bg-opacity:1;background-color:rgb(236 253 245 / var(--tw-bg-opacity, 1))}.bg-emerald-500{--tw-bg-opacity:1;background-color:rgb(16 185 129 / var(--tw-bg-opacity, 1))}.bg-red-50{--tw-bg-opacity:1;background-color:rgb(254 242 242 / var(--tw-bg-opacity, 1))}.bg-red-50\/80{background-color:rgb(254 242 242 / 0.8)}.bg-slate-200\/80{background-color:rgb(226 232 240 / 0.8)}.bg-slate-800{--tw-bg-opacity:1;background-color:rgb(30 41 59 / var(--tw-bg-opacity, 1))}.bg-slate-800\/70{background-color:rgb(30 41 59 / 0.7)}.bg-slate-800\/75{background-color:rgb(30 41 59 / 0.75)}.bg-stone-100{--tw-bg-opacity:1;background-color:rgb(245 245 244 / var(--tw-bg-opacity, 1))}.bg-stone-50{--tw-bg-opacity:1;background-color:rgb(250 250 249 / var(--tw-bg-opacity, 1))}.bg-stone-50\/70{background-color:rgb(250 250 249 / 0.7)}.bg-white{--tw-bg-opacity:1;background-color:rgb(255 255 255 / var(--tw-bg-opacity, 1))}.p-2{padding:0.5rem}.p-3{padding:0.75rem}.p-3\.5{padding:0.875rem}.p-4{padding:1rem}.p-6{padding:1.5rem}.p-7{padding:1.75rem}.px-1{padding-left:0.25rem;padding-right:0.25rem}.px-2{padding-left:0.5rem;padding-right:0.5rem}.px-2\.5{padding-left:0.625rem;padding-right:0.625rem}.px-3{padding-left:0.75rem;padding-right:0.75rem}.px-3\.5{padding-left:0.875rem;padding-right:0.875rem}.px-4{padding-left:1rem;padding-right:1rem}.px-6{padding-left:1.5rem;padding-right:1.5rem}.py-0\.5{padding-top:0.125rem;padding-bottom:0.125rem}.py-1{padding-top:0.25rem;padding-bottom:0.25rem}.py-1\.5{padding-top:0.375rem;padding-bottom:0.375rem}.py-12{padding-top:3rem;padding-bottom:3rem}.py-2{padding-top:0.5rem;padding-bottom:0.5rem}.py-2\.5{padding-top:0.625rem;padding-bottom:0.625rem}.pb-6{padding-bottom:1.5rem}.pt-1{padding-top:0.25rem}.pt-2{padding-top:0.5rem}.pt-4{padding-top:1rem}.text-center{text-align:center}.text-right{text-align:right}.font-mono{font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace}.font-sans{font-family:ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji"}.font-serif{font-family:ui-serif, Georgia, Cambria, "Times New Roman", Times, serif}.text-2xl{font-size:1.5rem;line-height:2rem}.text-3xl{font-size:1.875rem;line-height:2.25rem}.text-\[10px\]{font-size:10px}.text-\[11px\]{font-size:11px}.text-\[9px\]{font-size:9px}.text-lg{font-size:1.125rem;line-height:1.75rem}.text-sm{font-size:0.875rem;line-height:1.25rem}.text-xl{font-size:1.25rem;line-height:1.75rem}.text-xs{font-size:0.75rem;line-height:1rem}.font-bold{font-weight:700}.font-medium{font-weight:500}.font-semibold{font-weight:600}.uppercase{text-transform:uppercase}.leading-relaxed{line-height:1.625}.leading-snug{line-height:1.375}.leading-tight{line-height:1.25}.tracking-tight{letter-spacing:-0.025em}.tracking-wider{letter-spacing:0.05em}.tracking-widest{letter-spacing:0.1em}.text-amber-800{--tw-text-opacity:1;color:rgb(146 64 14 / var(--tw-text-opacity, 1))}.text-amber-900{--tw-text-opacity:1;color:rgb(120 53 15 / var(--tw-text-opacity, 1))}.text-amber-950{--tw-text-opacity:1;color:rgb(69 26 3 / var(--tw-text-opacity, 1))}.text-emerald-200{--tw-text-opacity:1;color:rgb(167 243 208 / var(--tw-text-opacity, 1))}.text-emerald-300{--tw-text-opacity:1;color:rgb(110 231 183 / var(--tw-text-opacity, 1))}.text-emerald-400{--tw-text-opacity:1;color:rgb(52 211 153 / var(--tw-text-opacity, 1))}.text-emerald-600{--tw-text-opacity:1;color:rgb(5 150 105 / var(--tw-text-opacity, 1))}.text-emerald-700{--tw-text-opacity:1;color:rgb(4 120 87 / var(--tw-text-opacity, 1))}.text-emerald-800{--tw-text-opacity:1;color:rgb(6 95 70 / var(--tw-text-opacity, 1))}.text-emerald-900{--tw-text-opacity:1;color:rgb(6 78 59 / var(--tw-text-opacity, 1))}.text-emerald-950{--tw-text-opacity:1;color:rgb(2 44 34 / var(--tw-text-opacity, 1))}.text-red-700{--tw-text-opacity:1;color:rgb(185 28 28 / var(--tw-text-opacity, 1))}.text-red-800{--tw-text-opacity:1;color:rgb(153 27 27 / var(--tw-text-opacity, 1))}.text-red-900{--tw-text-opacity:1;color:rgb(127 29 29 / var(--tw-text-opacity, 1))}.text-slate-100{--tw-text-opacity:1;color:rgb(241 245 249 / var(--tw-text-opacity, 1))}.text-slate-200{--tw-text-opacity:1;color:rgb(226 232 240 / var(--tw-text-opacity, 1))}.text-slate-300{--tw-text-opacity:1;color:rgb(203 213 225 / var(--tw-text-opacity, 1))}.text-slate-400{--tw-text-opacity:1;color:rgb(148 163 184 / var(--tw-text-opacity, 1))}.text-slate-500{--tw-text-opacity:1;color:rgb(100 116 139 / var(--tw-text-opacity, 1))}.text-slate-600{--tw-text-opacity:1;color:rgb(71 85 105 / var(--tw-text-opacity, 1))}.text-slate-700{--tw-text-opacity:1;color:rgb(51 65 85 / var(--tw-text-opacity, 1))}.text-slate-800{--tw-text-opacity:1;color:rgb(30 41 59 / var(--tw-text-opacity, 1))}.text-slate-900{--tw-text-opacity:1;color:rgb(15 23 42 / var(--tw-text-opacity, 1))}.text-slate-950{--tw-text-opacity:1;color:rgb(2 6 23 / var(--tw-text-opacity, 1))}.text-white{--tw-text-opacity:1;color:rgb(255 255 255 / var(--tw-text-opacity, 1))}.antialiased{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}.shadow-sm{--tw-shadow:0 1px 2px 0 rgb(0 0 0 / 0.05);--tw-shadow-colored:0 1px 2px 0 var(--tw-shadow-color);box-shadow:var(--tw-ring-offset-shadow, 0 0 #0000), var(--tw-ring-shadow, 0 0 #0000), var(--tw-shadow)}.transition-colors{transition-property:color, background-color, border-color, fill, stroke, -webkit-text-decoration-color;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke;transition-property:color, background-color, border-color, text-decoration-color, fill, stroke, -webkit-text-decoration-color;transition-timing-function:cubic-bezier(0.4, 0, 0.2, 1);transition-duration:150ms}.hover\:bg-emerald-400:hover{--tw-bg-opacity:1;background-color:rgb(52 211 153 / var(--tw-bg-opacity, 1))}@media (min-width: 768px){.md\:grid-cols-2{grid-template-columns:repeat(2, minmax(0, 1fr))}.md\:grid-cols-3{grid-template-columns:repeat(3, minmax(0, 1fr))}.md\:flex-row{flex-direction:row}.md\:items-center{align-items:center}}</style></head>
+  <body class="bg-stone-50 text-slate-900 font-sans antialiased">
+    <main class="max-w-5xl mx-auto px-6 py-12 space-y-12">
+      <!-- HEADER -->
+      <header class="border-b border-stone-200 pb-6 space-y-4">
+        <div class="flex flex-wrap items-baseline justify-between gap-4">
+          <div>
+            <p class="text-xs font-mono uppercase tracking-widest text-emerald-700">Architecture Review</p>
+            <h1 class="text-3xl font-serif font-semibold tracking-tight text-slate-900 mt-1">
+              kotor-patcher-suite
+            </h1>
+          </div>
+          <div class="text-right font-mono text-xs text-slate-500 space-y-0.5">
+            <div>2026-12-23 · commit 451148d</div>
+            <div>18 Rust files · 5,165 LOC · 20 active tests (2 env-gated)</div>
+          </div>
+        </div>
+
+        <!-- COMPACT LEGEND -->
+        <div class="flex flex-wrap items-center gap-x-6 gap-y-2 pt-2 text-xs text-slate-600">
+          <span class="inline-flex items-center gap-2">
+            <span class="inline-block w-5 h-3.5 rounded-sm bg-white border border-slate-400"></span>
+            <span class="uppercase tracking-wider font-medium">Module</span>
+          </span>
+          <span class="inline-flex items-center gap-2">
+            <span class="inline-block w-6 border-t-2 border-dashed border-slate-600"></span>
+            <span class="uppercase tracking-wider font-medium">Seam</span>
+          </span>
+          <span class="inline-flex items-center gap-2">
+            <svg width="24" height="12" viewBox="0 0 24 12" aria-hidden="true">
+              <line x1="0" y1="6" x2="18" y2="6" stroke="#dc2626" stroke-width="2"></line>
+              <polygon points="17,2 24,6 17,10" fill="#dc2626"></polygon>
+            </svg>
+            <span class="uppercase tracking-wider font-medium text-red-700">Leakage</span>
+          </span>
+          <span class="inline-flex items-center gap-2">
+            <span class="inline-block w-5 h-3.5 rounded-sm deep-module"></span>
+            <span class="uppercase tracking-wider font-medium text-slate-900">Deep module</span>
+          </span>
+        </div>
+      </header>
+
+      <!-- CANDIDATES -->
+      <section id="candidates" class="space-y-10">
+        <!-- ============================================================
+             CANDIDATE 1 — CALL-GRAPH COLLAPSE (HAND-BUILT BOXES + SVG)
+             ============================================================ -->
+        <article id="c1-game-install" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">01</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Collapse multi-artifact install &amp; patch workflows into one deep installation module
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Strong
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                local-substitutable
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/main.rs</span>
+            <span>src/ui/mod.rs</span>
+            <span>src/ui/widescreen.rs</span>
+            <span>src/patch.rs</span>
+            <span>src/hud.rs</span>
+            <span>src/ini.rs</span>
+            <span>src/e2e_tests.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: CALL-GRAPH COLLAPSE -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <!-- BEFORE -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-3">
+                Before — 4 callers wire 4 artifact modules directly
+              </div>
+              <div class="relative flex-1 min-h-[280px]">
+                <!-- SVG Connectors -->
+                <svg class="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 420 280" preserveAspectRatio="none">
+                  <defs>
+                    <marker id="arr-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                      <path d="M0,1 L9,5 L0,9 z" fill="#64748b"></path>
+                    </marker>
+                    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                      <path d="M0,1 L9,5 L0,9 z" fill="#dc2626"></path>
+                    </marker>
+                  </defs>
+                  <!-- main.rs -> patch, hud (red: skips hud/ini/prefs on apply, ignores remove_ours err) -->
+                  <line x1="138" y1="34" x2="258" y2="34" class="flow-stroke" marker-end="url(#arr-gray)"></line>
+                  <path d="M138,42 C195,42 195,104 258,104" fill="none" class="leak-stroke" marker-end="url(#arr-red)"></path>
+                  <!-- ui/mod.rs -> patch, hud, ini, prefs -->
+                  <path d="M138,100 C190,100 198,42 258,42" fill="none" class="flow-stroke" marker-end="url(#arr-gray)"></path>
+                  <path d="M138,110 C195,110 200,112 258,112" fill="none" class="leak-stroke" marker-end="url(#arr-red)"></path>
+                  <path d="M138,120 C195,120 198,176 258,176" fill="none" class="flow-stroke" marker-end="url(#arr-gray)"></path>
+                  <path d="M138,128 C185,128 195,242 258,242" fill="none" class="flow-stroke" marker-end="url(#arr-gray)"></path>
+                  <!-- ui/widescreen.rs -> patch::apply_widescreen, hud::remove_ours (red) -->
+                  <path d="M138,178 C198,178 205,52 258,52" fill="none" class="leak-stroke" marker-end="url(#arr-red)"></path>
+                  <path d="M138,188 C202,188 205,122 258,122" fill="none" class="leak-stroke" marker-end="url(#arr-red)"></path>
+                  <!-- e2e_tests.rs -> patch, hud, ini (bypasses CLI & GUI) -->
+                  <path d="M138,246 C205,246 212,188 258,188" fill="none" stroke="#94a3b8" stroke-width="1.25" stroke-dasharray="3 3" marker-end="url(#arr-gray)"></path>
+                </svg>
+
+                <!-- Left: Callers -->
+                <div class="absolute left-0 top-1 w-[33%] space-y-4">
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2 shadow-sm">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">main.rs CLI</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">Skips HUD/INI/history on apply</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2 shadow-sm">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/mod.rs</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">Mutates exe before Override check</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2 shadow-sm">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/widescreen</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">Inline restore · ignores HUD err</div>
+                  </div>
+                  <div class="bg-white border border-dashed border-slate-300 rounded px-2.5 py-1.5">
+                    <div class="text-[10px] font-mono uppercase tracking-wider text-slate-500">e2e_tests.rs</div>
+                    <div class="text-[10px] text-slate-400 leading-tight">Env-gated · bypasses both</div>
+                  </div>
+                </div>
+
+                <!-- Right: Target artifact modules -->
+                <div class="absolute right-0 top-1 w-[37%] space-y-3.5">
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">patch.rs</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">3 shallow 1-caller helpers</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">hud.rs</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">"Override" path leaked ×4</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ini.rs</div>
+                    <div class="text-[10px] text-red-700 leading-tight mt-0.5">Backup created, never restored</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">prefs.rs</div>
+                    <div class="text-[10px] text-slate-500 leading-tight mt-0.5">History called by GUI only</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- AFTER -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700 mb-3">
+                After — one deep installation module owns all artifacts
+              </div>
+              <div class="relative flex-1 min-h-[280px] flex items-stretch gap-3">
+                <!-- Thin callers -->
+                <div class="w-[30%] flex flex-col justify-center gap-4">
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2.5 text-center">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">main.rs CLI</div>
+                    <div class="text-[10px] text-slate-500">thin presentation</div>
+                  </div>
+                  <div class="bg-white border border-slate-300 rounded px-2.5 py-2.5 text-center">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/* GUI</div>
+                    <div class="text-[10px] text-slate-500">thin presentation</div>
+                  </div>
+                  <div class="bg-emerald-50 border border-emerald-300 rounded px-2.5 py-2.5 text-center">
+                    <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-emerald-900">cargo test</div>
+                    <div class="text-[10px] text-emerald-700">temp game root</div>
+                  </div>
+                </div>
+
+                <!-- Vertical Seam -->
+                <div class="flex flex-col items-center justify-center px-1">
+                  <div class="h-full border-l-2 border-dashed border-slate-500 relative flex items-center">
+                    <span class="-ml-3 bg-stone-50 px-1 py-0.5 text-[9px] font-mono uppercase tracking-widest text-slate-600 rotate-[-90deg] whitespace-nowrap">
+                      seam
+                    </span>
+                  </div>
+                </div>
+
+                <!-- Deep Module -->
+                <div class="flex-1 deep-module rounded-lg p-3.5 text-slate-100 flex flex-col justify-between">
+                  <div>
+                    <div class="flex items-center justify-between">
+                      <span class="text-xs font-mono uppercase tracking-wider font-semibold text-emerald-300">
+                        GameInstall
+                      </span>
+                      <span class="text-[10px] font-mono text-slate-400">deep module</span>
+                    </div>
+                    <div class="text-[11px] text-slate-300 mt-1 leading-snug">
+                      Resolves root once · pre-flights Override conflicts · keeps exe, HUD, INI &amp; history in sync
+                    </div>
+                  </div>
+
+                  <!-- Faded internal collaborators -->
+                  <div class="grid grid-cols-2 gap-2 mt-3">
+                    <div class="rounded bg-slate-800/70 border border-slate-700/80 px-2.5 py-2">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-slate-300">patch</div>
+                      <div class="text-[10px] text-slate-400">swkotor.exe bytes</div>
+                    </div>
+                    <div class="rounded bg-slate-800/70 border border-slate-700/80 px-2.5 py-2">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-slate-300">hud</div>
+                      <div class="text-[10px] text-slate-400">Override/ + conflict check</div>
+                    </div>
+                    <div class="rounded bg-slate-800/70 border border-slate-700/80 px-2.5 py-2">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-slate-300">ini</div>
+                      <div class="text-[10px] text-slate-400">screen + backup/restore</div>
+                    </div>
+                    <div class="rounded bg-slate-800/70 border border-slate-700/80 px-2.5 py-2">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-slate-300">history</div>
+                      <div class="text-[10px] text-slate-400">recorded on every change</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- PROSE + WINS -->
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                Four callers hand-wire <code class="font-mono text-xs">swkotor.exe</code>, <code class="font-mono text-xs">Override/</code>, <code class="font-mono text-xs">swkotor.ini</code>, and history across leaky seams, causing CLI/GUI divergence, partial-apply corruption, and zero workflow tests.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Consolidate path resolution, pre-flight conflict checks, coordinated apply/restore, and history recording inside one deep installation module and delete the three shallow pass-throughs in <code class="font-mono text-xs">patch.rs</code>.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Locality: cross-artifact invariants live together</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Leverage: CLI, GUI, tests share interface</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Delete 3 shallow <code class="font-mono">patch.rs</code> pass-throughs</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Test full workflows in temp folders</span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- ============================================================
+             CANDIDATE 2 — MERMAID FLOWCHART (BUG TRACE + HOST SEAM)
+             ============================================================ -->
+        <article id="c2-diagnostics" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">02</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Unify diagnostics &amp; crash correlation behind a cached snapshot seam
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Strong
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                mock
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                local-substitutable
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/diagnose.rs</span>
+            <span>src/prefs.rs</span>
+            <span>src/ui/diagnostics.rs</span>
+            <span>src/ui/mod.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: MERMAID FLOWCHART -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-2">
+                Before — UTC vs local-TZ bug &amp; 60 Hz polling leak
+              </div>
+              <div class="flex-1 rounded bg-white border border-stone-200 p-3 flex items-center">
+                <pre class="mermaid" data-processed="true"><svg id="mermaid-1798084470624" width="100%" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="flowchart" style="max-width: 560.171875px;" viewBox="0 0 560.171875 306" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-1798084470624{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#000000;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-1798084470624 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-1798084470624 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-1798084470624 .error-icon{fill:#552222;}#mermaid-1798084470624 .error-text{fill:#552222;stroke:#552222;}#mermaid-1798084470624 .edge-thickness-normal{stroke-width:1px;}#mermaid-1798084470624 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-1798084470624 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-1798084470624 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-1798084470624 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-1798084470624 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-1798084470624 .marker{fill:#666;stroke:#666;}#mermaid-1798084470624 .marker.cross{stroke:#666;}#mermaid-1798084470624 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-1798084470624 p{margin:0;}#mermaid-1798084470624 .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#000000;}#mermaid-1798084470624 .cluster-label text{fill:#333;}#mermaid-1798084470624 .cluster-label span{color:#333;}#mermaid-1798084470624 .cluster-label span p{background-color:transparent;}#mermaid-1798084470624 .label text,#mermaid-1798084470624 span{fill:#000000;color:#000000;}#mermaid-1798084470624 .node rect,#mermaid-1798084470624 .node circle,#mermaid-1798084470624 .node ellipse,#mermaid-1798084470624 .node polygon,#mermaid-1798084470624 .node path{fill:#eee;stroke:#999;stroke-width:1px;}#mermaid-1798084470624 .rough-node .label text,#mermaid-1798084470624 .node .label text,#mermaid-1798084470624 .image-shape .label,#mermaid-1798084470624 .icon-shape .label{text-anchor:middle;}#mermaid-1798084470624 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-1798084470624 .rough-node .label,#mermaid-1798084470624 .node .label,#mermaid-1798084470624 .image-shape .label,#mermaid-1798084470624 .icon-shape .label{text-align:center;}#mermaid-1798084470624 .node.clickable{cursor:pointer;}#mermaid-1798084470624 .root .anchor path{fill:#666!important;stroke-width:0;stroke:#666;}#mermaid-1798084470624 .arrowheadPath{fill:#333333;}#mermaid-1798084470624 .edgePaths .path{stroke:#666;stroke-width:1px;}#mermaid-1798084470624 .flowchart-link{stroke:#666;fill:none;}#mermaid-1798084470624 .edgeLabel{background-color:white;text-align:center;}#mermaid-1798084470624 .edgeLabel p{background-color:white;}#mermaid-1798084470624 .edgeLabel rect{opacity:0.5;background-color:white;fill:white;}#mermaid-1798084470624 .labelBkg{background-color:rgba(255, 255, 255, 0.5);}#mermaid-1798084470624 .cluster rect{fill:hsl(0, 0%, 98.9215686275%);stroke:#707070;stroke-width:1px;}#mermaid-1798084470624 .cluster text{fill:#333;}#mermaid-1798084470624 .cluster span{color:#333;}#mermaid-1798084470624 .node .collapsed-indicator{fill:#707070;stroke:none;opacity:0.6;}#mermaid-1798084470624 .node .collapsed-separator{stroke:#707070;stroke-width:0.75px;}#mermaid-1798084470624 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(-160, 0%, 93.3333333333%);border:1px solid #707070;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-1798084470624 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#000000;}#mermaid-1798084470624 rect.text{fill:none;stroke-width:0;}#mermaid-1798084470624 .icon-shape,#mermaid-1798084470624 .image-shape{background-color:white;text-align:center;}#mermaid-1798084470624 .icon-shape p,#mermaid-1798084470624 .image-shape p{background-color:white;padding:2px;}#mermaid-1798084470624 .icon-shape .label rect,#mermaid-1798084470624 .image-shape .label rect{opacity:0.5;background-color:white;fill:white;}#mermaid-1798084470624 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-1798084470624 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-1798084470624 .node .neo-node{stroke:#999;}#mermaid-1798084470624 [data-look="neo"].node rect,#mermaid-1798084470624 [data-look="neo"].cluster rect,#mermaid-1798084470624 [data-look="neo"].node polygon{stroke:url(#mermaid-1798084470624-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470624 [data-look="neo"].swimlane.cluster rect{filter:none;}#mermaid-1798084470624 [data-look="neo"].node path{stroke:url(#mermaid-1798084470624-gradient);stroke-width:1px;}#mermaid-1798084470624 [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470624 [data-look="neo"].node .neo-line path{stroke:#999;filter:none;}#mermaid-1798084470624 [data-look="neo"].node circle{stroke:url(#mermaid-1798084470624-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470624 [data-look="neo"].node circle .state-start{fill:#000000;}#mermaid-1798084470624 [data-look="neo"].icon-shape .icon{fill:url(#mermaid-1798084470624-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470624 [data-look="neo"].icon-shape .icon-neo path{stroke:url(#mermaid-1798084470624-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470624 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}#mermaid-1798084470624 .leak&gt;*{stroke:rgb(220, 38, 38)!important;stroke-width:2px!important;fill:rgb(254, 242, 242)!important;color:rgb(153, 27, 27)!important;}#mermaid-1798084470624 .leak span{stroke:rgb(220, 38, 38)!important;stroke-width:2px!important;fill:rgb(254, 242, 242)!important;color:rgb(153, 27, 27)!important;}#mermaid-1798084470624 .leak tspan{fill:rgb(153, 27, 27)!important;}#mermaid-1798084470624 .mod&gt;*{stroke:rgb(100, 116, 139)!important;fill:rgb(255, 255, 255)!important;color:rgb(15, 23, 42)!important;}#mermaid-1798084470624 .mod span{stroke:rgb(100, 116, 139)!important;fill:rgb(255, 255, 255)!important;color:rgb(15, 23, 42)!important;}#mermaid-1798084470624 .mod tspan{fill:rgb(15, 23, 42)!important;}</style><g><marker id="mermaid-1798084470624_flowchart-v2-pointEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-pointStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="4.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-pointEnd-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="11.5" refY="7" markerUnits="userSpaceOnUse" markerWidth="10.5" markerHeight="14" orient="auto"><path d="M 0 0 L 11.5 7 L 0 14 z" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-pointStart-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="1" refY="7" markerUnits="userSpaceOnUse" markerWidth="11.5" markerHeight="14" orient="auto"><polygon points="0,7 11.5,14 11.5,0" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></polygon></marker><marker id="mermaid-1798084470624_flowchart-v2-circleEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="11" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470624_flowchart-v2-circleStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-1" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470624_flowchart-v2-circleEnd-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refY="5" refX="12.25" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470624_flowchart-v2-circleStart-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-2" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470624_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="12" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="-1" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-crossEnd-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="17.7" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5;"></path></marker><marker id="mermaid-1798084470624_flowchart-v2-crossStart-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="-3.5" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"></g><g class="edgePaths"></g><g class="edgeLabels"></g><g class="nodes"><g class="root" transform="translate(0, 0)"><g class="clusters"><g class="cluster " id="mermaid-1798084470624-CRASH" data-look="classic"><rect style="" x="8" y="8" width="544.171875" height="136"></rect><g class="cluster-label " transform="translate(203.1953125, 8)"><foreignobject width="153.78125" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5;"><span class="nodeLabel "><p>Crash correlation bug</p></span></div></foreignobject></g></g></g><g class="edgePaths"><path d="M210.18,47L228.707,47C247.234,47,284.289,47,314.075,49.359C343.862,51.718,366.38,56.437,377.639,58.796L388.898,61.155" id="mermaid-1798084470624-L_E_Q_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_E_Q_0" data-points="W3sieCI6MjEwLjE3OTY4NzUsInkiOjQ3fSx7IngiOjMyMS4zNDM3NSwieSI6NDd9LHsieCI6MzkyLjgxMjUsInkiOjYxLjk3NTU1NzQzNzIwMDExfV0=" data-look="classic" marker-end="url(#mermaid-1798084470624_flowchart-v2-pointEnd)"></path><path d="M249.875,105L261.786,105C273.698,105,297.521,105,320.691,102.641C343.862,100.282,366.38,95.563,377.639,93.204L388.898,90.845" id="mermaid-1798084470624-L_P_Q_0" class=" edge-thickness-normal edge-pattern-dotted edge-thickness-normal edge-pattern-solid flowchart-link" style="stroke:#dc2626;stroke-width:2px;fill:none;;;stroke:#dc2626;stroke-width:2px;fill:none" data-edge="true" data-et="edge" data-id="L_P_Q_0" data-points="W3sieCI6MjQ5Ljg3NSwieSI6MTA1fSx7IngiOjMyMS4zNDM3NSwieSI6MTA1fSx7IngiOjM5Mi44MTI1LCJ5Ijo5MC4wMjQ0NDI1NjI3OTk4OX1d" data-look="classic" marker-end="url(#mermaid-1798084470624_flowchart-v2-pointEnd__dc2626)"></path></g><g class="edgeLabels"><g class="edgeLabel"><g class="label" data-id="L_E_Q_0" transform="translate(0, 0)"><foreignobject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "></span></div></foreignobject></g></g><g class="edgeLabel" transform="translate(321.34375, 105)"><g class="label" data-id="L_P_Q_0" transform="translate(-45.96875, -12)"><foreignobject width="91.9375" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "><p>TZ mismatch</p></span></div></foreignobject></g></g></g><g class="nodes"><g class="node default leak " id="mermaid-1798084470624-flowchart-E-4" data-look="classic" transform="translate(141.6875, 47)"><rect class="basic label-container" style="stroke:#dc2626 !important;stroke-width:2px !important;fill:#fef2f2 !important" x="-68.4921875" y="-20" width="136.984375" height="40"></rect><g class="label" style="color:#991b1b !important" transform="translate(-52.4921875, -12)"><rect></rect><foreignobject width="104.984375" height="24"><div style="color: rgb(153, 27, 27) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#991b1b !important" class="nodeLabel "><p>wevtutil (UTC)</p></span></div></foreignobject></g></g><g class="node default leak" id="mermaid-1798084470624-flowchart-Q-5" data-look="classic" transform="translate(459.7421875, 76)"><rect class="basic label-container" style="stroke:#dc2626 !important;stroke-width:2px !important;fill:#fef2f2 !important" x="-66.9296875" y="-20" width="133.859375" height="40"></rect><g class="label" style="color:#991b1b !important" transform="translate(-50.9296875, -12)"><rect></rect><foreignobject width="101.859375" height="24"><div style="color: rgb(153, 27, 27) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#991b1b !important" class="nodeLabel "><p>query_crashes</p></span></div></foreignobject></g></g><g class="node default leak" id="mermaid-1798084470624-flowchart-P-6" data-look="classic" transform="translate(141.6875, 105)"><rect class="basic label-container" style="stroke:#dc2626 !important;stroke-width:2px !important;fill:#fef2f2 !important" x="-108.1875" y="-20" width="216.375" height="40"></rect><g class="label" style="color:#991b1b !important" transform="translate(-92.1875, -12)"><rect></rect><foreignobject width="184.375" height="24"><div style="color: rgb(153, 27, 27) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#991b1b !important" class="nodeLabel "><p>prefs::state_at (Local TZ)</p></span></div></foreignobject></g></g></g></g><g class="root" transform="translate(10.7734375, 154)"><g class="clusters"><g class="cluster " id="mermaid-1798084470624-POLL" data-look="classic"><rect style="" x="8" y="8" width="522.625" height="136"></rect><g class="cluster-label " transform="translate(205.484375, 8)"><foreignobject width="127.65625" height="24"><div xmlns="http://www.w3.org/1999/xhtml" style="display: table-cell; white-space: nowrap; line-height: 1.5;"><span class="nodeLabel "><p>60 Hz render loop</p></span></div></foreignobject></g></g></g><g class="edgePaths"><path d="M166.219,63.409L180.633,60.674C195.047,57.939,223.875,52.47,252.036,49.735C280.198,47,307.693,47,321.44,47L335.188,47" id="mermaid-1798084470624-L_UI_M_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style="stroke:#dc2626;stroke-width:2px;fill:none;;;stroke:#dc2626;stroke-width:2px;fill:none" data-edge="true" data-et="edge" data-id="L_UI_M_0" data-points="W3sieCI6MTY2LjIxODc1LCJ5Ijo2My40MDkyMjEwMTgxOTY2OX0seyJ4IjoyNTIuNzAzMTI1LCJ5Ijo0N30seyJ4IjozMzkuMTg3NSwieSI6NDd9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470624_flowchart-v2-pointEnd__dc2626)"></path><path d="M166.219,88.591L180.633,91.326C195.047,94.061,223.875,99.53,253.573,102.265C283.271,105,313.839,105,329.122,105L344.406,105" id="mermaid-1798084470624-L_UI_K_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style="stroke:#dc2626;stroke-width:2px;fill:none;;;stroke:#dc2626;stroke-width:2px;fill:none" data-edge="true" data-et="edge" data-id="L_UI_K_0" data-points="W3sieCI6MTY2LjIxODc1LCJ5Ijo4OC41OTA3Nzg5ODE4MDMzMX0seyJ4IjoyNTIuNzAzMTI1LCJ5IjoxMDV9LHsieCI6MzQ4LjQwNjI1LCJ5IjoxMDV9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470624_flowchart-v2-pointEnd__dc2626)"></path></g><g class="edgeLabels"><g class="edgeLabel" transform="translate(252.703125, 47)"><g class="label" data-id="L_UI_M_0" transform="translate(-38.71875, -12)"><foreignobject width="77.4375" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "><p>3x INI read</p></span></div></foreignobject></g></g><g class="edgeLabel" transform="translate(252.703125, 105)"><g class="label" data-id="L_UI_K_0" transform="translate(-60.984375, -12)"><foreignobject width="121.96875" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "><p>Reg + ToolHelp32</p></span></div></foreignobject></g></g></g><g class="nodes"><g class="node default mod " id="mermaid-1798084470624-flowchart-UI-0" data-look="classic" transform="translate(99.859375, 76)"><rect class="basic label-container" style="stroke:#64748b !important;fill:#ffffff !important" x="-66.359375" y="-20" width="132.71875" height="40"></rect><g class="label" style="color:#0f172a !important" transform="translate(-50.359375, -12)"><rect></rect><foreignobject width="100.71875" height="24"><div style="color: rgb(15, 23, 42) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#0f172a !important" class="nodeLabel "><p>ui/diagnostics</p></span></div></foreignobject></g></g><g class="node default mod" id="mermaid-1798084470624-flowchart-M-1" data-look="classic" transform="translate(422.15625, 47)"><rect class="basic label-container" style="stroke:#64748b !important;fill:#ffffff !important" x="-82.96875" y="-20" width="165.9375" height="40"></rect><g class="label" style="color:#0f172a !important" transform="translate(-66.96875, -12)"><rect></rect><foreignobject width="133.9375" height="24"><div style="color: rgb(15, 23, 42) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#0f172a !important" class="nodeLabel "><p>mouse_look_check</p></span></div></foreignobject></g></g><g class="node default mod " id="mermaid-1798084470624-flowchart-K-3" data-look="classic" transform="translate(422.15625, 105)"><rect class="basic label-container" style="stroke:#64748b !important;fill:#ffffff !important" x="-73.75" y="-20" width="147.5" height="40"></rect><g class="label" style="color:#0f172a !important" transform="translate(-57.75, -12)"><rect></rect><foreignobject width="115.5" height="24"><div style="color: rgb(15, 23, 42) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#0f172a !important" class="nodeLabel "><p>keyboard_check</p></span></div></foreignobject></g></g></g></g></g></g><marker id="mermaid-1798084470624_flowchart-v2-pointEnd__dc2626" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;" stroke="#dc2626" fill="#dc2626"></path></marker></g><defs><filter id="mermaid-1798084470624-drop-shadow" height="130%" width="130%"><fedropshadow dx="4" dy="4" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"></fedropshadow></filter></defs><defs><filter id="mermaid-1798084470624-drop-shadow-small" height="150%" width="150%"><fedropshadow dx="2" dy="2" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"></fedropshadow></filter></defs><lineargradient id="mermaid-1798084470624-gradient" gradientUnits="objectBoundingBox" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="hsl(0, 0%, 83.3333333333%)" stop-opacity="1"></stop><stop offset="100%" stop-color="hsl(0, 0%, 88.9215686275%)" stop-opacity="1"></stop></lineargradient></svg></pre>
+              </div>
+            </div>
+
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700 mb-2">
+                After — cached UTC diagnostics over injected host seam
+              </div>
+              <div class="flex-1 rounded bg-white border border-stone-200 p-3 flex items-center">
+                <pre class="mermaid" data-processed="true"><svg id="mermaid-1798084470758" width="100%" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="flowchart" style="max-width: 429.125px;" viewBox="0 0 429.125 350" role="graphics-document document" aria-roledescription="flowchart-v2"><style>#mermaid-1798084470758{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#000000;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-1798084470758 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-1798084470758 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-1798084470758 .error-icon{fill:#552222;}#mermaid-1798084470758 .error-text{fill:#552222;stroke:#552222;}#mermaid-1798084470758 .edge-thickness-normal{stroke-width:1px;}#mermaid-1798084470758 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-1798084470758 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-1798084470758 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-1798084470758 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-1798084470758 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-1798084470758 .marker{fill:#666;stroke:#666;}#mermaid-1798084470758 .marker.cross{stroke:#666;}#mermaid-1798084470758 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-1798084470758 p{margin:0;}#mermaid-1798084470758 .label{font-family:"trebuchet ms",verdana,arial,sans-serif;color:#000000;}#mermaid-1798084470758 .cluster-label text{fill:#333;}#mermaid-1798084470758 .cluster-label span{color:#333;}#mermaid-1798084470758 .cluster-label span p{background-color:transparent;}#mermaid-1798084470758 .label text,#mermaid-1798084470758 span{fill:#000000;color:#000000;}#mermaid-1798084470758 .node rect,#mermaid-1798084470758 .node circle,#mermaid-1798084470758 .node ellipse,#mermaid-1798084470758 .node polygon,#mermaid-1798084470758 .node path{fill:#eee;stroke:#999;stroke-width:1px;}#mermaid-1798084470758 .rough-node .label text,#mermaid-1798084470758 .node .label text,#mermaid-1798084470758 .image-shape .label,#mermaid-1798084470758 .icon-shape .label{text-anchor:middle;}#mermaid-1798084470758 .node .katex path{fill:#000;stroke:#000;stroke-width:1px;}#mermaid-1798084470758 .rough-node .label,#mermaid-1798084470758 .node .label,#mermaid-1798084470758 .image-shape .label,#mermaid-1798084470758 .icon-shape .label{text-align:center;}#mermaid-1798084470758 .node.clickable{cursor:pointer;}#mermaid-1798084470758 .root .anchor path{fill:#666!important;stroke-width:0;stroke:#666;}#mermaid-1798084470758 .arrowheadPath{fill:#333333;}#mermaid-1798084470758 .edgePaths .path{stroke:#666;stroke-width:1px;}#mermaid-1798084470758 .flowchart-link{stroke:#666;fill:none;}#mermaid-1798084470758 .edgeLabel{background-color:white;text-align:center;}#mermaid-1798084470758 .edgeLabel p{background-color:white;}#mermaid-1798084470758 .edgeLabel rect{opacity:0.5;background-color:white;fill:white;}#mermaid-1798084470758 .labelBkg{background-color:rgba(255, 255, 255, 0.5);}#mermaid-1798084470758 .cluster rect{fill:hsl(0, 0%, 98.9215686275%);stroke:#707070;stroke-width:1px;}#mermaid-1798084470758 .cluster text{fill:#333;}#mermaid-1798084470758 .cluster span{color:#333;}#mermaid-1798084470758 .node .collapsed-indicator{fill:#707070;stroke:none;opacity:0.6;}#mermaid-1798084470758 .node .collapsed-separator{stroke:#707070;stroke-width:0.75px;}#mermaid-1798084470758 div.mermaidTooltip{position:absolute;text-align:center;max-width:200px;padding:2px;font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:12px;background:hsl(-160, 0%, 93.3333333333%);border:1px solid #707070;border-radius:2px;pointer-events:none;z-index:100;}#mermaid-1798084470758 .flowchartTitleText{text-anchor:middle;font-size:18px;fill:#000000;}#mermaid-1798084470758 rect.text{fill:none;stroke-width:0;}#mermaid-1798084470758 .icon-shape,#mermaid-1798084470758 .image-shape{background-color:white;text-align:center;}#mermaid-1798084470758 .icon-shape p,#mermaid-1798084470758 .image-shape p{background-color:white;padding:2px;}#mermaid-1798084470758 .icon-shape .label rect,#mermaid-1798084470758 .image-shape .label rect{opacity:0.5;background-color:white;fill:white;}#mermaid-1798084470758 .label-icon{display:inline-block;height:1em;overflow:visible;vertical-align:-0.125em;}#mermaid-1798084470758 .node .label-icon path{fill:currentColor;stroke:revert;stroke-width:revert;}#mermaid-1798084470758 .node .neo-node{stroke:#999;}#mermaid-1798084470758 [data-look="neo"].node rect,#mermaid-1798084470758 [data-look="neo"].cluster rect,#mermaid-1798084470758 [data-look="neo"].node polygon{stroke:url(#mermaid-1798084470758-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470758 [data-look="neo"].swimlane.cluster rect{filter:none;}#mermaid-1798084470758 [data-look="neo"].node path{stroke:url(#mermaid-1798084470758-gradient);stroke-width:1px;}#mermaid-1798084470758 [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470758 [data-look="neo"].node .neo-line path{stroke:#999;filter:none;}#mermaid-1798084470758 [data-look="neo"].node circle{stroke:url(#mermaid-1798084470758-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470758 [data-look="neo"].node circle .state-start{fill:#000000;}#mermaid-1798084470758 [data-look="neo"].icon-shape .icon{fill:url(#mermaid-1798084470758-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470758 [data-look="neo"].icon-shape .icon-neo path{stroke:url(#mermaid-1798084470758-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470758 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}#mermaid-1798084470758 .deep&gt;*{fill:rgb(15, 23, 42)!important;stroke:rgb(2, 6, 23)!important;stroke-width:2.5px!important;color:rgb(248, 250, 252)!important;}#mermaid-1798084470758 .deep span{fill:rgb(15, 23, 42)!important;stroke:rgb(2, 6, 23)!important;stroke-width:2.5px!important;color:rgb(248, 250, 252)!important;}#mermaid-1798084470758 .deep tspan{fill:rgb(248, 250, 252)!important;}#mermaid-1798084470758 .seam&gt;*{fill:rgb(248, 250, 252)!important;stroke:rgb(71, 85, 105)!important;stroke-width:2px!important;stroke-dasharray:5,5!important;color:rgb(51, 65, 85)!important;}#mermaid-1798084470758 .seam span{fill:rgb(248, 250, 252)!important;stroke:rgb(71, 85, 105)!important;stroke-width:2px!important;stroke-dasharray:5,5!important;color:rgb(51, 65, 85)!important;}#mermaid-1798084470758 .seam tspan{fill:rgb(51, 65, 85)!important;}#mermaid-1798084470758 .adp&gt;*{fill:rgb(255, 255, 255)!important;stroke:rgb(100, 116, 139)!important;color:rgb(15, 23, 42)!important;}#mermaid-1798084470758 .adp span{fill:rgb(255, 255, 255)!important;stroke:rgb(100, 116, 139)!important;color:rgb(15, 23, 42)!important;}#mermaid-1798084470758 .adp tspan{fill:rgb(15, 23, 42)!important;}#mermaid-1798084470758 .mockAdp&gt;*{fill:rgb(236, 253, 245)!important;stroke:rgb(5, 150, 105)!important;color:rgb(6, 95, 70)!important;}#mermaid-1798084470758 .mockAdp span{fill:rgb(236, 253, 245)!important;stroke:rgb(5, 150, 105)!important;color:rgb(6, 95, 70)!important;}#mermaid-1798084470758 .mockAdp tspan{fill:rgb(6, 95, 70)!important;}</style><g><marker id="mermaid-1798084470758_flowchart-v2-pointEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-pointStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="4.5" refY="5" markerUnits="userSpaceOnUse" markerWidth="8" markerHeight="8" orient="auto"><path d="M 0 5 L 10 10 L 10 0 z" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-pointEnd-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="11.5" refY="7" markerUnits="userSpaceOnUse" markerWidth="10.5" markerHeight="14" orient="auto"><path d="M 0 0 L 11.5 7 L 0 14 z" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-pointStart-margin" class="marker flowchart-v2" viewBox="0 0 11.5 14" refX="1" refY="7" markerUnits="userSpaceOnUse" markerWidth="11.5" markerHeight="14" orient="auto"><polygon points="0,7 11.5,14 11.5,0" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></polygon></marker><marker id="mermaid-1798084470758_flowchart-v2-circleEnd" class="marker flowchart-v2" viewBox="0 0 10 10" refX="11" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470758_flowchart-v2-circleStart" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-1" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 1; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470758_flowchart-v2-circleEnd-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refY="5" refX="12.25" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470758_flowchart-v2-circleStart-margin" class="marker flowchart-v2" viewBox="0 0 10 10" refX="-2" refY="5" markerUnits="userSpaceOnUse" markerWidth="14" markerHeight="14" orient="auto"><circle cx="5" cy="5" r="5" class="arrowMarkerPath" style="stroke-width: 0; stroke-dasharray: 1, 0;"></circle></marker><marker id="mermaid-1798084470758_flowchart-v2-crossEnd" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="12" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-crossStart" class="marker cross flowchart-v2" viewBox="0 0 11 11" refX="-1" refY="5.2" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto"><path d="M 1,1 l 9,9 M 10,1 l -9,9" class="arrowMarkerPath" style="stroke-width: 2; stroke-dasharray: 1, 0;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-crossEnd-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="17.7" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5;"></path></marker><marker id="mermaid-1798084470758_flowchart-v2-crossStart-margin" class="marker cross flowchart-v2" viewBox="0 0 15 15" refX="-3.5" refY="7.5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto"><path d="M 1,1 L 14,14 M 1,14 L 14,1" class="arrowMarkerPath" style="stroke-width: 2.5; stroke-dasharray: 1, 0;"></path></marker><g class="root"><g class="clusters"></g><g class="edgePaths"><path d="M228.852,48L228.852,50.167C228.852,52.333,228.852,56.667,228.852,60.333C228.852,64,228.852,67,228.852,68.5L228.852,70" id="mermaid-1798084470758-L_CALL_DIAG_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_CALL_DIAG_0" data-points="W3sieCI6MjI4Ljg1MTU2MjUsInkiOjQ4fSx7IngiOjIyOC44NTE1NjI1LCJ5Ijo2MX0seyJ4IjoyMjguODUxNTYyNSwieSI6NzR9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470758_flowchart-v2-pointEnd)"></path><path d="M228.852,162L228.852,166.167C228.852,170.333,228.852,178.667,228.852,186.333C228.852,194,228.852,201,228.852,204.5L228.852,208" id="mermaid-1798084470758-L_DIAG_SEAM_0" class=" edge-thickness-normal edge-pattern-dotted edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_DIAG_SEAM_0" data-points="W3sieCI6MjI4Ljg1MTU2MjUsInkiOjE2Mn0seyJ4IjoyMjguODUxNTYyNSwieSI6MTg3fSx7IngiOjIyOC44NTE1NjI1LCJ5IjoyMTJ9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470758_flowchart-v2-pointEnd)"></path><path d="M163.53,252L156.453,254.167C149.376,256.333,135.223,260.667,128.147,264.333C121.07,268,121.07,271,121.07,272.5L121.07,274" id="mermaid-1798084470758-L_SEAM_WIN_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SEAM_WIN_0" data-points="W3sieCI6MTYzLjUyOTU5MjgwMzAzMDMsInkiOjI1Mn0seyJ4IjoxMjEuMDcwMzEyNSwieSI6MjY1fSx7IngiOjEyMS4wNzAzMTI1LCJ5IjoyNzh9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470758_flowchart-v2-pointEnd)"></path><path d="M294.174,252L301.25,254.167C308.327,256.333,322.48,260.667,329.556,264.333C336.633,268,336.633,271,336.633,272.5L336.633,274" id="mermaid-1798084470758-L_SEAM_MOCK_0" class=" edge-thickness-normal edge-pattern-solid edge-thickness-normal edge-pattern-solid flowchart-link" style=";" data-edge="true" data-et="edge" data-id="L_SEAM_MOCK_0" data-points="W3sieCI6Mjk0LjE3MzUzMjE5Njk2OTcsInkiOjI1Mn0seyJ4IjozMzYuNjMyODEyNSwieSI6MjY1fSx7IngiOjMzNi42MzI4MTI1LCJ5IjoyNzh9XQ==" data-look="classic" marker-end="url(#mermaid-1798084470758_flowchart-v2-pointEnd)"></path></g><g class="edgeLabels"><g class="edgeLabel"><g class="label" data-id="L_CALL_DIAG_0" transform="translate(0, 0)"><foreignobject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "></span></div></foreignobject></g></g><g class="edgeLabel" transform="translate(228.8515625, 187)"><g class="label" data-id="L_DIAG_SEAM_0" transform="translate(-18.4453125, -12)"><foreignobject width="36.890625" height="24"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "><p>seam</p></span></div></foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_SEAM_WIN_0" transform="translate(0, 0)"><foreignobject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "></span></div></foreignobject></g></g><g class="edgeLabel"><g class="label" data-id="L_SEAM_MOCK_0" transform="translate(0, 0)"><foreignobject width="0" height="0"><div xmlns="http://www.w3.org/1999/xhtml" class="labelBkg" style="display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;"><span class="edgeLabel "></span></div></foreignobject></g></g></g><g class="nodes"><g class="node default adp" id="mermaid-1798084470758-flowchart-CALL-0" data-look="classic" transform="translate(228.8515625, 28)"><rect class="basic label-container" style="fill:#ffffff !important;stroke:#64748b !important" x="-85" y="-20" width="170" height="40"></rect><g class="label" style="color:#0f172a !important" transform="translate(-69, -12)"><rect></rect><foreignobject width="138" height="24"><div style="color: rgb(15, 23, 42) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#0f172a !important" class="nodeLabel "><p>UI (cached) &amp; Tests</p></span></div></foreignobject></g></g><g class="node default deep" id="mermaid-1798084470758-flowchart-DIAG-1" data-look="classic" transform="translate(228.8515625, 118)"><rect class="basic label-container" style="fill:#0f172a !important;stroke:#020617 !important;stroke-width:2.5px !important" x="-116" y="-44" width="232" height="88"></rect><g class="label" style="color:#f8fafc !important" transform="translate(-100, -36)"><rect></rect><foreignobject width="200" height="72"><div style="color: rgb(248, 250, 252) !important; display: table; white-space: break-spaces; line-height: 1.5; max-width: 200px; text-align: center; width: 200px;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#f8fafc !important" class="nodeLabel "><p>DIAGNOSTICS<br>cached snapshot + UTC history</p></span></div></foreignobject></g></g><g class="node default seam " id="mermaid-1798084470758-flowchart-SEAM-2" data-look="classic" transform="translate(228.8515625, 232)"><rect class="basic label-container" style="fill:#f8fafc !important;stroke:#475569 !important;stroke-width:2px !important;stroke-dasharray:5 5 !important" x="-70.1484375" y="-20" width="140.296875" height="40"></rect><g class="label" style="color:#334155 !important" transform="translate(-54.1484375, -12)"><rect></rect><foreignobject width="108.296875" height="24"><div style="color: rgb(51, 65, 85) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#334155 !important" class="nodeLabel "><p>HOSTENV SEAM</p></span></div></foreignobject></g></g><g class="node default adp " id="mermaid-1798084470758-flowchart-WIN-3" data-look="classic" transform="translate(121.0703125, 310)"><rect class="basic label-container" style="fill:#ffffff !important;stroke:#64748b !important" x="-113.0703125" y="-32" width="226.140625" height="64"></rect><g class="label" style="color:#0f172a !important" transform="translate(-97.0703125, -24)"><rect></rect><foreignobject width="194.140625" height="48"><div style="color: rgb(15, 23, 42) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#0f172a !important" class="nodeLabel "><p>Win32Host<br>Reg · ToolHelp32 · wevtutil</p></span></div></foreignobject></g></g><g class="node default mockAdp " id="mermaid-1798084470758-flowchart-MOCK-4" data-look="classic" transform="translate(336.6328125, 310)"><rect class="basic label-container" style="fill:#ecfdf5 !important;stroke:#059669 !important" x="-84.4921875" y="-32" width="168.984375" height="64"></rect><g class="label" style="color:#065f46 !important" transform="translate(-68.4921875, -24)"><rect></rect><foreignobject width="136.984375" height="48"><div style="color: rgb(6, 95, 70) !important; display: table-cell; white-space: nowrap; line-height: 1.5; max-width: 200px; text-align: center;" xmlns="http://www.w3.org/1999/xhtml"><span style="color:#065f46 !important" class="nodeLabel "><p>MockHost<br>in-memory fixtures</p></span></div></foreignobject></g></g></g></g></g><defs><filter id="mermaid-1798084470758-drop-shadow" height="130%" width="130%"><fedropshadow dx="4" dy="4" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"></fedropshadow></filter></defs><defs><filter id="mermaid-1798084470758-drop-shadow-small" height="150%" width="150%"><fedropshadow dx="2" dy="2" stdDeviation="0" flood-opacity="0.06" flood-color="#000000"></fedropshadow></filter></defs><lineargradient id="mermaid-1798084470758-gradient" gradientUnits="objectBoundingBox" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="hsl(0, 0%, 83.3333333333%)" stop-opacity="1"></stop><stop offset="100%" stop-color="hsl(0, 0%, 88.9215686275%)" stop-opacity="1"></stop></lineargradient></svg></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                Diagnostics leaks 60 Hz process-enumeration and INI reads into the UI while joining UTC crash logs against Windows local-time history across four modules—two real bugs hidden behind isolated leaf tests.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Move crash correlation and unified UTC history lookup into one deep diagnostics module producing cached snapshots over an injected host seam.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Two adapters justify the host seam</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Locality: UTC bug fixed once</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Eliminate 60 Hz OS/disk polling</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Tests cover correlation, not leaves</span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- ============================================================
+             CANDIDATE 3 — MASS DIAGRAM (INTERFACE SURFACE VS DEPTH)
+             ============================================================ -->
+        <article id="c3-patch-engine" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">03</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Fold <code class="font-mono text-lg">pe</code> and <code class="font-mono text-lg">x86</code> behind an in-memory binary-patch engine
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Strong
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                in-process
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/patch.rs</span>
+            <span>src/pe.rs</span>
+            <span>src/x86.rs</span>
+            <span>src/ui/pazaak.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: MASS DIAGRAM -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <!-- BEFORE -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-3">
+                Before — 76 pub items across 3 modules, fused with disk I/O
+              </div>
+              <div class="flex-1 flex flex-col justify-between gap-3">
+                <div class="grid grid-cols-12 gap-2.5 flex-1 items-end">
+                  <!-- patch.rs mass -->
+                  <div class="col-span-6 h-full flex flex-col">
+                    <div class="bg-red-50 border-2 border-red-400 rounded-t-md p-2 flex-[5] flex flex-col justify-between">
+                      <div class="flex items-center justify-between">
+                        <span class="text-[10px] font-mono uppercase tracking-wider font-bold text-red-900">patch.rs interface</span>
+                        <span class="text-[10px] font-mono text-red-700">56 pub</span>
+                      </div>
+                      <ul class="text-[10px] text-red-800 space-y-0.5 leading-tight mt-1">
+                        <li>• 22 unused externally</li>
+                        <li>• <code class="font-mono">Site</code> leaked → <code class="font-mono">SiteAddrHex</code></li>
+                        <li>• <code class="font-mono">definition()</code> allocs @ 60 Hz</li>
+                      </ul>
+                    </div>
+                    <div class="bg-white border-x border-b border-slate-300 rounded-b-md p-2 flex-[4] flex flex-col justify-center">
+                      <div class="text-[10px] font-mono uppercase tracking-wider text-slate-600">implementation</div>
+                      <div class="text-[10px] text-slate-500 leading-tight mt-0.5">
+                        4 MB clone · 2× read on restore · premature backup · legacy batch aborts
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- pe.rs mass -->
+                  <div class="col-span-3 h-[84%] flex flex-col">
+                    <div class="bg-amber-50 border border-amber-400 rounded-t-md p-2 flex-[4]">
+                      <div class="text-[10px] font-mono uppercase tracking-wider font-bold text-amber-900">pe.rs</div>
+                      <div class="text-[10px] font-mono text-amber-800">8 pub</div>
+                      <div class="text-[9px] text-red-700 mt-1 leading-tight">1 caller only</div>
+                    </div>
+                    <div class="bg-white border-x border-b border-slate-300 rounded-b-md p-2 flex-[4]">
+                      <div class="text-[9px] text-slate-500 leading-tight">VA map duplicated outside</div>
+                    </div>
+                  </div>
+
+                  <!-- x86.rs mass -->
+                  <div class="col-span-3 h-[72%] flex flex-col">
+                    <div class="bg-amber-50 border border-amber-400 rounded-t-md p-2 flex-[5]">
+                      <div class="text-[10px] font-mono uppercase tracking-wider font-bold text-amber-900">x86.rs</div>
+                      <div class="text-[10px] font-mono text-amber-800">12 pub</div>
+                      <div class="text-[9px] text-red-700 mt-1 leading-tight">1 caller only</div>
+                    </div>
+                    <div class="bg-white border-x border-b border-slate-300 rounded-b-md p-2 flex-[3]">
+                      <div class="text-[9px] text-slate-500 leading-tight">91 LOC</div>
+                    </div>
+                  </div>
+                </div>
+                <div class="text-[10px] font-mono text-red-700 bg-red-50/80 border border-red-200 rounded px-2.5 py-1">
+                  Tests write 3.4 MB temp files to disk because engine only accepts &amp;Path
+                </div>
+              </div>
+            </div>
+
+            <!-- AFTER -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700 mb-3">
+                After — narrow interface (~12 pub), deep in-memory implementation
+              </div>
+              <div class="flex-1 flex flex-col justify-between items-center gap-3">
+                <div class="w-[82%] flex-1 flex flex-col">
+                  <!-- Narrow Interface Cap -->
+                  <div class="bg-emerald-50 border-2 border-emerald-600 rounded-t-lg px-3.5 py-2.5 flex items-center justify-between">
+                    <div>
+                      <div class="text-[11px] font-mono uppercase tracking-wider font-bold text-emerald-950">
+                        patch interface
+                      </div>
+                      <div class="text-[10px] text-emerald-800">
+                        static catalog · in-memory ExeImage · thin disk I/O
+                      </div>
+                    </div>
+                    <span class="text-xs font-mono font-semibold text-emerald-900 bg-emerald-200/70 px-2 py-0.5 rounded">
+                      ~12 pub
+                    </span>
+                  </div>
+
+                  <!-- Deep Implementation Body -->
+                  <div class="deep-module rounded-b-lg p-3.5 flex-1 text-slate-100 flex flex-col justify-between">
+                    <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">
+                      deep implementation (private internals)
+                    </div>
+                    <div class="grid grid-cols-2 gap-2 my-2">
+                      <div class="rounded bg-slate-800/75 border border-slate-700 px-2.5 py-2">
+                        <div class="text-[10px] font-mono uppercase text-slate-200">private pe</div>
+                        <div class="text-[10px] text-slate-400">single VA → offset truth</div>
+                      </div>
+                      <div class="rounded bg-slate-800/75 border border-slate-700 px-2.5 py-2">
+                        <div class="text-[10px] font-mono uppercase text-slate-200">private x86</div>
+                        <div class="text-[10px] text-slate-400">OnceLock cave bytes</div>
+                      </div>
+                      <div class="rounded bg-slate-800/75 border border-slate-700 px-2.5 py-2 col-span-2">
+                        <div class="text-[10px] font-mono uppercase text-emerald-300">sequential transactional buffer</div>
+                        <div class="text-[10px] text-slate-300">
+                          Legacy reseed + release-held-keys succeeds in 1 batch · backup only on actual diff
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="w-[82%] text-[10px] font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2.5 py-1">
+                  All engine tests run pure in-process on byte buffers (0 temp files)
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                <code class="font-mono text-xs">pe</code> and <code class="font-mono text-xs">x86</code> fail the deletion test as crate-root modules while <code class="font-mono text-xs">patch.rs</code> exposes 56 public items, clones 4 MB executables, allocates every UI frame, and aborts single-batch legacy upgrades.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Hide <code class="font-mono text-xs">pe</code>, <code class="font-mono text-xs">x86</code>, raw addresses, and static patch metadata inside one deep binary-patch module centered on an in-memory executable image.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Interface shrinks from 76 to ~12</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>In-process tests replace disk fixtures</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Locality: single-batch legacy migration works</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Drop 4 MB clones and frame allocs</span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- ============================================================
+             CANDIDATE 4 — MERMAID SEQUENCE DIAGRAM (ARCHIVE I/O & UI LEAK)
+             ============================================================ -->
+        <article id="c4-hud-template" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">04</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Deepen <code class="font-mono text-lg">hud</code> into a load-once template &amp; safe <code class="font-mono text-lg">Override</code> store
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Strong
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                in-process
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                local-substitutable
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/hud.rs</span>
+            <span>src/ui/mod.rs</span>
+            <span>src/ui/widescreen.rs</span>
+            <span>src/main.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: MERMAID SEQUENCE DIAGRAM -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-2">
+                Before — 6 archive reads per click &amp; UI leaks GFF rules
+              </div>
+              <div class="flex-1 rounded bg-white border border-stone-200 p-3 flex items-center">
+                <pre class="mermaid" data-processed="true"><svg id="mermaid-1798084470810" width="100%" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" style="max-width: 634.5px;" viewBox="-8 -8 634.5 475" role="graphics-document document" aria-roledescription="sequence"><g><rect x="510.5" y="424" fill="#eaeaea" stroke="#666" width="108" height="34" name="OVR" rx="3" ry="3" class="actor actor-bottom"></rect><text x="564.5" y="441" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="564.5" dy="0">Override</tspan></text></g><g><rect x="361" y="424" fill="#eaeaea" stroke="#666" width="108" height="34" name="ARC" rx="3" ry="3" class="actor actor-bottom"></rect><text x="415" y="441" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="415" dy="0">KEY+BIF</tspan></text></g><g><rect x="206" y="424" fill="#eaeaea" stroke="#666" width="108" height="34" name="HUD" rx="3" ry="3" class="actor actor-bottom"></rect><text x="260" y="441" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="260" dy="0">hud.rs</tspan></text></g><g><rect x="0" y="424" fill="#eaeaea" stroke="#666" width="108" height="34" name="UI" rx="3" ry="3" class="actor actor-bottom"></rect><text x="54" y="441" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="54" dy="0">UI</tspan></text></g><g><line id="actor3" x1="564.5" y1="34" x2="564.5" y2="424" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="OVR" data-et="life-line" data-id="OVR"></line><g id="root-3" data-et="participant" data-type="participant" data-id="OVR"><rect x="510.5" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="OVR" rx="3" ry="3" class="actor actor-top"></rect><text x="564.5" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="564.5" dy="0">Override</tspan></text></g></g><g><line id="actor2" x1="415" y1="34" x2="415" y2="424" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="ARC" data-et="life-line" data-id="ARC"></line><g id="root-2" data-et="participant" data-type="participant" data-id="ARC"><rect x="361" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="ARC" rx="3" ry="3" class="actor actor-top"></rect><text x="415" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="415" dy="0">KEY+BIF</tspan></text></g></g><g><line id="actor1" x1="260" y1="34" x2="260" y2="424" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="HUD" data-et="life-line" data-id="HUD"></line><g id="root-1" data-et="participant" data-type="participant" data-id="HUD"><rect x="206" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="HUD" rx="3" ry="3" class="actor actor-top"></rect><text x="260" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="260" dy="0">hud.rs</tspan></text></g></g><g><line id="actor0" x1="54" y1="34" x2="54" y2="424" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="UI" data-et="life-line" data-id="UI"></line><g id="root-0" data-et="participant" data-type="participant" data-id="UI"><rect x="0" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="UI" rx="3" ry="3" class="actor actor-top"></rect><text x="54" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="54" dy="0">UI</tspan></text></g></g><style>#mermaid-1798084470810{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#000000;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-1798084470810 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-1798084470810 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-1798084470810 .error-icon{fill:#552222;}#mermaid-1798084470810 .error-text{fill:#552222;stroke:#552222;}#mermaid-1798084470810 .edge-thickness-normal{stroke-width:1px;}#mermaid-1798084470810 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-1798084470810 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-1798084470810 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-1798084470810 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-1798084470810 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-1798084470810 .marker{fill:#666;stroke:#666;}#mermaid-1798084470810 .marker.cross{stroke:#666;}#mermaid-1798084470810 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-1798084470810 p{margin:0;}#mermaid-1798084470810 .actor{stroke:hsl(0, 0%, 83%);fill:#eee;stroke-width:1;}#mermaid-1798084470810 rect.actor.outer-path[data-look="neo"]{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 rect.note[data-look="neo"]{stroke:#999;fill:#666;filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 text.actor&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470810 .actor-line{stroke:hsl(0, 0%, 83%);}#mermaid-1798084470810 .innerArc{stroke-width:1.5;stroke-dasharray:none;}#mermaid-1798084470810 .messageLine0{stroke-width:1.5;stroke-dasharray:none;stroke:#333;}#mermaid-1798084470810 .messageLine1{stroke-width:1.5;stroke-dasharray:2,2;stroke:#333;}#mermaid-1798084470810 [id$="-arrowhead"] path{fill:#333;stroke:#333;}#mermaid-1798084470810 .sequenceNumber{fill:white;}#mermaid-1798084470810 [id$="-sequencenumber"]{fill:#333;}#mermaid-1798084470810 [id$="-crosshead"] path{fill:#333;stroke:#333;}#mermaid-1798084470810 .messageText{fill:#333;stroke:none;}#mermaid-1798084470810 .labelBox{stroke:hsl(0, 0%, 83%);fill:#eee;filter:none;}#mermaid-1798084470810 .labelText,#mermaid-1798084470810 .labelText&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470810 .loopText,#mermaid-1798084470810 .loopText&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470810 .sectionTitle,#mermaid-1798084470810 .sectionTitle&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470810 .loopLine{stroke-width:2px;stroke-dasharray:2,2;stroke:hsl(0, 0%, 83%);fill:hsl(0, 0%, 83%);}#mermaid-1798084470810 .note{stroke:#999;fill:#666;}#mermaid-1798084470810 .noteText,#mermaid-1798084470810 .noteText&gt;tspan{fill:#fff;stroke:none;font-weight:normal;}#mermaid-1798084470810 .activation0{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470810 .activation1{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470810 .activation2{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470810 .actorPopupMenu{position:absolute;}#mermaid-1798084470810 .actorPopupMenuPanel{position:absolute;fill:#eee;box-shadow:0px 8px 16px 0px rgba(0,0,0,0.2);filter:drop-shadow(3px 5px 2px rgb(0 0 0 / 0.4));}#mermaid-1798084470810 .actor-man circle,#mermaid-1798084470810 line{fill:#eee;stroke-width:2px;}#mermaid-1798084470810 g rect.rect{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));stroke:#999;}#mermaid-1798084470810 .node .neo-node{stroke:#999;}#mermaid-1798084470810 [data-look="neo"].node rect,#mermaid-1798084470810 [data-look="neo"].cluster rect,#mermaid-1798084470810 [data-look="neo"].node polygon{stroke:url(#mermaid-1798084470810-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 [data-look="neo"].swimlane.cluster rect{filter:none;}#mermaid-1798084470810 [data-look="neo"].node path{stroke:url(#mermaid-1798084470810-gradient);stroke-width:1px;}#mermaid-1798084470810 [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 [data-look="neo"].node .neo-line path{stroke:#999;filter:none;}#mermaid-1798084470810 [data-look="neo"].node circle{stroke:url(#mermaid-1798084470810-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 [data-look="neo"].node circle .state-start{fill:#000000;}#mermaid-1798084470810 [data-look="neo"].icon-shape .icon{fill:url(#mermaid-1798084470810-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 [data-look="neo"].icon-shape .icon-neo path{stroke:url(#mermaid-1798084470810-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470810 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g></g><defs><symbol id="mermaid-1798084470810-computer" width="24" height="24"><path transform="scale(.5)" d="M2 2v13h20v-13h-20zm18 11h-16v-9h16v9zm-10.228 6l.466-1h3.524l.467 1h-4.457zm14.228 3h-24l2-6h2.104l-1.33 4h18.45l-1.297-4h2.073l2 6zm-5-10h-14v-7h14v7z"></path></symbol></defs><defs><symbol id="mermaid-1798084470810-database" fill-rule="evenodd" clip-rule="evenodd"><path transform="scale(.5)" d="M12.258.001l.256.004.255.005.253.008.251.01.249.012.247.015.246.016.242.019.241.02.239.023.236.024.233.027.231.028.229.031.225.032.223.034.22.036.217.038.214.04.211.041.208.043.205.045.201.046.198.048.194.05.191.051.187.053.183.054.18.056.175.057.172.059.168.06.163.061.16.063.155.064.15.066.074.033.073.033.071.034.07.034.069.035.068.035.067.035.066.035.064.036.064.036.062.036.06.036.06.037.058.037.058.037.055.038.055.038.053.038.052.038.051.039.05.039.048.039.047.039.045.04.044.04.043.04.041.04.04.041.039.041.037.041.036.041.034.041.033.042.032.042.03.042.029.042.027.042.026.043.024.043.023.043.021.043.02.043.018.044.017.043.015.044.013.044.012.044.011.045.009.044.007.045.006.045.004.045.002.045.001.045v17l-.001.045-.002.045-.004.045-.006.045-.007.045-.009.044-.011.045-.012.044-.013.044-.015.044-.017.043-.018.044-.02.043-.021.043-.023.043-.024.043-.026.043-.027.042-.029.042-.03.042-.032.042-.033.042-.034.041-.036.041-.037.041-.039.041-.04.041-.041.04-.043.04-.044.04-.045.04-.047.039-.048.039-.05.039-.051.039-.052.038-.053.038-.055.038-.055.038-.058.037-.058.037-.06.037-.06.036-.062.036-.064.036-.064.036-.066.035-.067.035-.068.035-.069.035-.07.034-.071.034-.073.033-.074.033-.15.066-.155.064-.16.063-.163.061-.168.06-.172.059-.175.057-.18.056-.183.054-.187.053-.191.051-.194.05-.198.048-.201.046-.205.045-.208.043-.211.041-.214.04-.217.038-.22.036-.223.034-.225.032-.229.031-.231.028-.233.027-.236.024-.239.023-.241.02-.242.019-.246.016-.247.015-.249.012-.251.01-.253.008-.255.005-.256.004-.258.001-.258-.001-.256-.004-.255-.005-.253-.008-.251-.01-.249-.012-.247-.015-.245-.016-.243-.019-.241-.02-.238-.023-.236-.024-.234-.027-.231-.028-.228-.031-.226-.032-.223-.034-.22-.036-.217-.038-.214-.04-.211-.041-.208-.043-.204-.045-.201-.046-.198-.048-.195-.05-.19-.051-.187-.053-.184-.054-.179-.056-.176-.057-.172-.059-.167-.06-.164-.061-.159-.063-.155-.064-.151-.066-.074-.033-.072-.033-.072-.034-.07-.034-.069-.035-.068-.035-.067-.035-.066-.035-.064-.036-.063-.036-.062-.036-.061-.036-.06-.037-.058-.037-.057-.037-.056-.038-.055-.038-.053-.038-.052-.038-.051-.039-.049-.039-.049-.039-.046-.039-.046-.04-.044-.04-.043-.04-.041-.04-.04-.041-.039-.041-.037-.041-.036-.041-.034-.041-.033-.042-.032-.042-.03-.042-.029-.042-.027-.042-.026-.043-.024-.043-.023-.043-.021-.043-.02-.043-.018-.044-.017-.043-.015-.044-.013-.044-.012-.044-.011-.045-.009-.044-.007-.045-.006-.045-.004-.045-.002-.045-.001-.045v-17l.001-.045.002-.045.004-.045.006-.045.007-.045.009-.044.011-.045.012-.044.013-.044.015-.044.017-.043.018-.044.02-.043.021-.043.023-.043.024-.043.026-.043.027-.042.029-.042.03-.042.032-.042.033-.042.034-.041.036-.041.037-.041.039-.041.04-.041.041-.04.043-.04.044-.04.046-.04.046-.039.049-.039.049-.039.051-.039.052-.038.053-.038.055-.038.056-.038.057-.037.058-.037.06-.037.061-.036.062-.036.063-.036.064-.036.066-.035.067-.035.068-.035.069-.035.07-.034.072-.034.072-.033.074-.033.151-.066.155-.064.159-.063.164-.061.167-.06.172-.059.176-.057.179-.056.184-.054.187-.053.19-.051.195-.05.198-.048.201-.046.204-.045.208-.043.211-.041.214-.04.217-.038.22-.036.223-.034.226-.032.228-.031.231-.028.234-.027.236-.024.238-.023.241-.02.243-.019.245-.016.247-.015.249-.012.251-.01.253-.008.255-.005.256-.004.258-.001.258.001zm-9.258 20.499v.01l.001.021.003.021.004.022.005.021.006.022.007.022.009.023.01.022.011.023.012.023.013.023.015.023.016.024.017.023.018.024.019.024.021.024.022.025.023.024.024.025.052.049.056.05.061.051.066.051.07.051.075.051.079.052.084.052.088.052.092.052.097.052.102.051.105.052.11.052.114.051.119.051.123.051.127.05.131.05.135.05.139.048.144.049.147.047.152.047.155.047.16.045.163.045.167.043.171.043.176.041.178.041.183.039.187.039.19.037.194.035.197.035.202.033.204.031.209.03.212.029.216.027.219.025.222.024.226.021.23.02.233.018.236.016.24.015.243.012.246.01.249.008.253.005.256.004.259.001.26-.001.257-.004.254-.005.25-.008.247-.011.244-.012.241-.014.237-.016.233-.018.231-.021.226-.021.224-.024.22-.026.216-.027.212-.028.21-.031.205-.031.202-.034.198-.034.194-.036.191-.037.187-.039.183-.04.179-.04.175-.042.172-.043.168-.044.163-.045.16-.046.155-.046.152-.047.148-.048.143-.049.139-.049.136-.05.131-.05.126-.05.123-.051.118-.052.114-.051.11-.052.106-.052.101-.052.096-.052.092-.052.088-.053.083-.051.079-.052.074-.052.07-.051.065-.051.06-.051.056-.05.051-.05.023-.024.023-.025.021-.024.02-.024.019-.024.018-.024.017-.024.015-.023.014-.024.013-.023.012-.023.01-.023.01-.022.008-.022.006-.022.006-.022.004-.022.004-.021.001-.021.001-.021v-4.127l-.077.055-.08.053-.083.054-.085.053-.087.052-.09.052-.093.051-.095.05-.097.05-.1.049-.102.049-.105.048-.106.047-.109.047-.111.046-.114.045-.115.045-.118.044-.12.043-.122.042-.124.042-.126.041-.128.04-.13.04-.132.038-.134.038-.135.037-.138.037-.139.035-.142.035-.143.034-.144.033-.147.032-.148.031-.15.03-.151.03-.153.029-.154.027-.156.027-.158.026-.159.025-.161.024-.162.023-.163.022-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.011-.178.01-.179.008-.179.008-.181.006-.182.005-.182.004-.184.003-.184.002h-.37l-.184-.002-.184-.003-.182-.004-.182-.005-.181-.006-.179-.008-.179-.008-.178-.01-.176-.011-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.022-.162-.023-.161-.024-.159-.025-.157-.026-.156-.027-.155-.027-.153-.029-.151-.03-.15-.03-.148-.031-.146-.032-.145-.033-.143-.034-.141-.035-.14-.035-.137-.037-.136-.037-.134-.038-.132-.038-.13-.04-.128-.04-.126-.041-.124-.042-.122-.042-.12-.044-.117-.043-.116-.045-.113-.045-.112-.046-.109-.047-.106-.047-.105-.048-.102-.049-.1-.049-.097-.05-.095-.05-.093-.052-.09-.051-.087-.052-.085-.053-.083-.054-.08-.054-.077-.054v4.127zm0-5.654v.011l.001.021.003.021.004.021.005.022.006.022.007.022.009.022.01.022.011.023.012.023.013.023.015.024.016.023.017.024.018.024.019.024.021.024.022.024.023.025.024.024.052.05.056.05.061.05.066.051.07.051.075.052.079.051.084.052.088.052.092.052.097.052.102.052.105.052.11.051.114.051.119.052.123.05.127.051.131.05.135.049.139.049.144.048.147.048.152.047.155.046.16.045.163.045.167.044.171.042.176.042.178.04.183.04.187.038.19.037.194.036.197.034.202.033.204.032.209.03.212.028.216.027.219.025.222.024.226.022.23.02.233.018.236.016.24.014.243.012.246.01.249.008.253.006.256.003.259.001.26-.001.257-.003.254-.006.25-.008.247-.01.244-.012.241-.015.237-.016.233-.018.231-.02.226-.022.224-.024.22-.025.216-.027.212-.029.21-.03.205-.032.202-.033.198-.035.194-.036.191-.037.187-.039.183-.039.179-.041.175-.042.172-.043.168-.044.163-.045.16-.045.155-.047.152-.047.148-.048.143-.048.139-.05.136-.049.131-.05.126-.051.123-.051.118-.051.114-.052.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.051.07-.052.065-.051.06-.05.056-.051.051-.049.023-.025.023-.024.021-.025.02-.024.019-.024.018-.024.017-.024.015-.023.014-.023.013-.024.012-.022.01-.023.01-.023.008-.022.006-.022.006-.022.004-.021.004-.022.001-.021.001-.021v-4.139l-.077.054-.08.054-.083.054-.085.052-.087.053-.09.051-.093.051-.095.051-.097.05-.1.049-.102.049-.105.048-.106.047-.109.047-.111.046-.114.045-.115.044-.118.044-.12.044-.122.042-.124.042-.126.041-.128.04-.13.039-.132.039-.134.038-.135.037-.138.036-.139.036-.142.035-.143.033-.144.033-.147.033-.148.031-.15.03-.151.03-.153.028-.154.028-.156.027-.158.026-.159.025-.161.024-.162.023-.163.022-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.011-.178.009-.179.009-.179.007-.181.007-.182.005-.182.004-.184.003-.184.002h-.37l-.184-.002-.184-.003-.182-.004-.182-.005-.181-.007-.179-.007-.179-.009-.178-.009-.176-.011-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.022-.162-.023-.161-.024-.159-.025-.157-.026-.156-.027-.155-.028-.153-.028-.151-.03-.15-.03-.148-.031-.146-.033-.145-.033-.143-.033-.141-.035-.14-.036-.137-.036-.136-.037-.134-.038-.132-.039-.13-.039-.128-.04-.126-.041-.124-.042-.122-.043-.12-.043-.117-.044-.116-.044-.113-.046-.112-.046-.109-.046-.106-.047-.105-.048-.102-.049-.1-.049-.097-.05-.095-.051-.093-.051-.09-.051-.087-.053-.085-.052-.083-.054-.08-.054-.077-.054v4.139zm0-5.666v.011l.001.02.003.022.004.021.005.022.006.021.007.022.009.023.01.022.011.023.012.023.013.023.015.023.016.024.017.024.018.023.019.024.021.025.022.024.023.024.024.025.052.05.056.05.061.05.066.051.07.051.075.052.079.051.084.052.088.052.092.052.097.052.102.052.105.051.11.052.114.051.119.051.123.051.127.05.131.05.135.05.139.049.144.048.147.048.152.047.155.046.16.045.163.045.167.043.171.043.176.042.178.04.183.04.187.038.19.037.194.036.197.034.202.033.204.032.209.03.212.028.216.027.219.025.222.024.226.021.23.02.233.018.236.017.24.014.243.012.246.01.249.008.253.006.256.003.259.001.26-.001.257-.003.254-.006.25-.008.247-.01.244-.013.241-.014.237-.016.233-.018.231-.02.226-.022.224-.024.22-.025.216-.027.212-.029.21-.03.205-.032.202-.033.198-.035.194-.036.191-.037.187-.039.183-.039.179-.041.175-.042.172-.043.168-.044.163-.045.16-.045.155-.047.152-.047.148-.048.143-.049.139-.049.136-.049.131-.051.126-.05.123-.051.118-.052.114-.051.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.052.07-.051.065-.051.06-.051.056-.05.051-.049.023-.025.023-.025.021-.024.02-.024.019-.024.018-.024.017-.024.015-.023.014-.024.013-.023.012-.023.01-.022.01-.023.008-.022.006-.022.006-.022.004-.022.004-.021.001-.021.001-.021v-4.153l-.077.054-.08.054-.083.053-.085.053-.087.053-.09.051-.093.051-.095.051-.097.05-.1.049-.102.048-.105.048-.106.048-.109.046-.111.046-.114.046-.115.044-.118.044-.12.043-.122.043-.124.042-.126.041-.128.04-.13.039-.132.039-.134.038-.135.037-.138.036-.139.036-.142.034-.143.034-.144.033-.147.032-.148.032-.15.03-.151.03-.153.028-.154.028-.156.027-.158.026-.159.024-.161.024-.162.023-.163.023-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.01-.178.01-.179.009-.179.007-.181.006-.182.006-.182.004-.184.003-.184.001-.185.001-.185-.001-.184-.001-.184-.003-.182-.004-.182-.006-.181-.006-.179-.007-.179-.009-.178-.01-.176-.01-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.023-.162-.023-.161-.024-.159-.024-.157-.026-.156-.027-.155-.028-.153-.028-.151-.03-.15-.03-.148-.032-.146-.032-.145-.033-.143-.034-.141-.034-.14-.036-.137-.036-.136-.037-.134-.038-.132-.039-.13-.039-.128-.041-.126-.041-.124-.041-.122-.043-.12-.043-.117-.044-.116-.044-.113-.046-.112-.046-.109-.046-.106-.048-.105-.048-.102-.048-.1-.05-.097-.049-.095-.051-.093-.051-.09-.052-.087-.052-.085-.053-.083-.053-.08-.054-.077-.054v4.153zm8.74-8.179l-.257.004-.254.005-.25.008-.247.011-.244.012-.241.014-.237.016-.233.018-.231.021-.226.022-.224.023-.22.026-.216.027-.212.028-.21.031-.205.032-.202.033-.198.034-.194.036-.191.038-.187.038-.183.04-.179.041-.175.042-.172.043-.168.043-.163.045-.16.046-.155.046-.152.048-.148.048-.143.048-.139.049-.136.05-.131.05-.126.051-.123.051-.118.051-.114.052-.11.052-.106.052-.101.052-.096.052-.092.052-.088.052-.083.052-.079.052-.074.051-.07.052-.065.051-.06.05-.056.05-.051.05-.023.025-.023.024-.021.024-.02.025-.019.024-.018.024-.017.023-.015.024-.014.023-.013.023-.012.023-.01.023-.01.022-.008.022-.006.023-.006.021-.004.022-.004.021-.001.021-.001.021.001.021.001.021.004.021.004.022.006.021.006.023.008.022.01.022.01.023.012.023.013.023.014.023.015.024.017.023.018.024.019.024.02.025.021.024.023.024.023.025.051.05.056.05.06.05.065.051.07.052.074.051.079.052.083.052.088.052.092.052.096.052.101.052.106.052.11.052.114.052.118.051.123.051.126.051.131.05.136.05.139.049.143.048.148.048.152.048.155.046.16.046.163.045.168.043.172.043.175.042.179.041.183.04.187.038.191.038.194.036.198.034.202.033.205.032.21.031.212.028.216.027.22.026.224.023.226.022.231.021.233.018.237.016.241.014.244.012.247.011.25.008.254.005.257.004.26.001.26-.001.257-.004.254-.005.25-.008.247-.011.244-.012.241-.014.237-.016.233-.018.231-.021.226-.022.224-.023.22-.026.216-.027.212-.028.21-.031.205-.032.202-.033.198-.034.194-.036.191-.038.187-.038.183-.04.179-.041.175-.042.172-.043.168-.043.163-.045.16-.046.155-.046.152-.048.148-.048.143-.048.139-.049.136-.05.131-.05.126-.051.123-.051.118-.051.114-.052.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.051.07-.052.065-.051.06-.05.056-.05.051-.05.023-.025.023-.024.021-.024.02-.025.019-.024.018-.024.017-.023.015-.024.014-.023.013-.023.012-.023.01-.023.01-.022.008-.022.006-.023.006-.021.004-.022.004-.021.001-.021.001-.021-.001-.021-.001-.021-.004-.021-.004-.022-.006-.021-.006-.023-.008-.022-.01-.022-.01-.023-.012-.023-.013-.023-.014-.023-.015-.024-.017-.023-.018-.024-.019-.024-.02-.025-.021-.024-.023-.024-.023-.025-.051-.05-.056-.05-.06-.05-.065-.051-.07-.052-.074-.051-.079-.052-.083-.052-.088-.052-.092-.052-.096-.052-.101-.052-.106-.052-.11-.052-.114-.052-.118-.051-.123-.051-.126-.051-.131-.05-.136-.05-.139-.049-.143-.048-.148-.048-.152-.048-.155-.046-.16-.046-.163-.045-.168-.043-.172-.043-.175-.042-.179-.041-.183-.04-.187-.038-.191-.038-.194-.036-.198-.034-.202-.033-.205-.032-.21-.031-.212-.028-.216-.027-.22-.026-.224-.023-.226-.022-.231-.021-.233-.018-.237-.016-.241-.014-.244-.012-.247-.011-.25-.008-.254-.005-.257-.004-.26-.001-.26.001z"></path></symbol></defs><defs><symbol id="mermaid-1798084470810-clock" width="24" height="24"><path transform="scale(.5)" d="M12 2c5.514 0 10 4.486 10 10s-4.486 10-10 10-10-4.486-10-10 4.486-10 10-10zm0-2c-6.627 0-12 5.373-12 12s5.373 12 12 12 12-5.373 12-12-5.373-12-12-12zm5.848 12.459c.202.038.202.333.001.372-1.907.361-6.045 1.111-6.547 1.111-.719 0-1.301-.582-1.301-1.301 0-.512.77-5.447 1.125-7.445.034-.192.312-.181.343.014l.985 6.238 5.394 1.011z"></path></symbol></defs><defs><marker id="mermaid-1798084470810-arrowhead" refX="7.9" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M -1 0 L 10 5 L 0 10 z"></path></marker></defs><defs><marker id="mermaid-1798084470810-crosshead" markerWidth="15" markerHeight="8" orient="auto" refX="4" refY="4.5"><path fill="none" stroke="#000000" stroke-width="1pt" d="M 1,2 L 6,7 M 6,2 L 1,7" style="stroke-dasharray: 0, 0;"></path></marker></defs><defs><marker id="mermaid-1798084470810-filled-head" refX="15.5" refY="7" markerWidth="20" markerHeight="28" orient="auto"><path d="M 18,7 L9,13 L14,7 L9,1 Z"></path></marker></defs><defs><marker id="mermaid-1798084470810-sequencenumber" refX="15" refY="15" markerWidth="60" markerHeight="40" orient="auto"><circle cx="15" cy="15" r="6"></circle></marker></defs><defs><marker id="mermaid-1798084470810-solidTopArrowHead" refX="7.9" refY="7.25" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 10 8 L 0 8 z"></path></marker></defs><defs><marker id="mermaid-1798084470810-solidBottomArrowHead" refX="7.9" refY="0.75" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 10 0 L 0 8 z"></path></marker></defs><defs><marker id="mermaid-1798084470810-stickTopArrowHead" refX="7.5" refY="7" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 7 7" stroke="black" stroke-width="1.5" fill="none"></path></marker></defs><defs><marker id="mermaid-1798084470810-stickBottomArrowHead" refX="7.5" refY="0" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 7 L 7 0" stroke="black" stroke-width="1.5" fill="none"></path></marker></defs><g data-et="note" data-id="i0"><rect x="43" y="40" fill="#EDF2AE" stroke="#666" width="383" height="39" class="note"></rect><text x="235" y="45" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="noteText" dy="1em" style="font-size: 16px; font-weight: 400;"><tspan x="235">UI leaks scale_rects + GFF tag filter</tspan></text></g><g data-et="note" data-id="i7"><rect x="249" y="373" fill="#EDF2AE" stroke="#666" width="326.5" height="39" class="note"></rect><text x="412" y="378" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="noteText" dy="1em" style="font-size: 16px; font-weight: 400;"><tspan x="412">Partial fail = foreign-mod lockout</tspan></text></g><text x="156" y="94" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">generate(w, h) per click</text><line x1="55" y1="127" x2="256" y2="127" class="messageLine0" data-et="message" data-id="i1" data-from="UI" data-to="HUD" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="fill: none;"></line><text x="336" y="142" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">read archives x3</text><line x1="261" y1="175" x2="411" y2="175" class="messageLine0" data-et="message" data-id="i2" data-from="HUD" data-to="ARC" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="fill: none;"></line><text x="159" y="190" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">rects (drops 76 KB)</text><line x1="259" y1="223" x2="58" y2="223" class="messageLine1" data-et="message" data-id="i3" data-from="HUD" data-to="UI" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="stroke-dasharray: 3, 3; fill: none;"></line><text x="156" y="238" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">install(w, h)</text><line x1="55" y1="271" x2="256" y2="271" class="messageLine0" data-et="message" data-id="i4" data-from="UI" data-to="HUD" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="fill: none;"></line><text x="336" y="286" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">read archives x3</text><line x1="261" y1="319" x2="411" y2="319" class="messageLine0" data-et="message" data-id="i5" data-from="HUD" data-to="ARC" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="fill: none;"></line><text x="411" y="334" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">3 non-atomic writes</text><line x1="261" y1="367" x2="560.5" y2="367" class="messageLine0" data-et="message" data-id="i6" data-from="HUD" data-to="OVR" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470810-arrowhead)" style="fill: none;"></line></svg></pre>
+              </div>
+            </div>
+
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700 mb-2">
+                After — load template once, pure preview, safe Override write
+              </div>
+              <div class="flex-1 rounded bg-white border border-stone-200 p-3 flex items-center">
+                <pre class="mermaid" data-processed="true"><svg id="mermaid-1798084470883" width="100%" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" style="max-width: 700px;" viewBox="-8 -8 700 477" role="graphics-document document" aria-roledescription="sequence"><g><rect x="566" y="426" fill="#eaeaea" stroke="#666" width="118" height="34" name="OVR" rx="3" ry="3" class="actor actor-bottom"></rect><text x="625" y="443" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="625" dy="0">OverrideStore</tspan></text></g><g><rect x="436" y="426" fill="#eaeaea" stroke="#666" width="108" height="34" name="ARC" rx="3" ry="3" class="actor actor-bottom"></rect><text x="490" y="443" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="490" dy="0">KEY+BIF</tspan></text></g><g><rect x="222" y="426" fill="#eaeaea" stroke="#666" width="114" height="34" name="TPL" rx="3" ry="3" class="actor actor-bottom"></rect><text x="279" y="443" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="279" dy="0">HudTemplate</tspan></text></g><g><rect x="0" y="426" fill="#eaeaea" stroke="#666" width="108" height="34" name="UI" rx="3" ry="3" class="actor actor-bottom"></rect><text x="54" y="443" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="54" dy="0">UI</tspan></text></g><g><line id="actor7" x1="625" y1="34" x2="625" y2="426" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="OVR" data-et="life-line" data-id="OVR"></line><g id="root-7" data-et="participant" data-type="participant" data-id="OVR"><rect x="566" y="0" fill="#eaeaea" stroke="#666" width="118" height="34" name="OVR" rx="3" ry="3" class="actor actor-top"></rect><text x="625" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="625" dy="0">OverrideStore</tspan></text></g></g><g><line id="actor6" x1="490" y1="34" x2="490" y2="426" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="ARC" data-et="life-line" data-id="ARC"></line><g id="root-6" data-et="participant" data-type="participant" data-id="ARC"><rect x="436" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="ARC" rx="3" ry="3" class="actor actor-top"></rect><text x="490" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="490" dy="0">KEY+BIF</tspan></text></g></g><g><line id="actor5" x1="279" y1="34" x2="279" y2="426" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="TPL" data-et="life-line" data-id="TPL"></line><g id="root-5" data-et="participant" data-type="participant" data-id="TPL"><rect x="222" y="0" fill="#eaeaea" stroke="#666" width="114" height="34" name="TPL" rx="3" ry="3" class="actor actor-top"></rect><text x="279" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="279" dy="0">HudTemplate</tspan></text></g></g><g><line id="actor4" x1="54" y1="34" x2="54" y2="426" class="actor-line 200" stroke-width="0.5px" stroke="#999" name="UI" data-et="life-line" data-id="UI"></line><g id="root-4" data-et="participant" data-type="participant" data-id="UI"><rect x="0" y="0" fill="#eaeaea" stroke="#666" width="108" height="34" name="UI" rx="3" ry="3" class="actor actor-top"></rect><text x="54" y="17" dominant-baseline="central" alignment-baseline="central" class="actor actor-box" style="text-anchor: middle; font-size: 16px; font-weight: 400;"><tspan x="54" dy="0">UI</tspan></text></g></g><style>#mermaid-1798084470883{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;fill:#000000;}@keyframes edge-animation-frame{from{stroke-dashoffset:0;}}@keyframes dash{to{stroke-dashoffset:0;}}#mermaid-1798084470883 .edge-animation-slow{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 50s linear infinite;stroke-linecap:round;}#mermaid-1798084470883 .edge-animation-fast{stroke-dasharray:9,5!important;stroke-dashoffset:900;animation:dash 20s linear infinite;stroke-linecap:round;}#mermaid-1798084470883 .error-icon{fill:#552222;}#mermaid-1798084470883 .error-text{fill:#552222;stroke:#552222;}#mermaid-1798084470883 .edge-thickness-normal{stroke-width:1px;}#mermaid-1798084470883 .edge-thickness-thick{stroke-width:3.5px;}#mermaid-1798084470883 .edge-pattern-solid{stroke-dasharray:0;}#mermaid-1798084470883 .edge-thickness-invisible{stroke-width:0;fill:none;}#mermaid-1798084470883 .edge-pattern-dashed{stroke-dasharray:3;}#mermaid-1798084470883 .edge-pattern-dotted{stroke-dasharray:2;}#mermaid-1798084470883 .marker{fill:#666;stroke:#666;}#mermaid-1798084470883 .marker.cross{stroke:#666;}#mermaid-1798084470883 svg{font-family:"trebuchet ms",verdana,arial,sans-serif;font-size:16px;}#mermaid-1798084470883 p{margin:0;}#mermaid-1798084470883 .actor{stroke:hsl(0, 0%, 83%);fill:#eee;stroke-width:1;}#mermaid-1798084470883 rect.actor.outer-path[data-look="neo"]{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 rect.note[data-look="neo"]{stroke:#999;fill:#666;filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 text.actor&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470883 .actor-line{stroke:hsl(0, 0%, 83%);}#mermaid-1798084470883 .innerArc{stroke-width:1.5;stroke-dasharray:none;}#mermaid-1798084470883 .messageLine0{stroke-width:1.5;stroke-dasharray:none;stroke:#333;}#mermaid-1798084470883 .messageLine1{stroke-width:1.5;stroke-dasharray:2,2;stroke:#333;}#mermaid-1798084470883 [id$="-arrowhead"] path{fill:#333;stroke:#333;}#mermaid-1798084470883 .sequenceNumber{fill:white;}#mermaid-1798084470883 [id$="-sequencenumber"]{fill:#333;}#mermaid-1798084470883 [id$="-crosshead"] path{fill:#333;stroke:#333;}#mermaid-1798084470883 .messageText{fill:#333;stroke:none;}#mermaid-1798084470883 .labelBox{stroke:hsl(0, 0%, 83%);fill:#eee;filter:none;}#mermaid-1798084470883 .labelText,#mermaid-1798084470883 .labelText&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470883 .loopText,#mermaid-1798084470883 .loopText&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470883 .sectionTitle,#mermaid-1798084470883 .sectionTitle&gt;tspan{fill:#333;stroke:none;}#mermaid-1798084470883 .loopLine{stroke-width:2px;stroke-dasharray:2,2;stroke:hsl(0, 0%, 83%);fill:hsl(0, 0%, 83%);}#mermaid-1798084470883 .note{stroke:#999;fill:#666;}#mermaid-1798084470883 .noteText,#mermaid-1798084470883 .noteText&gt;tspan{fill:#fff;stroke:none;font-weight:normal;}#mermaid-1798084470883 .activation0{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470883 .activation1{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470883 .activation2{fill:#f4f4f4;stroke:#666;}#mermaid-1798084470883 .actorPopupMenu{position:absolute;}#mermaid-1798084470883 .actorPopupMenuPanel{position:absolute;fill:#eee;box-shadow:0px 8px 16px 0px rgba(0,0,0,0.2);filter:drop-shadow(3px 5px 2px rgb(0 0 0 / 0.4));}#mermaid-1798084470883 .actor-man circle,#mermaid-1798084470883 line{fill:#eee;stroke-width:2px;}#mermaid-1798084470883 g rect.rect{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));stroke:#999;}#mermaid-1798084470883 .node .neo-node{stroke:#999;}#mermaid-1798084470883 [data-look="neo"].node rect,#mermaid-1798084470883 [data-look="neo"].cluster rect,#mermaid-1798084470883 [data-look="neo"].node polygon{stroke:url(#mermaid-1798084470883-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 [data-look="neo"].swimlane.cluster rect{filter:none;}#mermaid-1798084470883 [data-look="neo"].node path{stroke:url(#mermaid-1798084470883-gradient);stroke-width:1px;}#mermaid-1798084470883 [data-look="neo"].node .outer-path{filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 [data-look="neo"].node .neo-line path{stroke:#999;filter:none;}#mermaid-1798084470883 [data-look="neo"].node circle{stroke:url(#mermaid-1798084470883-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 [data-look="neo"].node circle .state-start{fill:#000000;}#mermaid-1798084470883 [data-look="neo"].icon-shape .icon{fill:url(#mermaid-1798084470883-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 [data-look="neo"].icon-shape .icon-neo path{stroke:url(#mermaid-1798084470883-gradient);filter:drop-shadow( 1px 2px 2px rgba(185,185,185,1));}#mermaid-1798084470883 :root{--mermaid-font-family:"trebuchet ms",verdana,arial,sans-serif;}</style><g></g><defs><symbol id="mermaid-1798084470883-computer" width="24" height="24"><path transform="scale(.5)" d="M2 2v13h20v-13h-20zm18 11h-16v-9h16v9zm-10.228 6l.466-1h3.524l.467 1h-4.457zm14.228 3h-24l2-6h2.104l-1.33 4h18.45l-1.297-4h2.073l2 6zm-5-10h-14v-7h14v7z"></path></symbol></defs><defs><symbol id="mermaid-1798084470883-database" fill-rule="evenodd" clip-rule="evenodd"><path transform="scale(.5)" d="M12.258.001l.256.004.255.005.253.008.251.01.249.012.247.015.246.016.242.019.241.02.239.023.236.024.233.027.231.028.229.031.225.032.223.034.22.036.217.038.214.04.211.041.208.043.205.045.201.046.198.048.194.05.191.051.187.053.183.054.18.056.175.057.172.059.168.06.163.061.16.063.155.064.15.066.074.033.073.033.071.034.07.034.069.035.068.035.067.035.066.035.064.036.064.036.062.036.06.036.06.037.058.037.058.037.055.038.055.038.053.038.052.038.051.039.05.039.048.039.047.039.045.04.044.04.043.04.041.04.04.041.039.041.037.041.036.041.034.041.033.042.032.042.03.042.029.042.027.042.026.043.024.043.023.043.021.043.02.043.018.044.017.043.015.044.013.044.012.044.011.045.009.044.007.045.006.045.004.045.002.045.001.045v17l-.001.045-.002.045-.004.045-.006.045-.007.045-.009.044-.011.045-.012.044-.013.044-.015.044-.017.043-.018.044-.02.043-.021.043-.023.043-.024.043-.026.043-.027.042-.029.042-.03.042-.032.042-.033.042-.034.041-.036.041-.037.041-.039.041-.04.041-.041.04-.043.04-.044.04-.045.04-.047.039-.048.039-.05.039-.051.039-.052.038-.053.038-.055.038-.055.038-.058.037-.058.037-.06.037-.06.036-.062.036-.064.036-.064.036-.066.035-.067.035-.068.035-.069.035-.07.034-.071.034-.073.033-.074.033-.15.066-.155.064-.16.063-.163.061-.168.06-.172.059-.175.057-.18.056-.183.054-.187.053-.191.051-.194.05-.198.048-.201.046-.205.045-.208.043-.211.041-.214.04-.217.038-.22.036-.223.034-.225.032-.229.031-.231.028-.233.027-.236.024-.239.023-.241.02-.242.019-.246.016-.247.015-.249.012-.251.01-.253.008-.255.005-.256.004-.258.001-.258-.001-.256-.004-.255-.005-.253-.008-.251-.01-.249-.012-.247-.015-.245-.016-.243-.019-.241-.02-.238-.023-.236-.024-.234-.027-.231-.028-.228-.031-.226-.032-.223-.034-.22-.036-.217-.038-.214-.04-.211-.041-.208-.043-.204-.045-.201-.046-.198-.048-.195-.05-.19-.051-.187-.053-.184-.054-.179-.056-.176-.057-.172-.059-.167-.06-.164-.061-.159-.063-.155-.064-.151-.066-.074-.033-.072-.033-.072-.034-.07-.034-.069-.035-.068-.035-.067-.035-.066-.035-.064-.036-.063-.036-.062-.036-.061-.036-.06-.037-.058-.037-.057-.037-.056-.038-.055-.038-.053-.038-.052-.038-.051-.039-.049-.039-.049-.039-.046-.039-.046-.04-.044-.04-.043-.04-.041-.04-.04-.041-.039-.041-.037-.041-.036-.041-.034-.041-.033-.042-.032-.042-.03-.042-.029-.042-.027-.042-.026-.043-.024-.043-.023-.043-.021-.043-.02-.043-.018-.044-.017-.043-.015-.044-.013-.044-.012-.044-.011-.045-.009-.044-.007-.045-.006-.045-.004-.045-.002-.045-.001-.045v-17l.001-.045.002-.045.004-.045.006-.045.007-.045.009-.044.011-.045.012-.044.013-.044.015-.044.017-.043.018-.044.02-.043.021-.043.023-.043.024-.043.026-.043.027-.042.029-.042.03-.042.032-.042.033-.042.034-.041.036-.041.037-.041.039-.041.04-.041.041-.04.043-.04.044-.04.046-.04.046-.039.049-.039.049-.039.051-.039.052-.038.053-.038.055-.038.056-.038.057-.037.058-.037.06-.037.061-.036.062-.036.063-.036.064-.036.066-.035.067-.035.068-.035.069-.035.07-.034.072-.034.072-.033.074-.033.151-.066.155-.064.159-.063.164-.061.167-.06.172-.059.176-.057.179-.056.184-.054.187-.053.19-.051.195-.05.198-.048.201-.046.204-.045.208-.043.211-.041.214-.04.217-.038.22-.036.223-.034.226-.032.228-.031.231-.028.234-.027.236-.024.238-.023.241-.02.243-.019.245-.016.247-.015.249-.012.251-.01.253-.008.255-.005.256-.004.258-.001.258.001zm-9.258 20.499v.01l.001.021.003.021.004.022.005.021.006.022.007.022.009.023.01.022.011.023.012.023.013.023.015.023.016.024.017.023.018.024.019.024.021.024.022.025.023.024.024.025.052.049.056.05.061.051.066.051.07.051.075.051.079.052.084.052.088.052.092.052.097.052.102.051.105.052.11.052.114.051.119.051.123.051.127.05.131.05.135.05.139.048.144.049.147.047.152.047.155.047.16.045.163.045.167.043.171.043.176.041.178.041.183.039.187.039.19.037.194.035.197.035.202.033.204.031.209.03.212.029.216.027.219.025.222.024.226.021.23.02.233.018.236.016.24.015.243.012.246.01.249.008.253.005.256.004.259.001.26-.001.257-.004.254-.005.25-.008.247-.011.244-.012.241-.014.237-.016.233-.018.231-.021.226-.021.224-.024.22-.026.216-.027.212-.028.21-.031.205-.031.202-.034.198-.034.194-.036.191-.037.187-.039.183-.04.179-.04.175-.042.172-.043.168-.044.163-.045.16-.046.155-.046.152-.047.148-.048.143-.049.139-.049.136-.05.131-.05.126-.05.123-.051.118-.052.114-.051.11-.052.106-.052.101-.052.096-.052.092-.052.088-.053.083-.051.079-.052.074-.052.07-.051.065-.051.06-.051.056-.05.051-.05.023-.024.023-.025.021-.024.02-.024.019-.024.018-.024.017-.024.015-.023.014-.024.013-.023.012-.023.01-.023.01-.022.008-.022.006-.022.006-.022.004-.022.004-.021.001-.021.001-.021v-4.127l-.077.055-.08.053-.083.054-.085.053-.087.052-.09.052-.093.051-.095.05-.097.05-.1.049-.102.049-.105.048-.106.047-.109.047-.111.046-.114.045-.115.045-.118.044-.12.043-.122.042-.124.042-.126.041-.128.04-.13.04-.132.038-.134.038-.135.037-.138.037-.139.035-.142.035-.143.034-.144.033-.147.032-.148.031-.15.03-.151.03-.153.029-.154.027-.156.027-.158.026-.159.025-.161.024-.162.023-.163.022-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.011-.178.01-.179.008-.179.008-.181.006-.182.005-.182.004-.184.003-.184.002h-.37l-.184-.002-.184-.003-.182-.004-.182-.005-.181-.006-.179-.008-.179-.008-.178-.01-.176-.011-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.022-.162-.023-.161-.024-.159-.025-.157-.026-.156-.027-.155-.027-.153-.029-.151-.03-.15-.03-.148-.031-.146-.032-.145-.033-.143-.034-.141-.035-.14-.035-.137-.037-.136-.037-.134-.038-.132-.038-.13-.04-.128-.04-.126-.041-.124-.042-.122-.042-.12-.044-.117-.043-.116-.045-.113-.045-.112-.046-.109-.047-.106-.047-.105-.048-.102-.049-.1-.049-.097-.05-.095-.05-.093-.052-.09-.051-.087-.052-.085-.053-.083-.054-.08-.054-.077-.054v4.127zm0-5.654v.011l.001.021.003.021.004.021.005.022.006.022.007.022.009.022.01.022.011.023.012.023.013.023.015.024.016.023.017.024.018.024.019.024.021.024.022.024.023.025.024.024.052.05.056.05.061.05.066.051.07.051.075.052.079.051.084.052.088.052.092.052.097.052.102.052.105.052.11.051.114.051.119.052.123.05.127.051.131.05.135.049.139.049.144.048.147.048.152.047.155.046.16.045.163.045.167.044.171.042.176.042.178.04.183.04.187.038.19.037.194.036.197.034.202.033.204.032.209.03.212.028.216.027.219.025.222.024.226.022.23.02.233.018.236.016.24.014.243.012.246.01.249.008.253.006.256.003.259.001.26-.001.257-.003.254-.006.25-.008.247-.01.244-.012.241-.015.237-.016.233-.018.231-.02.226-.022.224-.024.22-.025.216-.027.212-.029.21-.03.205-.032.202-.033.198-.035.194-.036.191-.037.187-.039.183-.039.179-.041.175-.042.172-.043.168-.044.163-.045.16-.045.155-.047.152-.047.148-.048.143-.048.139-.05.136-.049.131-.05.126-.051.123-.051.118-.051.114-.052.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.051.07-.052.065-.051.06-.05.056-.051.051-.049.023-.025.023-.024.021-.025.02-.024.019-.024.018-.024.017-.024.015-.023.014-.023.013-.024.012-.022.01-.023.01-.023.008-.022.006-.022.006-.022.004-.021.004-.022.001-.021.001-.021v-4.139l-.077.054-.08.054-.083.054-.085.052-.087.053-.09.051-.093.051-.095.051-.097.05-.1.049-.102.049-.105.048-.106.047-.109.047-.111.046-.114.045-.115.044-.118.044-.12.044-.122.042-.124.042-.126.041-.128.04-.13.039-.132.039-.134.038-.135.037-.138.036-.139.036-.142.035-.143.033-.144.033-.147.033-.148.031-.15.03-.151.03-.153.028-.154.028-.156.027-.158.026-.159.025-.161.024-.162.023-.163.022-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.011-.178.009-.179.009-.179.007-.181.007-.182.005-.182.004-.184.003-.184.002h-.37l-.184-.002-.184-.003-.182-.004-.182-.005-.181-.007-.179-.007-.179-.009-.178-.009-.176-.011-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.022-.162-.023-.161-.024-.159-.025-.157-.026-.156-.027-.155-.028-.153-.028-.151-.03-.15-.03-.148-.031-.146-.033-.145-.033-.143-.033-.141-.035-.14-.036-.137-.036-.136-.037-.134-.038-.132-.039-.13-.039-.128-.04-.126-.041-.124-.042-.122-.043-.12-.043-.117-.044-.116-.044-.113-.046-.112-.046-.109-.046-.106-.047-.105-.048-.102-.049-.1-.049-.097-.05-.095-.051-.093-.051-.09-.051-.087-.053-.085-.052-.083-.054-.08-.054-.077-.054v4.139zm0-5.666v.011l.001.02.003.022.004.021.005.022.006.021.007.022.009.023.01.022.011.023.012.023.013.023.015.023.016.024.017.024.018.023.019.024.021.025.022.024.023.024.024.025.052.05.056.05.061.05.066.051.07.051.075.052.079.051.084.052.088.052.092.052.097.052.102.052.105.051.11.052.114.051.119.051.123.051.127.05.131.05.135.05.139.049.144.048.147.048.152.047.155.046.16.045.163.045.167.043.171.043.176.042.178.04.183.04.187.038.19.037.194.036.197.034.202.033.204.032.209.03.212.028.216.027.219.025.222.024.226.021.23.02.233.018.236.017.24.014.243.012.246.01.249.008.253.006.256.003.259.001.26-.001.257-.003.254-.006.25-.008.247-.01.244-.013.241-.014.237-.016.233-.018.231-.02.226-.022.224-.024.22-.025.216-.027.212-.029.21-.03.205-.032.202-.033.198-.035.194-.036.191-.037.187-.039.183-.039.179-.041.175-.042.172-.043.168-.044.163-.045.16-.045.155-.047.152-.047.148-.048.143-.049.139-.049.136-.049.131-.051.126-.05.123-.051.118-.052.114-.051.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.052.07-.051.065-.051.06-.051.056-.05.051-.049.023-.025.023-.025.021-.024.02-.024.019-.024.018-.024.017-.024.015-.023.014-.024.013-.023.012-.023.01-.022.01-.023.008-.022.006-.022.006-.022.004-.022.004-.021.001-.021.001-.021v-4.153l-.077.054-.08.054-.083.053-.085.053-.087.053-.09.051-.093.051-.095.051-.097.05-.1.049-.102.048-.105.048-.106.048-.109.046-.111.046-.114.046-.115.044-.118.044-.12.043-.122.043-.124.042-.126.041-.128.04-.13.039-.132.039-.134.038-.135.037-.138.036-.139.036-.142.034-.143.034-.144.033-.147.032-.148.032-.15.03-.151.03-.153.028-.154.028-.156.027-.158.026-.159.024-.161.024-.162.023-.163.023-.165.021-.166.02-.167.019-.169.018-.169.017-.171.016-.173.015-.173.014-.175.013-.175.012-.177.01-.178.01-.179.009-.179.007-.181.006-.182.006-.182.004-.184.003-.184.001-.185.001-.185-.001-.184-.001-.184-.003-.182-.004-.182-.006-.181-.006-.179-.007-.179-.009-.178-.01-.176-.01-.176-.012-.175-.013-.173-.014-.172-.015-.171-.016-.17-.017-.169-.018-.167-.019-.166-.02-.165-.021-.163-.023-.162-.023-.161-.024-.159-.024-.157-.026-.156-.027-.155-.028-.153-.028-.151-.03-.15-.03-.148-.032-.146-.032-.145-.033-.143-.034-.141-.034-.14-.036-.137-.036-.136-.037-.134-.038-.132-.039-.13-.039-.128-.041-.126-.041-.124-.041-.122-.043-.12-.043-.117-.044-.116-.044-.113-.046-.112-.046-.109-.046-.106-.048-.105-.048-.102-.048-.1-.05-.097-.049-.095-.051-.093-.051-.09-.052-.087-.052-.085-.053-.083-.053-.08-.054-.077-.054v4.153zm8.74-8.179l-.257.004-.254.005-.25.008-.247.011-.244.012-.241.014-.237.016-.233.018-.231.021-.226.022-.224.023-.22.026-.216.027-.212.028-.21.031-.205.032-.202.033-.198.034-.194.036-.191.038-.187.038-.183.04-.179.041-.175.042-.172.043-.168.043-.163.045-.16.046-.155.046-.152.048-.148.048-.143.048-.139.049-.136.05-.131.05-.126.051-.123.051-.118.051-.114.052-.11.052-.106.052-.101.052-.096.052-.092.052-.088.052-.083.052-.079.052-.074.051-.07.052-.065.051-.06.05-.056.05-.051.05-.023.025-.023.024-.021.024-.02.025-.019.024-.018.024-.017.023-.015.024-.014.023-.013.023-.012.023-.01.023-.01.022-.008.022-.006.023-.006.021-.004.022-.004.021-.001.021-.001.021.001.021.001.021.004.021.004.022.006.021.006.023.008.022.01.022.01.023.012.023.013.023.014.023.015.024.017.023.018.024.019.024.02.025.021.024.023.024.023.025.051.05.056.05.06.05.065.051.07.052.074.051.079.052.083.052.088.052.092.052.096.052.101.052.106.052.11.052.114.052.118.051.123.051.126.051.131.05.136.05.139.049.143.048.148.048.152.048.155.046.16.046.163.045.168.043.172.043.175.042.179.041.183.04.187.038.191.038.194.036.198.034.202.033.205.032.21.031.212.028.216.027.22.026.224.023.226.022.231.021.233.018.237.016.241.014.244.012.247.011.25.008.254.005.257.004.26.001.26-.001.257-.004.254-.005.25-.008.247-.011.244-.012.241-.014.237-.016.233-.018.231-.021.226-.022.224-.023.22-.026.216-.027.212-.028.21-.031.205-.032.202-.033.198-.034.194-.036.191-.038.187-.038.183-.04.179-.041.175-.042.172-.043.168-.043.163-.045.16-.046.155-.046.152-.048.148-.048.143-.048.139-.049.136-.05.131-.05.126-.051.123-.051.118-.051.114-.052.11-.052.106-.052.101-.052.096-.052.092-.052.088-.052.083-.052.079-.052.074-.051.07-.052.065-.051.06-.05.056-.05.051-.05.023-.025.023-.024.021-.024.02-.025.019-.024.018-.024.017-.023.015-.024.014-.023.013-.023.012-.023.01-.023.01-.022.008-.022.006-.023.006-.021.004-.022.004-.021.001-.021.001-.021-.001-.021-.001-.021-.004-.021-.004-.022-.006-.021-.006-.023-.008-.022-.01-.022-.01-.023-.012-.023-.013-.023-.014-.023-.015-.024-.017-.023-.018-.024-.019-.024-.02-.025-.021-.024-.023-.024-.023-.025-.051-.05-.056-.05-.06-.05-.065-.051-.07-.052-.074-.051-.079-.052-.083-.052-.088-.052-.092-.052-.096-.052-.101-.052-.106-.052-.11-.052-.114-.052-.118-.051-.123-.051-.126-.051-.131-.05-.136-.05-.139-.049-.143-.048-.148-.048-.152-.048-.155-.046-.16-.046-.163-.045-.168-.043-.172-.043-.175-.042-.179-.041-.183-.04-.187-.038-.191-.038-.194-.036-.198-.034-.202-.033-.205-.032-.21-.031-.212-.028-.216-.027-.22-.026-.224-.023-.226-.022-.231-.021-.233-.018-.237-.016-.241-.014-.244-.012-.247-.011-.25-.008-.254-.005-.257-.004-.26-.001-.26.001z"></path></symbol></defs><defs><symbol id="mermaid-1798084470883-clock" width="24" height="24"><path transform="scale(.5)" d="M12 2c5.514 0 10 4.486 10 10s-4.486 10-10 10-10-4.486-10-10 4.486-10 10-10zm0-2c-6.627 0-12 5.373-12 12s5.373 12 12 12 12-5.373 12-12-5.373-12-12-12zm5.848 12.459c.202.038.202.333.001.372-1.907.361-6.045 1.111-6.547 1.111-.719 0-1.301-.582-1.301-1.301 0-.512.77-5.447 1.125-7.445.034-.192.312-.181.343.014l.985 6.238 5.394 1.011z"></path></symbol></defs><defs><marker id="mermaid-1798084470883-arrowhead" refX="7.9" refY="5" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M -1 0 L 10 5 L 0 10 z"></path></marker></defs><defs><marker id="mermaid-1798084470883-crosshead" markerWidth="15" markerHeight="8" orient="auto" refX="4" refY="4.5"><path fill="none" stroke="#000000" stroke-width="1pt" d="M 1,2 L 6,7 M 6,2 L 1,7" style="stroke-dasharray: 0, 0;"></path></marker></defs><defs><marker id="mermaid-1798084470883-filled-head" refX="15.5" refY="7" markerWidth="20" markerHeight="28" orient="auto"><path d="M 18,7 L9,13 L14,7 L9,1 Z"></path></marker></defs><defs><marker id="mermaid-1798084470883-sequencenumber" refX="15" refY="15" markerWidth="60" markerHeight="40" orient="auto"><circle cx="15" cy="15" r="6"></circle></marker></defs><defs><marker id="mermaid-1798084470883-solidTopArrowHead" refX="7.9" refY="7.25" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 10 8 L 0 8 z"></path></marker></defs><defs><marker id="mermaid-1798084470883-solidBottomArrowHead" refX="7.9" refY="0.75" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 10 0 L 0 8 z"></path></marker></defs><defs><marker id="mermaid-1798084470883-stickTopArrowHead" refX="7.5" refY="7" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 0 L 7 7" stroke="black" stroke-width="1.5" fill="none"></path></marker></defs><defs><marker id="mermaid-1798084470883-stickBottomArrowHead" refX="7.5" refY="0" markerUnits="userSpaceOnUse" markerWidth="12" markerHeight="12" orient="auto-start-reverse"><path d="M 0 7 L 7 0" stroke="black" stroke-width="1.5" fill="none"></path></marker></defs><g data-et="control-structure" data-id="i6"><line x1="47" y1="184" x2="286" y2="184" class="loopLine"></line><line x1="286" y1="184" x2="286" y2="318" class="loopLine"></line><line x1="47" y1="318" x2="286" y2="318" class="loopLine"></line><line x1="47" y1="184" x2="47" y2="318" class="loopLine"></line><polygon points="47,184 97,184 97,197 88.6,204 47,204" class="labelBox"></polygon><text x="72" y="197" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="labelText" style="font-size: 16px; font-weight: 400;">loop</text><text x="191.5" y="198" text-anchor="middle" class="loopText" style="font-size: 16px; font-weight: 400;"><tspan x="191.5">[Each resolution click]</tspan></text></g><text x="165" y="49" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">load once on folder select</text><line x1="55" y1="82" x2="275" y2="82" class="messageLine0" data-et="message" data-id="i0" data-from="UI" data-to="TPL" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="fill: none;"></line><text x="383" y="97" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">single archive pass</text><line x1="280" y1="130" x2="486" y2="130" class="messageLine0" data-et="message" data-id="i1" data-from="TPL" data-to="ARC" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="fill: none;"></line><text x="386" y="145" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">cached bases + anchors</text><line x1="489" y1="178" x2="283" y2="178" class="messageLine1" data-et="message" data-id="i2" data-from="ARC" data-to="TPL" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="stroke-dasharray: 3, 3; fill: none;"></line><text x="165" y="231" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">preview(w, h) [in-process]</text><line x1="55" y1="264" x2="275" y2="264" class="messageLine0" data-et="message" data-id="i4" data-from="UI" data-to="TPL" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="fill: none;"></line><text x="168" y="279" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">rects + control kinds</text><line x1="278" y1="312" x2="58" y2="312" class="messageLine1" data-et="message" data-id="i5" data-from="TPL" data-to="UI" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="stroke-dasharray: 3, 3; fill: none;"></line><text x="338" y="333" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">install(template, w, h)</text><line x1="55" y1="366" x2="621" y2="366" class="messageLine0" data-et="message" data-id="i7" data-from="UI" data-to="OVR" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="fill: none;"></line><text x="341" y="381" text-anchor="middle" dominant-baseline="middle" alignment-baseline="middle" class="messageText" dy="1em" style="font-size: 16px; font-weight: 400;">staged write + marker</text><line x1="624" y1="414" x2="58" y2="414" class="messageLine1" data-et="message" data-id="i8" data-from="OVR" data-to="UI" stroke-width="2" stroke="none" marker-end="url(#mermaid-1798084470883-arrowhead)" style="stroke-dasharray: 3, 3; fill: none;"></line></svg></pre>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                Stateless path functions re-read archives six times per resolution click, leak GFF tag filters and fake scaling into the UI, risk foreign-mod lockout on partial writes, and skip tests without <code class="font-mono text-xs">KOTOR_DIR</code>.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Split archive loading into a load-once in-memory HUD template for preview and generation, paired with a game-root-scoped atomic <code class="font-mono text-xs">Override</code> store using a structured marker.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>In-process tests need no <code class="font-mono">KOTOR_DIR</code></span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Locality: GFF rules leave the UI</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Six archive reads collapse to one</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Safe writes close lockout bug</span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- ============================================================
+             CANDIDATE 5 — SEAM & ADAPTERS DIAGRAM (HAND-BUILT HTML/SVG)
+             ============================================================ -->
+        <article id="c5-nvidia-profile" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">05</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Encapsulate NVIDIA driver profile &amp; undo lifecycle behind an NVAPI seam
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200">
+                Strong
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                mock
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                local-substitutable
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/nvidia.rs</span>
+            <span>src/prefs.rs</span>
+            <span>src/ui/stability.rs</span>
+            <span>src/main.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: SEAM & ADAPTERS -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <!-- BEFORE -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-3">
+                Before — 3-way split, premature undo write &amp; untestable DLL
+              </div>
+              <div class="relative flex-1 min-h-[280px]">
+                <svg class="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 420 280" preserveAspectRatio="none">
+                  <defs>
+                    <marker id="c5-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                      <path d="M0,1 L9,5 L0,9 z" fill="#64748b"></path>
+                    </marker>
+                    <marker id="c5-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+                      <path d="M0,1 L9,5 L0,9 z" fill="#dc2626"></path>
+                    </marker>
+                  </defs>
+                  <!-- stability -> nvidia -->
+                  <line x1="120" y1="60" x2="120" y2="104" class="leak-stroke" marker-end="url(#c5-red)"></line>
+                  <!-- stability -> prefs bypass -->
+                  <path d="M210,36 L305,36 L305,104" fill="none" class="leak-stroke" marker-end="url(#c5-red)"></path>
+                  <!-- nvidia -> prefs (save undo BEFORE write) -->
+                  <line x1="215" y1="142" x2="256" y2="142" class="leak-stroke" marker-end="url(#c5-red)"></line>
+                  <!-- nvidia -> nvapi64.dll -->
+                  <line x1="120" y1="184" x2="120" y2="218" class="flow-stroke" marker-end="url(#c5-gray)"></line>
+                  <!-- prefs -> %APPDATA% -->
+                  <line x1="335" y1="184" x2="335" y2="218" class="flow-stroke" marker-end="url(#c5-gray)"></line>
+                </svg>
+
+                <!-- Top: UI Stability -->
+                <div class="absolute left-4 top-2 w-[48%] bg-white border border-slate-300 rounded px-3 py-2">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/stability.rs</div>
+                  <div class="text-[10px] text-red-700 leading-tight mt-0.5">
+                    Hardcodes 0x20C1221E &amp; safe == 2/0 · calls prefs directly
+                  </div>
+                </div>
+
+                <!-- Middle Left: nvidia.rs -->
+                <div class="absolute left-4 top-[106px] w-[48%] bg-white border border-slate-300 rounded px-3 py-2">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">nvidia.rs</div>
+                  <div class="text-[10px] text-red-700 leading-tight mt-0.5">
+                    Saves undo BEFORE write · corrupt parse wipes undo
+                  </div>
+                </div>
+
+                <!-- Middle Right: prefs.rs -->
+                <div class="absolute right-2 top-[106px] w-[36%] bg-amber-50 border border-amber-300 rounded px-2.5 py-2">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-amber-950">prefs.rs</div>
+                  <div class="text-[10px] text-amber-900 leading-tight mt-0.5">
+                    4 shallow nvidia_undo pass-throughs
+                  </div>
+                </div>
+
+                <!-- Bottom: Hardcoded Globals -->
+                <div class="absolute left-4 bottom-2 w-[48%] bg-slate-200/80 border border-slate-400 rounded px-3 py-2 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider text-slate-700">nvapi64.dll (global)</div>
+                  <div class="text-[9px] text-slate-500">0 behavioral tests</div>
+                </div>
+                <div class="absolute right-2 bottom-2 w-[36%] bg-slate-200/80 border border-slate-400 rounded px-2.5 py-2 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider text-slate-700">%APPDATA% (global)</div>
+                  <div class="text-[9px] text-slate-500">fixed path</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- AFTER -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col justify-between gap-2.5">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700">
+                After — one deep module over an injected NVAPI seam
+              </div>
+
+              <!-- Callers -->
+              <div class="grid grid-cols-2 gap-2.5">
+                <div class="bg-white border border-slate-300 rounded px-2.5 py-1.5 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/stability.rs</div>
+                  <div class="text-[9px] text-slate-500">renders rows &amp; can_restore</div>
+                </div>
+                <div class="bg-white border border-slate-300 rounded px-2.5 py-1.5 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">main.rs CLI</div>
+                  <div class="text-[9px] text-slate-500">--nvidia-status</div>
+                </div>
+              </div>
+
+              <!-- Deep Module -->
+              <div class="deep-module rounded-lg p-3 text-slate-100">
+                <div class="flex items-center justify-between">
+                  <span class="text-xs font-mono uppercase tracking-wider font-semibold text-emerald-300">
+                    NvidiaProfile
+                  </span>
+                  <span class="text-[10px] font-mono text-slate-400">deep module</span>
+                </div>
+                <div class="text-[10px] text-slate-300 mt-1 leading-snug">
+                  Owns setting metadata, safe predicates, strict undo parsing, verified write ordering &amp; legacy undo path
+                </div>
+              </div>
+
+              <!-- Dashed Seam -->
+              <div class="relative flex items-center justify-center py-0.5">
+                <div class="w-full border-t-2 border-dashed border-slate-500"></div>
+                <span class="absolute bg-stone-50 px-2 text-[9px] font-mono uppercase tracking-widest text-slate-600">
+                  DrsBackend seam + undo dir
+                </span>
+              </div>
+
+              <!-- Two Real Adapters -->
+              <div class="grid grid-cols-2 gap-2.5">
+                <div class="bg-white border border-slate-400 rounded px-2.5 py-2 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">NvapiAdapter</div>
+                  <div class="text-[9px] text-slate-500">prod: nvapi64.dll + %APPDATA%</div>
+                </div>
+                <div class="bg-emerald-50 border border-emerald-400 rounded px-2.5 py-2 text-center">
+                  <div class="text-[10px] font-mono uppercase tracking-wider font-semibold text-emerald-900">MockDrsAdapter</div>
+                  <div class="text-[9px] text-emerald-700">tests: in-memory + temp dir</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                One driver-profile lifecycle splits across <code class="font-mono text-xs">nvidia.rs</code>, four shallow <code class="font-mono text-xs">prefs.rs</code> pass-throughs, and hardcoded IDs in <code class="font-mono text-xs">ui/stability.rs</code>, saving undo state before driver writes succeed and preventing behavioral tests.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Absorb NVIDIA undo persistence and setting metadata into one deep driver-profile module over an injected NVAPI seam with validated write-and-restore ordering.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Delete 4 shallow <code class="font-mono">prefs.rs</code> pass-throughs</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Two adapters justify the NVAPI seam</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>UI drops hex IDs and <code class="font-mono">prefs</code></span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Test failure paths without a GPU</span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+
+        <!-- ============================================================
+             CANDIDATE 6 — CROSS-SECTION (HORIZONTAL BANDS)
+             ============================================================ -->
+        <article id="c6-display-shell" class="bg-white rounded-xl border border-stone-200 shadow-sm p-6 space-y-5">
+          <div class="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <span class="text-xs font-mono text-slate-400">06</span>
+              <h2 class="text-xl font-serif font-semibold text-slate-900">
+                Extract display-selection &amp; INI policy from <code class="font-mono text-lg">SuiteApp</code>’s 20-field seam
+              </h2>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                Worth exploring
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                in-process
+              </span>
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-mono bg-stone-100 text-slate-700 border border-stone-200">
+                local-substitutable
+              </span>
+            </div>
+          </div>
+
+          <div class="font-mono text-xs text-slate-500 flex flex-wrap gap-x-3 gap-y-1">
+            <span>src/display.rs</span>
+            <span>src/ini.rs</span>
+            <span>src/ui/mod.rs</span>
+            <span>src/ui/widescreen.rs</span>
+            <span>src/ui/pazaak.rs</span>
+            <span>src/ui/stability.rs</span>
+            <span>src/ui/diagnostics.rs</span>
+          </div>
+
+          <!-- BEFORE / AFTER: CROSS-SECTION BANDS -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+            <!-- BEFORE -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-3">
+                Before — 6 leaked bands inside SuiteApp + 4 scattered display/INI files
+              </div>
+              <div class="flex-1 flex flex-col justify-between gap-1.5">
+                <div class="h-10 border-l-4 border-red-500 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ui/widescreen.rs</span>
+                  <span class="text-[10px] text-red-700">mutates fullscreen mid-render</span>
+                </div>
+                <div class="h-10 border-l-4 border-red-500 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">SuiteApp::pick_default / fix_refresh</span>
+                  <span class="text-[10px] text-red-700">duplicates &gt; 1.4 rule · untestable</span>
+                </div>
+                <div class="h-10 border-l-4 border-amber-500 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">20 pub(crate) fields</span>
+                  <span class="text-[10px] text-amber-800">all 4 tabs read/mutate + 4× pending_toggle</span>
+                </div>
+                <div class="h-10 border-l-4 border-slate-400 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">--screenshot harness (4 fields)</span>
+                  <span class="text-[10px] text-slate-500">mixed into app struct</span>
+                </div>
+                <div class="h-10 border-l-4 border-slate-400 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">display.rs</span>
+                  <span class="text-[10px] text-slate-500">pure helpers only (no selection state)</span>
+                </div>
+                <div class="h-10 border-l-4 border-red-500 bg-white rounded-r px-3 flex items-center justify-between shadow-sm">
+                  <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">ini.rs</span>
+                  <span class="text-[10px] text-red-700">2× backup code · 0 file-policy tests</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- AFTER -->
+            <div class="diag-panel rounded-lg border border-stone-200 bg-stone-50/70 p-4 flex flex-col">
+              <div class="text-[11px] font-mono uppercase tracking-widest text-emerald-700 mb-3">
+                After — consolidated UI shell + deep display/INI policy module
+              </div>
+              <div class="flex-1 flex flex-col justify-between gap-2.5">
+                <!-- Thin UI shell band -->
+                <div class="border-l-4 border-slate-700 bg-white border border-stone-200 rounded-r px-3.5 py-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[10px] font-mono uppercase tracking-wider font-semibold text-slate-800">
+                      UI Shell &amp; 4 Tabs
+                    </span>
+                    <span class="text-[10px] font-mono text-slate-500">narrow action seam</span>
+                  </div>
+                  <div class="text-[10px] text-slate-500 mt-0.5">
+                    Tabs return UI intents instead of mutating 20 fields · private screenshot helper extracted
+                  </div>
+                </div>
+
+                <!-- Dashed seam -->
+                <div class="relative flex items-center justify-center py-0.5">
+                  <div class="w-full border-t-2 border-dashed border-slate-500"></div>
+                  <span class="absolute bg-stone-50 px-2 text-[9px] font-mono uppercase tracking-widest text-slate-600">
+                    seam
+                  </span>
+                </div>
+
+                <!-- Deep Display + INI Band -->
+                <div class="deep-module rounded-lg p-4 flex-1 text-slate-100 flex flex-col justify-between">
+                  <div>
+                    <div class="flex items-center justify-between">
+                      <span class="text-xs font-mono uppercase tracking-wider font-semibold text-emerald-300">
+                        DisplayPolicy &amp; IniStore
+                      </span>
+                      <span class="text-[10px] font-mono text-slate-400">deep module</span>
+                    </div>
+                    <p class="text-[11px] text-slate-300 mt-1.5 leading-snug">
+                      Owns initial resolution fallback, widescreen filter, refresh clamping, windowed rule, and single backup-before-write <code class="font-mono text-emerald-200">swkotor.ini</code> persistence.
+                    </p>
+                  </div>
+                  <div class="flex flex-wrap gap-2 mt-3">
+                    <span class="text-[10px] font-mono bg-slate-800 border border-slate-700 text-slate-300 px-2 py-0.5 rounded">
+                      in-process clamping tests
+                    </span>
+                    <span class="text-[10px] font-mono bg-slate-800 border border-slate-700 text-slate-300 px-2 py-0.5 rounded">
+                      temp-dir INI policy tests
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1 border-t border-stone-100 text-sm">
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Problem</div>
+              <p class="text-slate-700 leading-snug">
+                Display invariants and INI persistence scatter across four modules while <code class="font-mono text-xs">SuiteApp</code> exposes 20 <code class="font-mono text-xs">pub(crate)</code> fields to every tab, forcing mid-render mutations and four duplicated borrow workarounds.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Solution</div>
+              <p class="text-slate-700 leading-snug">
+                Consolidate display-selection invariants and deduplicated INI backup/write rules behind one deep module, narrowing <code class="font-mono text-xs">SuiteApp</code> to UI state plus a private screenshot helper.
+              </p>
+            </div>
+            <div>
+              <div class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Wins</div>
+              <ul class="space-y-1 text-slate-700 text-xs">
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Locality: display rules leave render code</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>In-process tests cover defaults &amp; clamping</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>Shrink 20-field <code class="font-mono">pub(crate)</code> tab seam</span></li>
+                <li class="flex gap-1.5"><span class="text-emerald-600">•</span><span>One backup-before-write path in <code class="font-mono">ini</code></span></li>
+              </ul>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- TOP RECOMMENDATION -->
+      <section id="top-recommendation" class="pt-4">
+        <div class="deep-module rounded-xl p-7 text-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-6">
+          <div class="space-y-2 max-w-2xl">
+            <p class="text-xs font-mono uppercase tracking-widest text-emerald-400">Top Recommendation — Start Here</p>
+            <h2 class="text-2xl font-serif font-semibold text-white">
+              01 · Collapse multi-artifact install &amp; patch workflows into one deep installation module
+            </h2>
+            <p class="text-sm text-slate-300 leading-relaxed">
+              Every user workflow in <code class="font-mono text-xs text-emerald-200">kotor-patcher-suite</code> must keep <code class="font-mono text-xs text-emerald-200">swkotor.exe</code>, <code class="font-mono text-xs text-emerald-200">Override/</code>, <code class="font-mono text-xs text-emerald-200">swkotor.ini</code>, and patch history consistent, so placing one deep <code class="font-mono text-xs text-emerald-200">local-substitutable</code> installation module at that seam delivers the highest immediate <strong class="text-white">leverage</strong>, <strong class="text-white">locality</strong>, and end-to-end testability while giving candidates 02–06 a single home to plug into.
+            </p>
+          </div>
+          <a href="file:///C:/Users/evild/AppData/Local/Temp/architecture-review-20261223-194726.html#c1-game-install" class="shrink-0 inline-flex items-center justify-center px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-mono text-xs font-semibold uppercase tracking-wider transition-colors">
+            Jump to Candidate 01 ↑
+          </a>
+        </div>
+      </section>
+    </main>
+  
+
+<div class="mermaidTooltip" style="opacity: 0; position: absolute; text-align: center; max-width: 200px; padding: 2px; font-size: 12px; background: rgb(255, 255, 222); border: 1px solid rgb(51, 51, 51); border-radius: 2px; pointer-events: none; z-index: 100;"></div></body></html>
