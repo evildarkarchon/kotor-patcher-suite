@@ -96,16 +96,31 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         });
 }
 
-/// Renders a compact monospace tag (e.g. virtual address `0x5f0c60`).
-pub fn code_pill(ui: &mut egui::Ui, text: &str) {
+fn code_pill_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_DEEP)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
+}
+
+/// Renders a compact monospace tag (e.g. virtual address `0x5f0c60`).
+pub fn code_pill(ui: &mut egui::Ui, text: &str) {
+    code_pill_frame().show(ui, |ui| {
+        ui.label(RichText::new(text).size(11.0).monospace().color(MUTED));
+    });
+}
+
+/// Renders a compact monospace tag from a static prefix and value without heap concatenation.
+pub fn code_pill_prefixed(ui: &mut egui::Ui, prefix: &str, text: &str) {
+    code_pill_frame().show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(RichText::new(prefix).size(11.0).monospace().color(MUTED));
             ui.label(RichText::new(text).size(11.0).monospace().color(MUTED));
         });
+    });
 }
 
 /// Renders a primary gold action button.

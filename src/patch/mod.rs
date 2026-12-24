@@ -3,8 +3,8 @@
 //!
 //! Combines:
 //! - Widescreen & HUD routing patches (from `kotor-widescreen`)
-//! - Pazaak mini-game fixes (from `kotor-pazaak-patcher`)
-//! - Stability & experimental input/video fixes
+//! - Pazaak mini-game patches (from `kotor-pazaak-patcher`)
+//! - Large Address Aware & experimental input/video stability patches
 //!
 //! ## Unified `.text` Code Cave Allocation (`0x73C1D0`..`0x73D000`)
 //!
@@ -121,6 +121,7 @@ pub struct PatchMeta {
     pub experimental: bool,
     pub explanation: &'static str,
     pub addresses: &'static str,
+    pub hook_label: &'static str,
     pub hook_addresses: &'static str,
     pub cave_addresses: Option<&'static str>,
 }
@@ -308,12 +309,13 @@ impl ExeImage {
 
             let target_pe = staged.get_or_insert_with(|| self.pe.clone());
 
-            if id == PatchId::PazaakReseedShuffle && st == PatchState::Legacy {
-                let legacy_len = catalog::legacy_python_reseed().helper.len();
-                let old_off = target_pe
-                    .va_to_file_offset(catalog::VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER, legacy_len)
-                    .ok_or("Legacy Pazaak cave offset is outside PE sections.")?;
-                target_pe.data[old_off..old_off + legacy_len].fill(0);
+            if st == PatchState::Legacy {
+                if let Some((va, len)) = catalog::legacy_cave_to_clear(id) {
+                    let old_off = target_pe
+                        .va_to_file_offset(va, len)
+                        .ok_or("Legacy Pazaak cave offset is outside PE sections.")?;
+                    target_pe.data[old_off..old_off + len].fill(0);
+                }
             }
 
             for s in &entry.sites {
@@ -409,23 +411,7 @@ fn slice_at_va(pe: &PeImage, va: u32, len: usize) -> Option<&[u8]> {
 /// Checks whether standalone Python `pazaak_patcher.py`'s `reseed-shuffle` layout (helper at
 /// `0x73CF00`) is installed in `pe`.
 fn is_legacy_python_reseed(pe: &PeImage) -> bool {
-    let entry = catalog::entry(PatchId::PazaakReseedShuffle);
-    let legacy = catalog::legacy_python_reseed();
-
-    let deck_hook_ok = slice_at_va(pe, entry.sites[0].virtual_address, entry.sites[0].patched.len())
-        == Some(entry.sites[0].patched.as_slice());
-    let hand_hook_ok = slice_at_va(pe, entry.sites[1].virtual_address, entry.sites[1].patched.len())
-        == Some(entry.sites[1].patched.as_slice());
-    let deck_cave_ok = slice_at_va(pe, entry.sites[2].virtual_address, legacy.deck_cave.len())
-        == Some(legacy.deck_cave.as_slice());
-    let hand_cave_ok = slice_at_va(pe, entry.sites[3].virtual_address, legacy.hand_cave.len())
-        == Some(legacy.hand_cave.as_slice());
-    let helper_old_ok = slice_at_va(pe, catalog::VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER, legacy.helper.len())
-        == Some(legacy.helper.as_slice());
-    let helper_new_empty = slice_at_va(pe, entry.sites[4].virtual_address, entry.sites[4].original.len())
-        == Some(entry.sites[4].original.as_slice());
-
-    deck_hook_ok && hand_hook_ok && deck_cave_ok && hand_cave_ok && helper_old_ok && helper_new_empty
+    catalog::matches_legacy_python_reseed(|va, len| slice_at_va(pe, va, len))
 }
 
 fn state_in(pe: &PeImage, id: PatchId) -> PatchState {
@@ -645,6 +631,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn from_bytes_fails_fast_on_non_pe32_optional_header_even_with_x86_machine() {
+        // PE32+ (0x020B) optional header with machine == i386 (0x014C)
+        let mut pe32_plus = synthetic_stock_pe();
+        assert_eq!(&pe32_plus[0x84..0x86], &0x014Cu16.to_le_bytes());
+        pe32_plus[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        let err = ExeImage::from_bytes(pe32_plus).unwrap_err();
+        assert!(err.contains("0x020b"), "unexpected error: {err}");
+
+        // Invalid optional header magic with machine == i386 (0x014C)
+        let mut invalid_magic = synthetic_stock_pe();
+        invalid_magic[0x98..0x9A].copy_from_slice(&0x0000u16.to_le_bytes());
+        let err = ExeImage::from_bytes(invalid_magic).unwrap_err();
+        assert!(err.contains("0x0000"), "unexpected error: {err}");
+    }
+
+    #[test]
     fn all_eight_patches_coexist_are_idempotent_and_round_trip_byte_identically() {
         let stock = synthetic_stock_pe();
         let mut img = ExeImage::from_bytes(stock.clone()).unwrap();
@@ -838,6 +840,17 @@ pub(crate) mod tests {
         assert_eq!(img.as_bytes(), legacy_bytes.as_slice());
     }
 
+    /// Plants earlier-suite `movies-keep-screen` (`EB 1F` jump at `0x403EA7`) legacy bytes into a
+    /// 1:1 synthetic PE32 image.
+    fn plant_legacy_movies_keep_screen(bytes: &mut [u8]) {
+        bytes[0x00_3D87..0x00_3D87 + 2].copy_from_slice(&[0xEB, 0x1D]);
+        bytes[0x00_3EA7..0x00_3EA7 + 33].copy_from_slice(&[
+            0xEB, 0x1F, 0xF0, 0xD1, 0x78, 0x00, 0x80, 0x02, 0x00, 0x00, 0x75, 0x1E, 0x81, 0x3D,
+            0xF4, 0xD1, 0x78, 0x00, 0xE0, 0x01, 0x00, 0x00, 0x75, 0x12, 0x80, 0x3D, 0xF8, 0xD1,
+            0x78, 0x00, 0x20, 0x75, 0x09,
+        ]);
+    }
+
     /// Plants earlier-suite `release-held-keys` (mouse-clearing cave) and `movies-keep-screen`
     /// (`EB 1F` jump at `0x403EA7`) legacy bytes into a 1:1 synthetic PE32 image.
     fn plant_earlier_suite_legacy_patches(bytes: &mut [u8]) {
@@ -850,12 +863,7 @@ pub(crate) mod tests {
             0xE9, 0xF6, 0x60, 0xEA, 0xFF,
         ]);
         // MoviesKeepScreen: patched site 1 at 0x403D87 + legacy site 2 at 0x403EA7
-        bytes[0x00_3D87..0x00_3D87 + 2].copy_from_slice(&[0xEB, 0x1D]);
-        bytes[0x00_3EA7..0x00_3EA7 + 33].copy_from_slice(&[
-            0xEB, 0x1F, 0xF0, 0xD1, 0x78, 0x00, 0x80, 0x02, 0x00, 0x00, 0x75, 0x1E, 0x81, 0x3D,
-            0xF4, 0xD1, 0x78, 0x00, 0xE0, 0x01, 0x00, 0x00, 0x75, 0x12, 0x80, 0x3D, 0xF8, 0xD1,
-            0x78, 0x00, 0x20, 0x75, 0x09,
-        ]);
+        plant_legacy_movies_keep_screen(bytes);
     }
 
     #[test]
@@ -937,12 +945,7 @@ pub(crate) mod tests {
         // Legacy Python reseed-shuffle at 0x73CF00
         plant_legacy_python_reseed(&mut bytes);
         // Earlier-suite legacy MoviesKeepScreen
-        bytes[0x00_3D87..0x00_3D87 + 2].copy_from_slice(&[0xEB, 0x1D]);
-        bytes[0x00_3EA7..0x00_3EA7 + 33].copy_from_slice(&[
-            0xEB, 0x1F, 0xF0, 0xD1, 0x78, 0x00, 0x80, 0x02, 0x00, 0x00, 0x75, 0x1E, 0x81, 0x3D,
-            0xF4, 0xD1, 0x78, 0x00, 0xE0, 0x01, 0x00, 0x00, 0x75, 0x12, 0x80, 0x3D, 0xF8, 0xD1,
-            0x78, 0x00, 0x20, 0x75, 0x09,
-        ]);
+        plant_legacy_movies_keep_screen(&mut bytes);
         // Partial PazaakAlternateFirstTurn: patched hook at 0x67E783, stock zeros at 0x73CF20
         bytes[0x27_E783..0x27_E783 + 10]
             .copy_from_slice(&[0xE9, 0x98, 0xE7, 0x0B, 0x00, 0x90, 0x90, 0x90, 0x90, 0x90]);
@@ -1039,18 +1042,23 @@ pub(crate) mod tests {
             assert!(!meta.short_name.is_empty());
             assert!(!meta.explanation.is_empty());
             assert!(!meta.addresses.is_empty());
+            assert!(meta.hook_label == "hook: " || meta.hook_label == "hooks: ");
             assert!(!meta.hook_addresses.is_empty());
         }
 
         let reseed = PatchId::PazaakReseedShuffle.meta();
+        assert_eq!(reseed.hook_label, "hooks: ");
         assert_eq!(reseed.hook_addresses, "0x6e4730, 0x6e4580");
         assert_eq!(reseed.cave_addresses, Some("0x73cf60, 0x73cf80, 0x73cfa0"));
         assert_eq!(reseed.addresses, "0x6e4730, 0x6e4580, 0x73cf60, 0x73cf80, 0x73cfa0");
 
         let alt = PatchId::PazaakAlternateFirstTurn.meta();
+        assert_eq!(alt.hook_label, "hook: ");
         assert_eq!(alt.hook_addresses, "0x67e783");
         assert_eq!(alt.cave_addresses, Some("0x73cf20"));
 
+        assert_eq!(PatchId::HudRouting.meta().hook_label, "hooks: ");
+        assert_eq!(PatchId::ResolutionGate.meta().hook_label, "hook: ");
         assert_eq!(PatchId::ResolutionGate.meta().cave_addresses, None);
 
         // Glossary-aligned PatchState labels and predicates
@@ -1158,6 +1166,39 @@ pub(crate) mod tests {
         assert!(commit_patches(&exe, noop_plan).unwrap().is_empty());
         assert!(find_backup(&exe).is_none());
         assert_eq!(fs::read(&exe).unwrap(), stale);
+
+        // Error path 1: corrupted patch site aborts plan_patches with zero disk writes, no .tmp, and no Stock Backup
+        fs::write(&exe, &stock).unwrap();
+        corrupt_patch_site(&exe, PatchId::HudRouting);
+        let corrupted = fs::read(&exe).unwrap();
+        let err = plan_patches(&exe, &[PatchId::ResolutionGate, PatchId::HudRouting], true)
+            .err()
+            .expect("plan_patches must fail on corrupted site");
+        assert!(err.contains("unexpected bytes"), "unexpected error: {err}");
+        assert_eq!(fs::read(&exe).unwrap(), corrupted);
+        assert!(find_backup(&exe).is_none());
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["swkotor.exe"]);
+
+        // Error path 2: single-patch ReleaseHeldKeys against Legacy Patch reseed-shuffle leaves disk untouched
+        let mut legacy_reseed = stock.clone();
+        plant_legacy_python_reseed(&mut legacy_reseed);
+        fs::write(&exe, &legacy_reseed).unwrap();
+        let err = plan_patches(&exe, &[PatchId::ReleaseHeldKeys], true)
+            .err()
+            .expect("plan_patches must refuse ReleaseHeldKeys when legacy reseed occupies 0x73cf00");
+        assert!(err.contains("reseed-shuffle"), "missing reseed-shuffle hint: {err}");
+        assert!(err.contains("0x73cf00"), "missing 0x73cf00 hint: {err}");
+        assert_eq!(fs::read(&exe).unwrap(), legacy_reseed);
+        assert!(find_backup(&exe).is_none());
+        let entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["swkotor.exe"]);
 
         // First actual diff from stock creates swkotor.exe.suite-backup and leaves zero .tmp files
         fs::write(&exe, &stock).unwrap();

@@ -633,16 +633,16 @@ mod tests {
     }
 
     #[test]
-    fn inspect_surfaces_legacy_exe_backup_alongside_ini_backup() {
+    fn inspect_surfaces_legacy_stock_backup_paths() {
         let (dir, _) = make_synthetic_install("legacy-backup");
-        let legacy_exe_backup = dir.join("swkotor.exe.pazaak-backup");
-        fs::write(&legacy_exe_backup, b"legacy").unwrap();
-        let ini_backup = ini::backup_path(&dir.join("swkotor.ini"));
-        fs::write(&ini_backup, b"ini").unwrap();
+        let legacy_stock_backup = dir.join("swkotor.exe.pazaak-backup");
+        fs::write(&legacy_stock_backup, b"legacy").unwrap();
+        let ini_stock_backup = ini::backup_path(&dir.join("swkotor.ini"));
+        fs::write(&ini_stock_backup, b"ini").unwrap();
 
         let status = GameInstall::open(&dir).unwrap().inspect().unwrap();
-        assert_eq!(status.exe_backup, Some(legacy_exe_backup));
-        assert_eq!(status.ini_backup, Some(ini_backup));
+        assert_eq!(status.exe_backup, Some(legacy_stock_backup));
+        assert_eq!(status.ini_backup, Some(ini_stock_backup));
 
         let _ = fs::remove_dir_all(&dir);
     }

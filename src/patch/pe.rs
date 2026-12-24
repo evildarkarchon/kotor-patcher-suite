@@ -48,6 +48,12 @@ impl PeImage {
         if sec_table > data.len() || opt_size < 68 {
             return Err("PE optional header is truncated.".into());
         }
+        let opt_magic = u16_le(&data, opt)?;
+        if opt_magic != 0x010B {
+            return Err(format!(
+                "Unexpected PE optional header magic 0x{opt_magic:04x}; expected PE32 (0x010b)."
+            ));
+        }
         let image_base = u32_le(&data, opt + 28)?;
         let checksum_offset = opt + 64;
 

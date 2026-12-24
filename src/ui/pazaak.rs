@@ -69,11 +69,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                             ui.label(RichText::new(meta.explanation).size(12.5).color(theme::MUTED));
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                let hook_label = if meta.hook_addresses.contains(',') { "hooks" } else { "hook" };
-                                theme::code_pill(ui, &format!("{hook_label}: {}", meta.hook_addresses));
+                                theme::code_pill_prefixed(ui, meta.hook_label, meta.hook_addresses);
                                 if let Some(caves) = meta.cave_addresses {
-                                    let cave_label = if caves.contains(',') { "caves" } else { "cave" };
-                                    theme::code_pill(ui, &format!("{cave_label}: {caves}"));
+                                    theme::code_pill_prefixed(ui, "caves: ", caves);
                                 }
                             });
                         });

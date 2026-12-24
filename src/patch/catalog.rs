@@ -28,21 +28,23 @@ const STATE_OPPONENT_TURN: i32 = 5;
 
 /// Main-deck Fisher–Yates shuffle prologue (`SUB ESP, 0x14c`).
 const VA_DECK_SHUFFLE: u32 = 0x006E_4730;
+const DECK_SHUFFLE_ORIG: [u8; 6] = [0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00];
 /// 4-card hand deal prologue (`PUSH EBX; PUSH EBP; PUSH ESI; PUSH EDI; MOV EDI, [ESP+0x14]`).
 const VA_HAND_DEAL: u32 = 0x006E_4580;
+const HAND_DEAL_ORIG: [u8; 8] = [0x53, 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14];
 
 // --- Non-overlapping code cave addresses ----------------------------------------------------------
 
-pub(super) const VA_CAVE_RELEASE_HELD_KEYS: u32 = 0x0073_CF00;
+const VA_CAVE_RELEASE_HELD_KEYS: u32 = 0x0073_CF00;
 const VA_CAVE_PAZAAK_ALTERNATE: u32 = 0x0073_CF20;
 const VA_CAVE_PAZAAK_DECK_SHUFFLE: u32 = 0x0073_CF60;
 const VA_CAVE_PAZAAK_HAND_DEAL: u32 = 0x0073_CF80;
 const VA_CAVE_PAZAAK_RESEED_HELPER: u32 = 0x0073_CFA0;
 /// Legacy cave address used by standalone Python `pazaak_patcher.py` for the reseed helper.
-pub(super) const VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER: u32 = 0x0073_CF00;
+const VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER: u32 = 0x0073_CF00;
 
 /// Earlier-suite `release-held-keys` cave at `0x73CF00` (cleared mouse button flag at `0x8338f4`).
-pub(super) const LEGACY_RELEASE_CAVE: &[u8] = &[
+const LEGACY_RELEASE_CAVE: &[u8] = &[
     0x83, 0x25, 0xF0, 0x38, 0x83, 0x00, 0x00,
     0x83, 0x25, 0xF4, 0x38, 0x83, 0x00, 0x00,
     0x83, 0x25, 0xF8, 0x38, 0x83, 0x00, 0x00,
@@ -50,7 +52,7 @@ pub(super) const LEGACY_RELEASE_CAVE: &[u8] = &[
 ];
 
 /// Earlier-suite `movies-keep-screen` site 2 at `0x403EA7`.
-pub(super) const LEGACY_MOVIES_SITE2: &[u8] = &[
+const LEGACY_MOVIES_SITE2: &[u8] = &[
     0xEB, 0x1F, 0xF0, 0xD1, 0x78, 0x00, 0x80, 0x02, 0x00, 0x00, 0x75, 0x1E, 0x81, 0x3D, 0xF4, 0xD1,
     0x78, 0x00, 0xE0, 0x01, 0x00, 0x00, 0x75, 0x12, 0x80, 0x3D, 0xF8, 0xD1, 0x78, 0x00, 0x20, 0x75,
     0x09,
@@ -70,12 +72,12 @@ pub(super) struct CatalogEntry {
     pub sites: Vec<CatalogSite>,
 }
 
-/// Pre-assembled byte templates for standalone Python `pazaak_patcher.py`'s legacy `reseed-shuffle`
-/// layout (helper placed at `0x73CF00`).
-pub(super) struct LegacyPythonReseed {
-    pub deck_cave: Vec<u8>,
-    pub hand_cave: Vec<u8>,
-    pub helper: Vec<u8>,
+/// Pre-assembled `(virtual_address, expected_bytes)` spans identifying standalone Python
+/// `pazaak_patcher.py`'s legacy `reseed-shuffle` layout (helper placed at `0x73CF00`), plus the
+/// legacy cave span to zero on migration or restore.
+struct LegacyPythonReseed {
+    expected_spans: [(u32, Vec<u8>); 6],
+    cave_to_clear: (u32, usize),
 }
 
 struct Catalog {
@@ -103,18 +105,7 @@ fn catalog() -> &'static Catalog {
         if let Err(err) = validate_entries(&entries) {
             panic!("invalid binary patch catalog: {err}");
         }
-        let legacy_python_reseed = LegacyPythonReseed {
-            deck_cave: build_deck_shuffle_cave(
-                VA_CAVE_PAZAAK_DECK_SHUFFLE,
-                VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER,
-            ),
-            hand_cave: build_hand_deal_cave(
-                VA_CAVE_PAZAAK_HAND_DEAL,
-                VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER,
-            ),
-            helper: build_reseed_helper(VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER),
-        };
-        Catalog { entries, legacy_python_reseed }
+        Catalog { entries, legacy_python_reseed: build_legacy_python_reseed() }
     })
 }
 
@@ -123,9 +114,25 @@ pub(super) fn entry(id: PatchId) -> &'static CatalogEntry {
     &catalog().entries[id as usize]
 }
 
-/// Returns the pre-assembled byte signatures for standalone Python `pazaak_patcher.py`.
-pub(super) fn legacy_python_reseed() -> &'static LegacyPythonReseed {
-    &catalog().legacy_python_reseed
+/// Checks whether standalone Python `pazaak_patcher.py`'s `reseed-shuffle` layout (helper at
+/// `0x73CF00`) matches the bytes supplied by `read_va`.
+pub(super) fn matches_legacy_python_reseed<'a>(
+    mut read_va: impl FnMut(u32, usize) -> Option<&'a [u8]>,
+) -> bool {
+    catalog()
+        .legacy_python_reseed
+        .expected_spans
+        .iter()
+        .all(|(va, expected)| read_va(*va, expected.len()) == Some(expected.as_slice()))
+}
+
+/// Returns `(virtual_address, len)` of any legacy code cave that must be zeroed when migrating
+/// or restoring `id` from `PatchState::Legacy`.
+pub(super) fn legacy_cave_to_clear(id: PatchId) -> Option<(u32, usize)> {
+    match id {
+        PatchId::PazaakReseedShuffle => Some(catalog().legacy_python_reseed.cave_to_clear),
+        _ => None,
+    }
 }
 
 /// Checks whether `found` matches an earlier-suite **Legacy Patch** site signature.
@@ -265,6 +272,11 @@ fn make_entry(
     sites: Vec<CatalogSite>,
 ) -> CatalogEntry {
     let addresses = format_addrs(&sites, |_| true).unwrap_or("");
+    let hook_label = if sites.iter().filter(|s| !s.is_cave).count() == 1 {
+        "hook: "
+    } else {
+        "hooks: "
+    };
     let hook_addresses = format_addrs(&sites, |s| !s.is_cave).unwrap_or("");
     let cave_addresses = format_addrs(&sites, |s| s.is_cave);
     CatalogEntry {
@@ -277,6 +289,7 @@ fn make_entry(
             experimental,
             explanation,
             addresses,
+            hook_label,
             hook_addresses,
             cave_addresses,
         },
@@ -376,12 +389,10 @@ fn build_pazaak_alternate() -> CatalogEntry {
 }
 
 fn build_pazaak_reseed() -> CatalogEntry {
-    let deck_orig = [0x81, 0xEC, 0x4C, 0x01, 0x00, 0x00];
-    let deck_hook = x86::detour_site(VA_DECK_SHUFFLE, VA_CAVE_PAZAAK_DECK_SHUFFLE, deck_orig.len());
+    let deck_hook = x86::detour_site(VA_DECK_SHUFFLE, VA_CAVE_PAZAAK_DECK_SHUFFLE, DECK_SHUFFLE_ORIG.len());
     let deck_cave = build_deck_shuffle_cave(VA_CAVE_PAZAAK_DECK_SHUFFLE, VA_CAVE_PAZAAK_RESEED_HELPER);
 
-    let hand_orig = [0x53, 0x55, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x14];
-    let hand_hook = x86::detour_site(VA_HAND_DEAL, VA_CAVE_PAZAAK_HAND_DEAL, hand_orig.len());
+    let hand_hook = x86::detour_site(VA_HAND_DEAL, VA_CAVE_PAZAAK_HAND_DEAL, HAND_DEAL_ORIG.len());
     let hand_cave = build_hand_deal_cave(VA_CAVE_PAZAAK_HAND_DEAL, VA_CAVE_PAZAAK_RESEED_HELPER);
 
     let helper = build_reseed_helper(VA_CAVE_PAZAAK_RESEED_HELPER);
@@ -394,13 +405,33 @@ fn build_pazaak_reseed() -> CatalogEntry {
         false,
         "Reseeds CRT rand() from the CPU timestamp counter (RDTSC) immediately before each 40-card main deck shuffle and 4-card side-hand deal, isolating Pazaak from the shared grass-renderer RNG.",
         vec![
-            site(VA_DECK_SHUFFLE, false, &deck_orig, &deck_hook),
-            site(VA_HAND_DEAL, false, &hand_orig, &hand_hook),
+            site(VA_DECK_SHUFFLE, false, &DECK_SHUFFLE_ORIG, &deck_hook),
+            site(VA_HAND_DEAL, false, &HAND_DEAL_ORIG, &hand_hook),
             site(VA_CAVE_PAZAAK_DECK_SHUFFLE, true, &vec![0u8; deck_cave.len()], &deck_cave),
             site(VA_CAVE_PAZAAK_HAND_DEAL, true, &vec![0u8; hand_cave.len()], &hand_cave),
             site(VA_CAVE_PAZAAK_RESEED_HELPER, true, &vec![0u8; helper.len()], &helper),
         ],
     )
+}
+
+fn build_legacy_python_reseed() -> LegacyPythonReseed {
+    let deck_hook = x86::detour_site(VA_DECK_SHUFFLE, VA_CAVE_PAZAAK_DECK_SHUFFLE, DECK_SHUFFLE_ORIG.len());
+    let hand_hook = x86::detour_site(VA_HAND_DEAL, VA_CAVE_PAZAAK_HAND_DEAL, HAND_DEAL_ORIG.len());
+    let deck_cave = build_deck_shuffle_cave(VA_CAVE_PAZAAK_DECK_SHUFFLE, VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER);
+    let hand_cave = build_hand_deal_cave(VA_CAVE_PAZAAK_HAND_DEAL, VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER);
+    let helper = build_reseed_helper(VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER);
+    let helper_len = helper.len();
+    LegacyPythonReseed {
+        expected_spans: [
+            (VA_DECK_SHUFFLE, deck_hook),
+            (VA_HAND_DEAL, hand_hook),
+            (VA_CAVE_PAZAAK_DECK_SHUFFLE, deck_cave),
+            (VA_CAVE_PAZAAK_HAND_DEAL, hand_cave),
+            (VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER, helper),
+            (VA_CAVE_PAZAAK_RESEED_HELPER, vec![0u8; helper_len]),
+        ],
+        cave_to_clear: (VA_CAVE_LEGACY_PAZAAK_RESEED_HELPER, helper_len),
+    }
 }
 
 fn build_large_address_aware() -> CatalogEntry {
