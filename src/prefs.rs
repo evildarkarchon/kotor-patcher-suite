@@ -57,7 +57,11 @@ pub fn save_play_with(slugs: &[String]) -> Result<(), String> {
     write_app_file("play-with.txt", &slugs.join("\n"))
 }
 
-/// Second-precision calendar date and time (timezone-agnostic value type).
+/// Second-precision calendar date and time.
+///
+/// The type itself is timezone-agnostic; callers distinguish UTC vs. host-local wall-clock
+/// values through explicit `*_utc` / `*_local` methods and [`crate::diagnose::HostEnv`]
+/// conversions (`local_to_utc` / `utc_to_local`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DateTime {
     pub year: u16,
@@ -85,7 +89,7 @@ impl DateTime {
         })
     }
 
-    /// Converts Unix epoch seconds (UTC) into calendar date and time.
+    /// Converts Unix epoch seconds (UTC) into a UTC calendar date and time.
     pub fn from_unix_secs(secs: i64) -> Option<Self> {
         let days = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
@@ -111,7 +115,7 @@ impl DateTime {
         })
     }
 
-    /// Converts a valid calendar date and time into Unix epoch seconds.
+    /// Validates this calendar date/time and converts it to Unix epoch seconds (treating fields as UTC).
     pub fn to_unix_secs(self) -> Option<i64> {
         if !(1..=12).contains(&self.month)
             || self.day == 0
@@ -156,12 +160,15 @@ impl DateTime {
         parse_ymd_hms(base, b'T')
     }
 
-    /// Parses an untagged legacy local timestamp (`YYYY-MM-DD HH:MM:SS`).
+    /// Parses an untagged legacy host-local wall-clock timestamp (`YYYY-MM-DD HH:MM:SS`).
+    ///
+    /// Callers must convert the returned value to UTC via `HostEnv::local_to_utc` before
+    /// comparing or sorting against canonical UTC timestamps.
     pub fn parse_legacy_local(raw: &str) -> Option<Self> {
         parse_ymd_hms(raw.trim(), b' ')
     }
 
-    /// Formats as canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// Formats a UTC `DateTime` as canonical ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
     pub fn format_utc(self) -> String {
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
@@ -169,7 +176,8 @@ impl DateTime {
         )
     }
 
-    /// Formats as local wall-clock time (`YYYY-MM-DD HH:MM:SS`), matching Windows Event Viewer.
+    /// Formats a host-local `DateTime` (converted via `HostEnv::utc_to_local`) as
+    /// `YYYY-MM-DD HH:MM:SS`, matching Windows Event Viewer.
     pub fn format_local(self) -> String {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -177,8 +185,8 @@ impl DateTime {
         )
     }
 
-    /// Formats as explicitly labeled UTC (`YYYY-MM-DD HH:MM:SS UTC`) when local timezone
-    /// conversion is unavailable.
+    /// Formats a UTC `DateTime` as explicitly labeled UTC (`YYYY-MM-DD HH:MM:SS UTC`) when
+    /// host-local timezone conversion is unavailable.
     pub fn format_utc_display(self) -> String {
         format!("{} UTC", self.format_local())
     }
@@ -202,25 +210,18 @@ fn parse_ymd_hms(s: &str, sep: u8) -> Option<DateTime> {
         return None;
     }
     let dt = DateTime {
-        year: parse_ascii_u16(&s[0..4])?,
-        month: parse_ascii_u8(&s[5..7])?,
-        day: parse_ascii_u8(&s[8..10])?,
-        hour: parse_ascii_u8(&s[11..13])?,
-        minute: parse_ascii_u8(&s[14..16])?,
-        second: parse_ascii_u8(&s[17..19])?,
+        year: parse_ascii_int(&s[0..4])?,
+        month: parse_ascii_int(&s[5..7])?,
+        day: parse_ascii_int(&s[8..10])?,
+        hour: parse_ascii_int(&s[11..13])?,
+        minute: parse_ascii_int(&s[14..16])?,
+        second: parse_ascii_int(&s[17..19])?,
     };
     dt.to_unix_secs()?;
     Some(dt)
 }
 
-fn parse_ascii_u16(s: &str) -> Option<u16> {
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse().ok()
-}
-
-fn parse_ascii_u8(s: &str) -> Option<u8> {
+fn parse_ascii_int<T: std::str::FromStr>(s: &str) -> Option<T> {
     if !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -305,7 +306,7 @@ impl PatchHistory {
         if last_summary == Some(summary) {
             return Ok(());
         }
-        if let Some(dir) = self.primary.parent() {
+        if let Some(dir) = self.primary.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let prefix = if !old.is_empty() && !old.ends_with('\n') { "\n" } else { "" };
@@ -416,7 +417,7 @@ mod tests {
         let path = dir.join("history.txt");
 
         // Seed with a legacy untagged local-time entry (without trailing newline to test boundary safety).
-        fs::write(&path, "2026-11-25 10:00:00\tPazaak fixes").unwrap();
+        fs::write(&path, "2026-11-25 10:00:00\tPazaak patches").unwrap();
 
         let history = PatchHistory::at(&path);
 
@@ -425,22 +426,22 @@ mod tests {
         assert_eq!(t1.format_utc(), "2026-11-26T03:26:05Z");
         assert_eq!(DateTime::from_unix_secs(0).unwrap().format_utc(), "1970-01-01T00:00:00Z");
 
-        history.record_at(t1, "Pazaak fixes").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "2026-11-25 10:00:00\tPazaak fixes");
+        history.record_at(t1, "Pazaak patches").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "2026-11-25 10:00:00\tPazaak patches");
 
         // Recording a changed summary appends a canonical UTC entry on a new line.
-        history.record_at(t1, "Widescreen; Pazaak fixes").unwrap();
+        history.record_at(t1, "Widescreen; Pazaak patches").unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "2026-11-25 10:00:00\tPazaak fixes\n2026-11-26T03:26:05Z\tWidescreen; Pazaak fixes\n"
+            "2026-11-25 10:00:00\tPazaak patches\n2026-11-26T03:26:05Z\tWidescreen; Pazaak patches\n"
         );
 
         // Consecutive duplicate canonical UTC entry is skipped.
         let t2 = DateTime::from_unix_secs(1_795_663_625).unwrap();
-        history.record_at(t2, "Widescreen; Pazaak fixes").unwrap();
+        history.record_at(t2, "Widescreen; Pazaak patches").unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "2026-11-25 10:00:00\tPazaak fixes\n2026-11-26T03:26:05Z\tWidescreen; Pazaak fixes\n"
+            "2026-11-25 10:00:00\tPazaak patches\n2026-11-26T03:26:05Z\tWidescreen; Pazaak patches\n"
         );
 
         // Live `record()` writes canonical UTC (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -577,5 +578,43 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_history_records_bare_relative_filename() {
+        const CHILD_ENV: &str = "KOTOR_PREFS_BARE_RELATIVE_CHILD";
+        let t1 = DateTime::from_unix_secs(1_795_663_565).unwrap();
+        let t2 = DateTime::from_unix_secs(1_795_663_625).unwrap();
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let history = PatchHistory::at("history.txt");
+            history.record_at(t1, "Large Address Aware").unwrap();
+            history.record_at(t2, "Large Address Aware").unwrap();
+            history.record_at(t2, "Widescreen; Large Address Aware").unwrap();
+            return;
+        }
+
+        let dir = temp_dir("bare-relative");
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args(["--exact", "prefs::tests::patch_history_records_bare_relative_filename"])
+            .env(CHILD_ENV, "1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        let written = fs::read_to_string(dir.join("history.txt")).ok();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "bare-relative child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert_eq!(
+            written.as_deref(),
+            Some("2026-11-26T03:26:05Z\tLarge Address Aware\n2026-11-26T03:27:05Z\tWidescreen; Large Address Aware\n")
+        );
     }
 }

@@ -137,11 +137,15 @@ pub fn save_key(ini: &Path, section: &str, key: &str, value: &str) -> Result<Str
     Ok(format!("Saved {key}={value} in swkotor.ini."))
 }
 
-pub fn hud_in_screenshots(ini: &Path) -> Option<bool> {
-    let t = fs::read_to_string(ini).ok()?;
-    get(&t, "Game Options", "GUIsInScreenShot")
+pub fn parse_hud_in_screenshots(text: &str) -> Option<bool> {
+    get(text, "Game Options", "GUIsInScreenShot")
         .and_then(|v| v.parse::<i32>().ok())
         .map(|v| v != 0)
+}
+
+pub fn hud_in_screenshots(ini: &Path) -> Option<bool> {
+    let t = fs::read_to_string(ini).ok()?;
+    parse_hud_in_screenshots(&t)
 }
 
 pub fn read_screen(ini: &Path) -> Option<ScreenSettings> {

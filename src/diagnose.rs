@@ -9,6 +9,13 @@ pub struct Item {
     pub text: String,
 }
 
+/// Windows Accessibility feature whose registry `Flags` value is queried via [`HostEnv`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessibilityKey {
+    FilterKeys,
+    StickyKeys,
+}
+
 /// Read-only boundary for external operating-system diagnostic queries.
 ///
 /// Local filesystem operations (`swkotor.ini` reads, **Game Installation** write-access probes)
@@ -16,15 +23,15 @@ pub struct Item {
 pub trait HostEnv {
     /// Returns executable names of currently running host processes.
     fn process_names(&self) -> Vec<String>;
-    /// Returns the Windows Accessibility `Flags` value for `Control Panel\Accessibility\{subkey}`.
-    fn accessibility_flags(&self, subkey: &str) -> Option<u32>;
+    /// Returns the Windows Accessibility `Flags` bitmask for the given [`AccessibilityKey`].
+    fn accessibility_flags(&self, key: AccessibilityKey) -> Option<u32>;
     /// Returns whether Print Screen is configured to open Windows Snipping Tool.
     fn print_screen_opens_snipping(&self) -> Option<bool>;
     /// Queries recent Windows Application Event Log `Application Error` (EventID 1000) XML entries.
     fn query_app_error_events_xml(&self, max_events: usize) -> Result<String, String>;
-    /// Converts a host-local wall-clock timestamp into UTC.
+    /// Converts a host-local wall-clock [`DateTime`] into a UTC [`DateTime`].
     fn local_to_utc(&self, local: DateTime) -> Option<DateTime>;
-    /// Converts a UTC timestamp into host-local wall-clock time for display.
+    /// Converts a UTC [`DateTime`] into a host-local wall-clock [`DateTime`] for display.
     fn utc_to_local(&self, utc: DateTime) -> Option<DateTime>;
 }
 
@@ -36,8 +43,8 @@ impl HostEnv for SystemHost {
         imp::process_names()
     }
 
-    fn accessibility_flags(&self, subkey: &str) -> Option<u32> {
-        imp::accessibility_flags(subkey)
+    fn accessibility_flags(&self, key: AccessibilityKey) -> Option<u32> {
+        imp::accessibility_flags(key)
     }
 
     fn print_screen_opens_snipping(&self) -> Option<bool> {
@@ -59,9 +66,10 @@ impl HostEnv for SystemHost {
 
 /// In-memory [`HostEnv`] test double for deterministic diagnostics tests.
 #[cfg(test)]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MockHost {
     pub processes: Vec<String>,
+    pub process_names_calls: std::sync::atomic::AtomicUsize,
     pub filter_keys_flags: Option<u32>,
     pub sticky_keys_flags: Option<u32>,
     pub print_screen_opens_snipping: Option<bool>,
@@ -72,10 +80,18 @@ pub struct MockHost {
 }
 
 #[cfg(test)]
+impl MockHost {
+    pub fn process_names_call_count(&self) -> usize {
+        self.process_names_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
 impl Default for MockHost {
     fn default() -> Self {
         Self {
             processes: Vec::new(),
+            process_names_calls: std::sync::atomic::AtomicUsize::new(0),
             filter_keys_flags: None,
             sticky_keys_flags: None,
             print_screen_opens_snipping: Some(false),
@@ -88,14 +104,14 @@ impl Default for MockHost {
 #[cfg(test)]
 impl HostEnv for MockHost {
     fn process_names(&self) -> Vec<String> {
+        self.process_names_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.processes.clone()
     }
 
-    fn accessibility_flags(&self, subkey: &str) -> Option<u32> {
-        match subkey {
-            "Keyboard Response" => self.filter_keys_flags,
-            "StickyKeys" => self.sticky_keys_flags,
-            _ => None,
+    fn accessibility_flags(&self, key: AccessibilityKey) -> Option<u32> {
+        match key {
+            AccessibilityKey::FilterKeys => self.filter_keys_flags,
+            AccessibilityKey::StickyKeys => self.sticky_keys_flags,
         }
     }
 
@@ -129,6 +145,7 @@ pub struct GameDiagnosticsInput<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagnosticsSnapshot {
     pub interfering_overlays: Vec<String>,
+    pub hud_in_screenshots: Option<bool>,
     pub input_checks: Vec<Item>,
     pub screenshot_checks: Vec<Item>,
 }
@@ -137,22 +154,27 @@ impl DiagnosticsSnapshot {
     /// Captures a unified snapshot using at most one process scan and at most one `swkotor.ini` read.
     pub fn capture(install: Option<&GameDiagnosticsInput<'_>>, host: &dyn HostEnv) -> Self {
         let interfering_overlays = detect_interfering_overlays(&host.process_names());
+        let ini_text = install.and_then(|game| std::fs::read_to_string(game.ini_path).ok());
+        let hud_in_screenshots = install.and_then(|game| match ini_text.as_deref() {
+            Some(text) => crate::ini::parse_hud_in_screenshots(text),
+            None => game.hud_in_screenshots,
+        });
         let mut input_checks = Vec::new();
         let mut screenshot_checks = Vec::new();
 
         match install {
-            Some(game) => push_ini_input_checks(&mut input_checks, game.ini_path),
+            Some(_) => push_ini_input_checks(&mut input_checks, ini_text.as_deref()),
             None => input_checks.push(Item {
                 ok: false,
                 text: "Select a valid Game Installation to check swkotor.ini mouse-look and keymapping settings.".into(),
             }),
         }
 
-        for (subkey, name, effect) in [
-            ("Keyboard Response", "Filter Keys", "ignores short or repeated key presses"),
-            ("StickyKeys", "Sticky Keys", "turns Shift, Ctrl, and Alt into toggles"),
+        for (key, name, effect) in [
+            (AccessibilityKey::FilterKeys, "Filter Keys", "ignores short or repeated key presses"),
+            (AccessibilityKey::StickyKeys, "Sticky Keys", "turns Shift, Ctrl, and Alt into toggles"),
         ] {
-            match host.accessibility_flags(subkey) {
+            match host.accessibility_flags(key) {
                 Some(f) if f & 1 != 0 => input_checks.push(Item {
                     ok: false,
                     text: format!("{name} is ON ({effect}). Disable in Settings → Accessibility → Keyboard."),
@@ -185,14 +207,14 @@ impl DiagnosticsSnapshot {
             "can steal focus during capture",
         ));
         match install {
-            Some(game) => push_install_screenshot_checks(&mut screenshot_checks, game),
+            Some(game) => push_install_screenshot_checks(&mut screenshot_checks, game, hud_in_screenshots),
             None => screenshot_checks.push(Item {
                 ok: false,
                 text: "Select a valid Game Installation to check Large Address Aware and GUIsInScreenShot settings.".into(),
             }),
         }
 
-        Self { interfering_overlays, input_checks, screenshot_checks }
+        Self { interfering_overlays, hud_in_screenshots, input_checks, screenshot_checks }
     }
 }
 
@@ -238,9 +260,8 @@ fn interfering_overlay_item(overlays: &[String], impact: &str) -> Item {
     }
 }
 
-fn push_ini_input_checks(items: &mut Vec<Item>, ini_path: &Path) {
-    let text = std::fs::read_to_string(ini_path).ok();
-    let get = |section: &str, key: &str| text.as_deref().and_then(|t| crate::ini::get(t, section, key));
+fn push_ini_input_checks(items: &mut Vec<Item>, ini_text: Option<&str>) {
+    let get = |section: &str, key: &str| ini_text.and_then(|t| crate::ini::get(t, section, key));
 
     let mouse_look = get("Game Options", "Mouse Look").and_then(|v| v.parse::<i32>().ok());
     items.push(match mouse_look {
@@ -269,7 +290,11 @@ fn push_ini_input_checks(items: &mut Vec<Item>, ini_path: &Path) {
     });
 }
 
-fn push_install_screenshot_checks(items: &mut Vec<Item>, game: &GameDiagnosticsInput<'_>) {
+fn push_install_screenshot_checks(
+    items: &mut Vec<Item>,
+    game: &GameDiagnosticsInput<'_>,
+    hud_in_screenshots: Option<bool>,
+) {
     items.push(if game.large_address_aware {
         Item { ok: true, text: "Large Address Aware enabled (game can use up to 4 GB).".into() }
     } else {
@@ -278,7 +303,7 @@ fn push_install_screenshot_checks(items: &mut Vec<Item>, game: &GameDiagnosticsI
             text: "Game is limited to 2 GB; high-res screenshots allocate large unchecked buffers.".into(),
         }
     });
-    items.push(match game.hud_in_screenshots {
+    items.push(match hud_in_screenshots {
         Some(true) => Item { ok: true, text: "GUIsInScreenShot=1 (uses safer direct framebuffer capture).".into() },
         _ => Item {
             ok: false,
@@ -386,7 +411,7 @@ pub fn inspect_crashes(
         .map(|h| h.load(|local| host.local_to_utc(local)))
         .unwrap_or_default();
 
-    let mut reports: Vec<CrashReport> = parse_crash_events_xml(&xml)
+    let mut reports: Vec<CrashReport> = parse_app_error_events_xml(&xml)
         .into_iter()
         .take(max)
         .map(|ev| {
@@ -428,7 +453,7 @@ pub fn inspect_crashes(
     Ok(reports)
 }
 
-struct ParsedCrashEvent {
+struct ParsedAppErrorEvent {
     utc: DateTime,
     module: String,
     fault_offset: String,
@@ -460,65 +485,55 @@ fn normalize_hex(raw: &str) -> Option<String> {
     Some(format!("0x{}", body.to_ascii_lowercase()))
 }
 
-fn parse_crash_events_xml(xml: &str) -> Vec<ParsedCrashEvent> {
+struct XmlElement<'a> {
+    attrs: &'a str,
+    /// Inner XML text, or `None` for self-closing elements (`<Tag .../>`).
+    body: Option<&'a str>,
+    /// Remainder of the input slice immediately following this element.
+    rest: &'a str,
+}
+
+/// Scans the next `<tag .../>` or `<tag ...>...</tag>` element from `s`.
+fn next_xml_element<'a>(s: &'a str, tag: &str) -> Option<XmlElement<'a>> {
+    let (_, after_open_name) = find_tag_start(s, tag)?;
+    let (open_end, self_closing, attrs) = scan_open_tag(&s[after_open_name..])?;
+    let body_start = after_open_name + open_end;
+    if self_closing {
+        return Some(XmlElement { attrs, body: None, rest: &s[body_start..] });
+    }
+    let close_tag = format!("</{tag}>");
+    let close_rel = s[body_start..].find(&close_tag)?;
+    let body = &s[body_start..body_start + close_rel];
+    let rest = &s[body_start + close_rel + close_tag.len()..];
+    Some(XmlElement { attrs, body: Some(body), rest })
+}
+
+fn parse_app_error_events_xml(xml: &str) -> Vec<ParsedAppErrorEvent> {
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some((_, after_open_name)) = find_tag_start(rest, "Event") {
-        let Some((open_end, self_closing, _)) = scan_open_tag(&rest[after_open_name..]) else {
-            break;
-        };
-        let body_start = after_open_name + open_end;
-        if self_closing {
-            rest = &rest[body_start..];
-            continue;
-        }
-        let Some(close_rel) = rest[body_start..].find("</Event>") else {
-            break;
-        };
-        let event_body = &rest[body_start..body_start + close_rel];
-        rest = &rest[body_start + close_rel + "</Event>".len()..];
-
-        if let Some(ev) = parse_single_event_xml(event_body) {
+    while let Some(el) = next_xml_element(rest, "Event") {
+        rest = el.rest;
+        if let Some(ev) = el.body.and_then(parse_single_event_xml) {
             out.push(ev);
         }
     }
     out
 }
 
-fn parse_single_event_xml(event_body: &str) -> Option<ParsedCrashEvent> {
-    let (_, after_time) = find_tag_start(event_body, "TimeCreated")?;
-    let (_, _, time_attrs) = scan_open_tag(&event_body[after_time..])?;
-    let sys_time = find_attr(time_attrs, "SystemTime")?;
+fn parse_single_event_xml(event_body: &str) -> Option<ParsedAppErrorEvent> {
+    let time_el = next_xml_element(event_body, "TimeCreated")?;
+    let sys_time = find_attr(time_el.attrs, "SystemTime")?;
     let utc = DateTime::parse_utc(&sys_time)?;
 
-    let (_, after_ed) = find_tag_start(event_body, "EventData")?;
-    let (ed_open_end, ed_self_closing, _) = scan_open_tag(&event_body[after_ed..])?;
-    if ed_self_closing {
-        return None;
-    }
-    let ed_start = after_ed + ed_open_end;
-    let ed_close = event_body[ed_start..].find("</EventData>")?;
-    let event_data = &event_body[ed_start..ed_start + ed_close];
+    let event_data = next_xml_element(event_body, "EventData")?.body?;
 
     let mut items: Vec<(Option<String>, String)> = Vec::new();
     let mut cursor = event_data;
-    while let Some((_, after_data)) = find_tag_start(cursor, "Data") {
-        let Some((open_end, self_closing, attrs)) = scan_open_tag(&cursor[after_data..]) else {
-            break;
-        };
-        let name = find_attr(attrs, "Name");
-        let content_start = after_data + open_end;
-        if self_closing {
-            items.push((name, String::new()));
-            cursor = &cursor[content_start..];
-            continue;
-        }
-        let Some(close_rel) = cursor[content_start..].find("</Data>") else {
-            break;
-        };
-        let value = unescape_xml(&cursor[content_start..content_start + close_rel]);
+    while let Some(el) = next_xml_element(cursor, "Data") {
+        cursor = el.rest;
+        let name = find_attr(el.attrs, "Name");
+        let value = el.body.map(unescape_xml).unwrap_or_default();
         items.push((name, value));
-        cursor = &cursor[content_start + close_rel + "</Data>".len()..];
     }
 
     let has_named = items.iter().any(|(name, _)| name.is_some());
@@ -544,7 +559,7 @@ fn parse_single_event_xml(event_body: &str) -> Option<ParsedCrashEvent> {
         .and_then(normalize_hex)
         .unwrap_or_default();
 
-    Some(ParsedCrashEvent { utc, module, fault_offset, exception_code })
+    Some(ParsedAppErrorEvent { utc, module, fault_offset, exception_code })
 }
 
 /// Finds the start and post-name offset of `<{tag}` delimited by whitespace, `>`, or `/`.
@@ -688,6 +703,7 @@ pub fn folder_writable(game: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 mod imp {
+    use super::AccessibilityKey;
     use crate::prefs::DateTime;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, SYSTEMTIME};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -783,9 +799,13 @@ mod imp {
         out
     }
 
-    pub fn accessibility_flags(name: &str) -> Option<u32> {
+    pub fn accessibility_flags(key: AccessibilityKey) -> Option<u32> {
         use windows_sys::Win32::System::Registry::RRF_RT_REG_SZ;
-        let key = wide(&format!(r"Control Panel\Accessibility\{name}"));
+        let subkey = match key {
+            AccessibilityKey::FilterKeys => "Keyboard Response",
+            AccessibilityKey::StickyKeys => "StickyKeys",
+        };
+        let key = wide(&format!(r"Control Panel\Accessibility\{subkey}"));
         let value = wide("Flags");
         let mut buf = [0u16; 32];
         let mut size = std::mem::size_of_val(&buf) as u32;
@@ -829,6 +849,7 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::AccessibilityKey;
     use crate::prefs::DateTime;
 
     pub fn process_names() -> Vec<String> {
@@ -837,7 +858,7 @@ mod imp {
     pub fn snipping_setting() -> Option<bool> {
         Some(false)
     }
-    pub fn accessibility_flags(_name: &str) -> Option<u32> {
+    pub fn accessibility_flags(_key: AccessibilityKey) -> Option<u32> {
         None
     }
     pub fn query_app_error_events_xml(_max_events: usize) -> Result<String, String> {
@@ -1205,6 +1226,7 @@ mod tests {
 
         let snap = DiagnosticsSnapshot::capture(None, &host);
 
+        assert_eq!(host.process_names_call_count(), 1);
         assert_eq!(
             snap.interfering_overlays,
             vec![
@@ -1272,6 +1294,7 @@ mod tests {
             any_patch_applied: true,
         };
         let patched_snap = DiagnosticsSnapshot::capture(Some(&patched), &host);
+        assert_eq!(host.process_names_call_count(), 1);
         assert!(patched_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("Large Address Aware enabled")));
         assert!(patched_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
         assert!(patched_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("do not alter screenshot code")));
@@ -1283,6 +1306,7 @@ mod tests {
             any_patch_applied: false,
         };
         let stock_snap = DiagnosticsSnapshot::capture(Some(&stock_off), &host);
+        assert_eq!(host.process_names_call_count(), 2);
         assert!(stock_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("limited to 2 GB")));
         assert!(stock_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
         assert!(!stock_snap.screenshot_checks.iter().any(|i| i.text.contains("do not alter screenshot code")));
@@ -1294,7 +1318,56 @@ mod tests {
             any_patch_applied: false,
         };
         let unset_snap = DiagnosticsSnapshot::capture(Some(&unset_hud), &host);
+        assert_eq!(host.process_names_call_count(), 3);
         assert!(unset_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_picks_up_external_gui_in_screenshot_edits_and_falls_back_when_missing() {
+        let dir = temp_dir("external-gui-screenshot");
+        let ini_path = dir.join("swkotor.ini");
+        let host = MockHost::default();
+
+        // External edit enables GUIsInScreenShot=1 despite stale cached input Some(false).
+        fs::write(&ini_path, "[Game Options]\nGUIsInScreenShot=1\n").unwrap();
+        let stale_off = GameDiagnosticsInput {
+            ini_path: &ini_path,
+            large_address_aware: true,
+            hud_in_screenshots: Some(false),
+            any_patch_applied: false,
+        };
+        let enabled_snap = DiagnosticsSnapshot::capture(Some(&stale_off), &host);
+        assert_eq!(enabled_snap.hud_in_screenshots, Some(true));
+        assert!(enabled_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
+
+        // External edit disables GUIsInScreenShot=0 despite stale cached input Some(true).
+        fs::write(&ini_path, "[Game Options]\nGUIsInScreenShot=0\n").unwrap();
+        let stale_on = GameDiagnosticsInput {
+            ini_path: &ini_path,
+            large_address_aware: true,
+            hud_in_screenshots: Some(true),
+            any_patch_applied: false,
+        };
+        let disabled_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
+        assert_eq!(disabled_snap.hud_in_screenshots, Some(false));
+        assert!(disabled_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
+
+        // External edit removes GUIsInScreenShot from an existing swkotor.ini despite stale Some(true).
+        fs::write(&ini_path, "[Game Options]\nMouse Look=0\n").unwrap();
+        let removed_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
+        assert_eq!(removed_snap.hud_in_screenshots, None);
+        assert!(removed_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
+
+        // Missing/unreadable swkotor.ini preserves fallback to GameDiagnosticsInput.hud_in_screenshots.
+        fs::remove_file(&ini_path).unwrap();
+        let fallback_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
+        assert_eq!(fallback_snap.hud_in_screenshots, Some(true));
+        assert!(fallback_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
+
+        // No Game Installation yields None.
+        assert_eq!(DiagnosticsSnapshot::capture(None, &host).hud_in_screenshots, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

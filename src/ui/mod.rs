@@ -217,6 +217,7 @@ impl SuiteApp {
             _ => None,
         };
         self.diagnostics = diagnose::DiagnosticsSnapshot::capture(game.as_ref(), &diagnose::SystemHost);
+        self.hud_in_screenshots = self.diagnostics.hud_in_screenshots;
     }
 
     pub(crate) fn inspect_crashes(&mut self) {

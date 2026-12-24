@@ -72,17 +72,6 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 .strong()
                 .color(theme::MUTED),
         );
-        if app.diagnostics.interfering_overlays.is_empty() {
-            theme::pill(ui, "No Interfering Overlays", theme::OK);
-        } else {
-            let count = app.diagnostics.interfering_overlays.len();
-            let label = if count == 1 {
-                "1 Interfering Overlay".to_string()
-            } else {
-                format!("{count} Interfering Overlays")
-            };
-            theme::pill(ui, &label, theme::WARN);
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .button("Re-run Checks")
