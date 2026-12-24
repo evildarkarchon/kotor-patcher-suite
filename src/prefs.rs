@@ -111,7 +111,6 @@ impl UserPrefs {
     /// Persists canonical, deduplicated Stability **Patch** slugs for **Apply Suite** to
     /// `play-with.txt`. Returns `Ok(())` as a no-op in ephemeral mode, and `Err` when the settings
     /// folder is unavailable or unwritable.
-    #[allow(dead_code)] // Consumed by DesktopState::set_stability_in_suite in #23
     pub fn save_suite_stability_patches(&self, patches: &[PatchId]) -> Result<(), String> {
         let root = match &self.store {
             PrefsStore::Ephemeral => return Ok(()),
@@ -172,19 +171,6 @@ pub(crate) fn legacy_dir() -> Option<PathBuf> {
 
 fn path_in_app(name: &str) -> Option<PathBuf> {
     app_dir().map(|d| d.join(name))
-}
-
-fn write_app_file(name: &str, content: &str) -> Result<(), String> {
-    let f = path_in_app(name).ok_or("No per-user settings folder available on this system.")?;
-    if let Some(dir) = f.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("Couldn't create settings folder: {e}"))?;
-    }
-    fs::write(&f, content).map_err(|e| format!("Couldn't save {name}: {e}"))
-}
-
-// Kept until #23 migrates the Stability view onto DesktopState::set_stability_in_suite.
-pub fn save_play_with(slugs: &[String]) -> Result<(), String> {
-    write_app_file("play-with.txt", &slugs.join("\n"))
 }
 
 /// Second-precision calendar date and time.

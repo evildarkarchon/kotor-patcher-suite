@@ -9,7 +9,7 @@ use crate::display::{self, Mode};
 use crate::hud::{self, OverrideHudStatus};
 use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
-use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus};
+use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus, UndoState};
 use crate::patch::{ExeReport, PatchId, PatchState};
 use crate::prefs::UserPrefs;
 use std::path::Path;
@@ -95,6 +95,20 @@ pub struct QuickActions {
     pub can_undo: bool,
 }
 
+/// Derived status badge, corrupt-snapshot banner, button gating, and tooltips for the
+/// **NVIDIA Driver Profile** card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NvidiaControls {
+    pub badge: Badge,
+    pub corrupt_banner: Option<String>,
+    pub can_apply: bool,
+    pub can_restore: bool,
+    pub apply_hover: Option<&'static str>,
+    pub apply_disabled_hover: Option<String>,
+    pub restore_hover: Option<&'static str>,
+    pub restore_disabled_hover: Option<String>,
+}
+
 /// Activity banner entry emitted by desktop workflows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
@@ -147,8 +161,7 @@ pub struct DesktopState<H = SystemHost, B = NvapiAdapter> {
     crash_reports: Option<Result<Vec<CrashReport>, String>>,
     activity_notes: Vec<Note>,
     include_pazaak_in_suite: bool,
-    // Temporary `pub(crate)` until #23 encapsulates Stability Apply Suite opt-ins.
-    pub(crate) suite_stability_patches: Vec<PatchId>,
+    suite_stability_patches: Vec<PatchId>,
     modes: Vec<Mode>,
     desktop: Option<(u32, u32, u32)>,
     // Temporary `pub(crate)` until #24 encapsulates display selection invariants.
@@ -425,6 +438,75 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         self.nvidia_status.as_ref()
     }
 
+    /// Derives **NVIDIA Driver Profile** badge, corrupt **Driver Undo Snapshot** banner,
+    /// Apply/Restore enablement, and hover / disabled-hover tooltips (ADR-0004 fail-closed).
+    pub fn nvidia_controls(&self) -> Option<NvidiaControls> {
+        let Some(Ok(st)) = self.nvidia_status.as_ref() else {
+            return None;
+        };
+        let is_safe = st.is_safe();
+        let badge = if is_safe {
+            Badge { text: "Old-Game Safe".into(), tone: Tone::Ok }
+        } else {
+            Badge { text: "Needs Tuning".into(), tone: Tone::Warn }
+        };
+        let controls = match &st.undo {
+            UndoState::None => NvidiaControls {
+                badge,
+                corrupt_banner: None,
+                can_apply: !is_safe,
+                can_restore: false,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.",
+                ),
+                apply_disabled_hover: is_safe.then(|| {
+                    "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                }),
+                restore_hover: None,
+                restore_disabled_hover: Some(
+                    "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
+                        .to_string(),
+                ),
+            },
+            UndoState::Available => NvidiaControls {
+                badge,
+                corrupt_banner: None,
+                can_apply: !is_safe,
+                can_restore: true,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe while preserving your existing Driver Undo Snapshot.",
+                ),
+                apply_disabled_hover: is_safe.then(|| {
+                    "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                }),
+                restore_hover: Some(
+                    "Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.",
+                ),
+                restore_disabled_hover: None,
+            },
+            UndoState::Corrupt { path, reason } => NvidiaControls {
+                badge,
+                corrupt_banner: Some(format!(
+                    "Corrupt Driver Undo Snapshot at {} ({reason}). Inspect or remove this file, then click Refresh or re-open this tab before applying or restoring NVIDIA settings.",
+                    path.display()
+                )),
+                can_apply: false,
+                can_restore: false,
+                apply_hover: None,
+                apply_disabled_hover: Some(format!(
+                    "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before applying NVIDIA settings.",
+                    path.display()
+                )),
+                restore_hover: None,
+                restore_disabled_hover: Some(format!(
+                    "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before restoring NVIDIA settings.",
+                    path.display()
+                )),
+            },
+        };
+        Some(controls)
+    }
+
     /// Switches the active tab; no-op when already on `tab`. Transitioning into Stability
     /// refreshes the **NVIDIA Driver Profile** and transitioning into Diagnostics refreshes
     /// `swkotor.ini` and host diagnostics.
@@ -568,6 +650,46 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
 
     pub fn set_include_pazaak_in_suite(&mut self, include: bool) {
         self.include_pazaak_in_suite = include;
+    }
+
+    /// Canonical, deduplicated list of optional Stability **Patch**es included in **Apply Suite**.
+    pub fn suite_stability_patches(&self) -> &[PatchId] {
+        &self.suite_stability_patches
+    }
+
+    /// Includes or excludes an optional Stability **Patch** in **Apply Suite** using
+    /// persist-before-commit: writes the candidate canonical list via [`UserPrefs`] first and
+    /// updates in-memory state only on success. Rejects non-stability [`PatchId`] values.
+    pub fn set_stability_in_suite(&mut self, id: PatchId, include: bool) {
+        if !PatchId::STABILITY.contains(&id) {
+            self.record_external_result(Err(format!(
+                "{} is not a Stability Patch and cannot be configured for Apply Suite.",
+                id.meta().name
+            )));
+            return;
+        }
+        let candidate: Vec<PatchId> = PatchId::STABILITY
+            .iter()
+            .copied()
+            .filter(|&p| if p == id { include } else { self.suite_stability_patches.contains(&p) })
+            .collect();
+        match self.prefs.save_suite_stability_patches(&candidate) {
+            Ok(()) => {
+                self.suite_stability_patches = candidate;
+                let msg = if self.suite_stability_patches.is_empty() {
+                    "Apply Suite will leave optional stability patches as currently set.".to_string()
+                } else {
+                    let slugs: Vec<&str> = self
+                        .suite_stability_patches
+                        .iter()
+                        .map(|p| p.meta().slug)
+                        .collect();
+                    format!("Apply Suite will also enable: {}.", slugs.join(", "))
+                };
+                self.record_external_result(Ok(msg));
+            }
+            Err(err) => self.record_external_result(Err(err)),
+        }
     }
 
     pub fn activity_notes(&self) -> &[Note] {
@@ -1707,6 +1829,552 @@ mod tests {
         assert_eq!(state.install_status().unwrap().exe.total_applied(), 1);
         state.toggle_single_patch(PatchId::LargeAddressAware, false);
         assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_controls_derives_gating_banners_badges_and_tooltips_across_undo_and_safety_states() {
+        let dir = temp_dir("nvidia-controls");
+        let undo_path = dir.join("nvidia-undo.txt");
+
+        let make_state = |adapter: MockDrsAdapter, undo: Option<PathBuf>| {
+            DesktopState::with_env(
+                DesktopStartup::default(),
+                UserPrefs::ephemeral(),
+                MockHost::default(),
+                NvidiaProfile::new(adapter, undo),
+            )
+        };
+
+        // 1. NVAPI read error -> nvidia_controls() is None.
+        let err_state = make_state(
+            MockDrsAdapter::without_profile().with_read_error("No NVIDIA driver API detected."),
+            Some(undo_path.clone()),
+        );
+        assert_eq!(err_state.nvidia_controls(), None);
+
+        // 2. Absent snapshot + Needs Tuning -> Apply enabled, Restore disabled.
+        let absent_unsafe = make_state(MockDrsAdapter::without_profile(), Some(undo_path.clone()));
+        assert_eq!(
+            absent_unsafe.nvidia_controls(),
+            Some(NvidiaControls {
+                badge: Badge { text: "Needs Tuning".into(), tone: Tone::Warn },
+                corrupt_banner: None,
+                can_apply: true,
+                can_restore: false,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.",
+                ),
+                apply_disabled_hover: None,
+                restore_hover: None,
+                restore_disabled_hover: Some(
+                    "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
+                        .into(),
+                ),
+            })
+        );
+
+        // 3. Absent snapshot + Old-Game Safe -> both disabled with distinct disabled-hover reasons.
+        let absent_safe = make_state(
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+            Some(undo_path.clone()),
+        );
+        assert_eq!(
+            absent_safe.nvidia_controls(),
+            Some(NvidiaControls {
+                badge: Badge { text: "Old-Game Safe".into(), tone: Tone::Ok },
+                corrupt_banner: None,
+                can_apply: false,
+                can_restore: false,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.",
+                ),
+                apply_disabled_hover: Some(
+                    "NVIDIA Driver Profile already has old-game-safe settings applied.".into(),
+                ),
+                restore_hover: None,
+                restore_disabled_hover: Some(
+                    "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
+                        .into(),
+                ),
+            })
+        );
+
+        // 4. Available snapshot + Needs Tuning -> both Apply and Restore enabled; Apply preserves snapshot.
+        fs::write(&undo_path, "20c1221e=default\n20d690f8=default\n").unwrap();
+        let available_unsafe = make_state(
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 1), (0x20D6_90F8, 2)]),
+            Some(undo_path.clone()),
+        );
+        assert_eq!(
+            available_unsafe.nvidia_controls(),
+            Some(NvidiaControls {
+                badge: Badge { text: "Needs Tuning".into(), tone: Tone::Warn },
+                corrupt_banner: None,
+                can_apply: true,
+                can_restore: true,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe while preserving your existing Driver Undo Snapshot.",
+                ),
+                apply_disabled_hover: None,
+                restore_hover: Some(
+                    "Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.",
+                ),
+                restore_disabled_hover: None,
+            })
+        );
+
+        // 5. Available snapshot + Old-Game Safe -> Apply disabled, Restore enabled.
+        let available_safe = make_state(
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+            Some(undo_path.clone()),
+        );
+        assert_eq!(
+            available_safe.nvidia_controls(),
+            Some(NvidiaControls {
+                badge: Badge { text: "Old-Game Safe".into(), tone: Tone::Ok },
+                corrupt_banner: None,
+                can_apply: false,
+                can_restore: true,
+                apply_hover: Some(
+                    "Applies old-game-safe OpenGL settings for swkotor.exe while preserving your existing Driver Undo Snapshot.",
+                ),
+                apply_disabled_hover: Some(
+                    "NVIDIA Driver Profile already has old-game-safe settings applied.".into(),
+                ),
+                restore_hover: Some(
+                    "Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.",
+                ),
+                restore_disabled_hover: None,
+            })
+        );
+
+        // 6. Corrupt snapshot fails closed (ADR-0004) for BOTH Needs Tuning and Old-Game Safe profiles.
+        fs::write(&undo_path, "not-a-valid-line\n").unwrap();
+        let path_str = undo_path.display().to_string();
+        for (adapter, expected_badge) in [
+            (
+                MockDrsAdapter::without_profile(),
+                Badge { text: "Needs Tuning".into(), tone: Tone::Warn },
+            ),
+            (
+                MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+                Badge { text: "Old-Game Safe".into(), tone: Tone::Ok },
+            ),
+        ] {
+            let state = make_state(adapter, Some(undo_path.clone()));
+            let controls = state.nvidia_controls().expect("corrupt snapshot still yields controls");
+            assert_eq!(controls.badge, expected_badge);
+            assert!(!controls.can_apply);
+            assert!(!controls.can_restore);
+            assert_eq!(controls.apply_hover, None);
+            assert_eq!(controls.restore_hover, None);
+            let banner = controls.corrupt_banner.as_deref().expect("corrupt banner required");
+            assert!(banner.contains(&path_str), "banner should name path: {banner}");
+            assert!(banner.contains("line 1"), "banner should include parse reason: {banner}");
+            let apply_tip = controls.apply_disabled_hover.as_deref().expect("apply disabled hover required");
+            assert!(apply_tip.contains(&path_str), "apply tip should name path: {apply_tip}");
+            let restore_tip = controls.restore_disabled_hover.as_deref().expect("restore disabled hover required");
+            assert!(restore_tip.contains(&path_str), "restore tip should name path: {restore_tip}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_apply_and_restore_workflows_surface_notes_non_fatal_warnings_errors_and_refresh_status() {
+        let dir = temp_dir("nvidia-workflows");
+
+        // 1. Happy-path apply -> already-safe no-op -> restore -> missing-snapshot error.
+        let primary = dir.join("happy").join("nvidia-undo.txt");
+        let adapter = MockDrsAdapter::without_profile();
+        let mut state = DesktopState::with_env(
+            DesktopStartup::default(),
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            NvidiaProfile::new(adapter.clone(), Some(primary.clone())),
+        );
+        assert!(state.nvidia_controls().unwrap().can_apply);
+        assert!(!state.nvidia_controls().unwrap().can_restore);
+
+        state.apply_nvidia_safe();
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
+                    .into(),
+            }]
+        );
+        assert!(state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+        assert_eq!(state.nvidia_status().unwrap().as_ref().unwrap().undo, UndoState::Available);
+        let controls = state.nvidia_controls().unwrap();
+        assert!(!controls.can_apply);
+        assert!(controls.can_restore);
+        assert_eq!(adapter.write_calls().len(), 1);
+
+        // Applying again when already safe is a no-op with clear activity note.
+        state.apply_nvidia_safe();
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "NVIDIA Driver Profile for swkotor.exe already has safe settings applied.".into(),
+            }]
+        );
+        assert_eq!(adapter.write_calls().len(), 1);
+
+        // Restoring writes explicit Auto values, removes snapshot, emits ok note, and refreshes controls.
+        state.restore_nvidia();
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "Restored previous NVIDIA Driver Profile settings for swkotor.exe.".into(),
+            }]
+        );
+        assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+        assert_eq!(state.nvidia_status().unwrap().as_ref().unwrap().undo, UndoState::None);
+        let controls = state.nvidia_controls().unwrap();
+        assert!(controls.can_apply);
+        assert!(!controls.can_restore);
+        assert!(!primary.exists());
+
+        // Restoring again without a snapshot surfaces an error note.
+        state.restore_nvidia();
+        assert_eq!(state.activity_notes().len(), 1);
+        assert!(!state.activity_notes()[0].ok);
+        assert!(state.activity_notes()[0].text.contains("No saved previous NVIDIA settings"));
+
+        // 2. Apply non-fatal undo warning (post-write rename fails) + Stability tab-switch recovery.
+        let warn_dir = dir.join("apply-warn");
+        fs::create_dir_all(&warn_dir).unwrap();
+        let warn_primary = warn_dir.join("nvidia-undo.txt");
+        let warn_primary_hook = warn_primary.clone();
+        let warn_adapter = MockDrsAdapter::with_profile(&[(0x20C1_221E, 1)]).with_on_write(move |_| {
+            fs::create_dir(&warn_primary_hook).unwrap();
+        });
+        let mut warn_state = DesktopState::with_env(
+            DesktopStartup { initial_tab: Some(Tab::Stability), ..Default::default() },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            NvidiaProfile::new(warn_adapter, Some(warn_primary.clone())),
+        );
+        warn_state.apply_nvidia_safe();
+        assert_eq!(warn_state.activity_notes().len(), 2);
+        assert!(warn_state.activity_notes()[0].ok);
+        assert!(warn_state.activity_notes()[0].text.contains("NVIDIA Driver Profile updated"));
+        assert!(!warn_state.activity_notes()[1].ok);
+        assert!(warn_state.activity_notes()[1].text.starts_with("Warning: "));
+        assert!(warn_state.activity_notes()[1].text.contains(".tmp"));
+        // Post-apply refresh detects the directory at primary as corrupt and fails closed.
+        assert!(warn_state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+        let after_warn = warn_state.nvidia_controls().unwrap();
+        assert!(after_warn.corrupt_banner.is_some());
+        assert!(!after_warn.can_apply);
+        assert!(!after_warn.can_restore);
+
+        // User removes the obstructing directory; re-clicking Stability is a no-op,
+        // while transitioning from another tab into Stability refreshes and clears the banner.
+        fs::remove_dir(&warn_primary).unwrap();
+        warn_state.select_tab(Tab::Stability);
+        assert!(
+            warn_state.nvidia_controls().unwrap().corrupt_banner.is_some(),
+            "selecting already-active Stability tab must remain a no-op"
+        );
+        warn_state.select_tab(Tab::Widescreen);
+        warn_state.select_tab(Tab::Stability);
+        assert_eq!(warn_state.nvidia_controls().unwrap().corrupt_banner, None);
+
+        // 3. Restore non-fatal undo warning (valid primary cleaned up, corrupt legacy preserved).
+        let restore_dir = dir.join("restore-warn");
+        let restore_primary = restore_dir.join("primary").join("nvidia-undo.txt");
+        let restore_legacy = restore_dir.join("legacy").join("nvidia-undo.txt");
+        fs::create_dir_all(restore_primary.parent().unwrap()).unwrap();
+        fs::create_dir_all(restore_legacy.parent().unwrap()).unwrap();
+        fs::write(&restore_primary, "20c1221e=1\n20d690f8=default\n").unwrap();
+        fs::write(&restore_legacy, "corrupt-legacy\n").unwrap();
+
+        let mut restore_state = DesktopState::with_env(
+            DesktopStartup::default(),
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            NvidiaProfile::new(
+                MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+                Some(restore_primary.clone()),
+            )
+            .with_legacy_undo(&restore_legacy),
+        );
+        restore_state.restore_nvidia();
+        assert_eq!(restore_state.activity_notes().len(), 2);
+        assert!(restore_state.activity_notes()[0].ok);
+        assert!(restore_state.activity_notes()[0].text.contains("Restored previous NVIDIA Driver Profile"));
+        assert!(!restore_state.activity_notes()[1].ok);
+        assert!(restore_state.activity_notes()[1].text.starts_with("Warning: "));
+        assert!(restore_state.activity_notes()[1].text.contains(&restore_legacy.display().to_string()));
+        assert!(!restore_primary.exists());
+        assert!(restore_legacy.exists(), "corrupt legacy snapshot must remain untouched");
+        // Post-restore refresh surfaces the remaining corrupt legacy snapshot in controls.
+        let restore_controls = restore_state.nvidia_controls().unwrap();
+        assert!(restore_controls.corrupt_banner.as_deref().unwrap().contains(&restore_legacy.display().to_string()));
+        assert!(!restore_controls.can_apply);
+        assert!(!restore_controls.can_restore);
+
+        // 4. Driver write error surfaces an error note and refreshes status afterward.
+        let err_primary = dir.join("write-err").join("nvidia-undo.txt");
+        let mut err_state = DesktopState::with_env(
+            DesktopStartup::default(),
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            NvidiaProfile::new(
+                MockDrsAdapter::without_profile().with_write_error("NVAPI save denied"),
+                Some(err_primary),
+            ),
+        );
+        err_state.apply_nvidia_safe();
+        assert_eq!(
+            err_state.activity_notes(),
+            &[Note { ok: false, text: "NVAPI save denied".into() }]
+        );
+        assert!(!err_state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_stability_in_suite_validates_ids_canonicalizes_persists_and_drives_apply_suite() {
+        let dir = temp_dir("stability-opt-in");
+        let game = make_game_dir(&dir.join("game"));
+        let prefs_dir = dir.join("prefs");
+
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: Some(Tab::Stability),
+            },
+            UserPrefs::in_dir(&prefs_dir),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(state.suite_stability_patches(), &[]);
+
+        // Rejects non-stability PatchIds without mutating memory or touching play-with.txt.
+        for (bad_id, include) in [
+            (PatchId::ResolutionGate, true),
+            (PatchId::PazaakAlternateFirstTurn, false),
+        ] {
+            state.set_stability_in_suite(bad_id, include);
+            assert_eq!(state.suite_stability_patches(), &[]);
+            assert!(!prefs_dir.join("play-with.txt").exists());
+            assert_eq!(state.activity_notes().len(), 1);
+            assert!(!state.activity_notes()[0].ok);
+        }
+
+        // Enabling out of order persists and stores in canonical PatchId::STABILITY order.
+        state.set_stability_in_suite(PatchId::MoviesKeepScreen, true);
+        assert_eq!(state.suite_stability_patches(), &[PatchId::MoviesKeepScreen]);
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("play-with.txt")).unwrap(),
+            "movies-keep-screen"
+        );
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "Apply Suite will also enable: movies-keep-screen.".into(),
+            }]
+        );
+
+        state.set_stability_in_suite(PatchId::LargeAddressAware, true);
+        assert_eq!(
+            state.suite_stability_patches(),
+            &[PatchId::LargeAddressAware, PatchId::MoviesKeepScreen]
+        );
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("play-with.txt")).unwrap(),
+            "large-address-aware\nmovies-keep-screen"
+        );
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "Apply Suite will also enable: large-address-aware, movies-keep-screen.".into(),
+            }]
+        );
+
+        // Re-enabling an already-opted-in stability patch stays deduplicated.
+        state.set_stability_in_suite(PatchId::LargeAddressAware, true);
+        assert_eq!(
+            state.suite_stability_patches(),
+            &[PatchId::LargeAddressAware, PatchId::MoviesKeepScreen]
+        );
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("play-with.txt")).unwrap(),
+            "large-address-aware\nmovies-keep-screen"
+        );
+
+        // Apply Suite honors the persisted opt-ins.
+        state.apply_suite();
+        let st = state.install_status().unwrap();
+        assert_eq!(st.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(st.exe.state(PatchId::MoviesKeepScreen), PatchState::Applied);
+        assert_eq!(st.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+
+        // Disabling both clears play-with.txt and reports the empty-opt-ins note.
+        state.set_stability_in_suite(PatchId::MoviesKeepScreen, false);
+        state.set_stability_in_suite(PatchId::LargeAddressAware, false);
+        assert_eq!(state.suite_stability_patches(), &[]);
+        assert_eq!(fs::read_to_string(prefs_dir.join("play-with.txt")).unwrap(), "");
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "Apply Suite will leave optional stability patches as currently set.".into(),
+            }]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_stability_in_suite_rolls_back_on_unwritable_prefs_and_succeeds_in_memory_in_ephemeral_mode() {
+        const CHILD_ENV: &str = "KOTOR_DESKTOP_STABILITY_EPHEMERAL_CHILD";
+
+        if let Ok(game_dir) = std::env::var(CHILD_ENV) {
+            let mut state = DesktopState::with_env(
+                DesktopStartup {
+                    detected_dirs: Vec::new(),
+                    modes: standard_modes(),
+                    desktop: Some((2560, 1440, 60)),
+                    initial_game: Some(game_dir),
+                    initial_tab: Some(Tab::Stability),
+                },
+                UserPrefs::ephemeral(),
+                MockHost::default(),
+                test_nvidia(),
+            );
+            state.set_stability_in_suite(PatchId::LargeAddressAware, true);
+            assert_eq!(state.suite_stability_patches(), &[PatchId::LargeAddressAware]);
+            assert_eq!(
+                state.activity_notes(),
+                &[Note {
+                    ok: true,
+                    text: "Apply Suite will also enable: large-address-aware.".into(),
+                }]
+            );
+            state.apply_suite();
+            assert_eq!(
+                state.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+                PatchState::Applied
+            );
+            state.set_stability_in_suite(PatchId::LargeAddressAware, false);
+            assert_eq!(state.suite_stability_patches(), &[]);
+            assert!(state.activity_notes().iter().all(|n| n.ok));
+            return;
+        }
+
+        let dir = temp_dir("stability-rollback");
+        let game = make_game_dir(&dir.join("game"));
+
+        // Case A: Unwritable prefs directory (blocked by regular file) rolls back enable attempt.
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, "blocker").unwrap();
+        let mut blocked = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: Some(Tab::Stability),
+            },
+            UserPrefs::in_dir(blocker.join("suite")),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        blocked.set_stability_in_suite(PatchId::LargeAddressAware, true);
+        assert_eq!(
+            blocked.suite_stability_patches(),
+            &[],
+            "failed persist must leave in-memory opt-ins unchanged"
+        );
+        assert_eq!(blocked.activity_notes().len(), 1);
+        assert!(!blocked.activity_notes()[0].ok);
+        blocked.apply_suite();
+        assert_eq!(
+            blocked.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+            PatchState::Stock,
+            "rolled-back opt-in must not be applied by Apply Suite"
+        );
+        blocked.full_undo();
+
+        // Case B: Existing valid opt-in loaded from disk, then play-with.txt becomes unwritable
+        // (replaced by a directory). Both add and remove attempts roll back to [LargeAddressAware].
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("play-with.txt"), "large-address-aware\n").unwrap();
+        let mut existing = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: Some(Tab::Stability),
+            },
+            UserPrefs::in_dir(&cfg),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(existing.suite_stability_patches(), &[PatchId::LargeAddressAware]);
+
+        fs::remove_file(cfg.join("play-with.txt")).unwrap();
+        fs::create_dir(cfg.join("play-with.txt")).unwrap();
+
+        existing.set_stability_in_suite(PatchId::ReleaseHeldKeys, true);
+        assert_eq!(existing.suite_stability_patches(), &[PatchId::LargeAddressAware]);
+        assert_eq!(existing.activity_notes().len(), 1);
+        assert!(!existing.activity_notes()[0].ok);
+
+        existing.set_stability_in_suite(PatchId::LargeAddressAware, false);
+        assert_eq!(existing.suite_stability_patches(), &[PatchId::LargeAddressAware]);
+        assert_eq!(existing.activity_notes().len(), 1);
+        assert!(!existing.activity_notes()[0].ok);
+
+        existing.apply_suite();
+        let after_apply = existing.install_status().unwrap();
+        assert_eq!(after_apply.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_apply.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        existing.full_undo();
+
+        // Case C: Ephemeral mode succeeds in memory and writes zero files to APPDATA or CWD.
+        let appdata = dir.join("appdata");
+        let workdir = dir.join("cwd");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "desktop::tests::set_stability_in_suite_rolls_back_on_unwritable_prefs_and_succeeds_in_memory_in_ephemeral_mode",
+            ])
+            .env(CHILD_ENV, &game)
+            .env("APPDATA", &appdata)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .current_dir(&workdir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ephemeral stability child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(fs::read_dir(&appdata).unwrap().count(), 0, "ephemeral toggle must not touch APPDATA");
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0, "ephemeral toggle must not touch CWD");
 
         let _ = fs::remove_dir_all(&dir);
     }
