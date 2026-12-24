@@ -63,6 +63,12 @@ pub(crate) enum PreviewMode {
     After,
 }
 
+pub(crate) struct ActiveHudPreview {
+    pub key: ((u32, u32), PreviewMode),
+    pub result: Result<hud::HudPreview, String>,
+    pub caption: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct Note {
     pub ok: bool,
@@ -86,8 +92,7 @@ pub struct SuiteApp {
     pub(crate) fullscreen: bool,
     pub(crate) only_wide: bool,
     pub(crate) preview: PreviewMode,
-    pub(crate) base_rects: Option<Result<Vec<(String, [i32; 4])>, String>>,
-    pub(crate) fitted: Option<((u32, u32), Result<Vec<(String, [i32; 4])>, String>)>,
+    pub(crate) hud_preview: Option<ActiveHudPreview>,
     pub(crate) hud_installed_for: Option<String>,
     pub(crate) play_with: Vec<String>,
     pub(crate) include_pazaak_in_suite: bool,
@@ -140,8 +145,7 @@ impl SuiteApp {
             fullscreen: true,
             only_wide: has_wide,
             preview: PreviewMode::After,
-            base_rects: None,
-            fitted: None,
+            hud_preview: None,
             hud_installed_for: None,
             play_with: prefs::load_play_with(),
             include_pazaak_in_suite: true,
@@ -159,7 +163,10 @@ impl SuiteApp {
         app
     }
 
+    /// Full **Game Installation** re-open: opens a fresh `GameInstall` handle (discarding any
+    /// cached **HUD Template** and active preview), inspects status, and refreshes diagnostics.
     pub(crate) fn refresh_game(&mut self) {
+        self.hud_preview = None;
         let opened = GameInstall::open(self.game_dir.trim()).map(|inst| {
             if self.screenshot.is_none() {
                 inst.with_default_history()
@@ -176,8 +183,6 @@ impl SuiteApp {
                 self.hud_in_screenshots = None;
                 self.exe_backup = None;
                 self.ini_backup = None;
-                self.base_rects = None;
-                self.fitted = None;
                 self.hud_installed_for = None;
                 self.refresh_diagnostics();
                 return;
@@ -186,9 +191,26 @@ impl SuiteApp {
         if self.screenshot.is_none() {
             prefs::save_last_game_dir(&inst.root().to_string_lossy());
         }
+        self.install = Some(inst);
+        self.refresh_status_inner(true);
+    }
+
+    /// Post-mutation status refresh: re-runs `inspect()` on the existing `GameInstall` handle so
+    /// the cached **HUD Template** and active preview survive patch toggles, applies, and undos.
+    pub(crate) fn refresh_status(&mut self) {
+        self.refresh_status_inner(false);
+    }
+
+    fn refresh_status_inner(&mut self, record_history: bool) {
+        let Some(inst) = self.install.as_ref() else {
+            self.refresh_diagnostics();
+            return;
+        };
         match inst.inspect() {
             Ok(status) => {
-                let _ = inst.record_history(&status);
+                if record_history {
+                    let _ = inst.record_history(&status);
+                }
                 self.hud_installed_for = status.hud_installed_for;
                 self.screen_in_ini = status.screen;
                 self.hud_in_screenshots = status.hud_in_screenshots;
@@ -205,9 +227,6 @@ impl SuiteApp {
                 self.report = Some(Err(e));
             }
         }
-        self.base_rects = Some(hud::base_rects(inst.root()));
-        self.fitted = None;
-        self.install = Some(inst);
         self.refresh_diagnostics();
     }
 
@@ -278,17 +297,38 @@ impl SuiteApp {
         self.modes.iter().find(|m| (m.width, m.height) == size)
     }
 
-    pub(crate) fn fitted_rects(&mut self) -> Option<&Result<Vec<(String, [i32; 4])>, String>> {
-        let root = self.install.as_ref()?.root().to_path_buf();
-        if !matches!(self.report, Some(Ok(_))) {
-            return None;
-        }
-        if self.fitted.as_ref().map(|f| f.0) != Some(self.selected) {
+    pub(crate) fn active_hud_preview(&mut self) -> Option<&ActiveHudPreview> {
+        let inst = self.install.as_ref()?;
+        let key = (self.selected, self.preview);
+        if self.hud_preview.as_ref().is_none_or(|active| active.key != key) {
             let (w, h) = self.selected;
-            let r = hud::generate(&root, w, h).map(|g| g.rects);
-            self.fitted = Some((self.selected, r));
+            let patched = self.preview == PreviewMode::After;
+            let result = inst.preview_hud(w, h, patched);
+            let caption = match &result {
+                Ok(hud_preview) => match hud_preview.kind {
+                    hud::PreviewLayoutKind::OriginalFallback { requested: (rw, rh) } => {
+                        format!("Original game rejects {rw}×{rh} and falls back to 800×600")
+                    }
+                    hud::PreviewLayoutKind::Builtin => {
+                        let (cw, ch) = hud_preview.canvas;
+                        match self.preview {
+                            PreviewMode::Before => format!("Original game at {cw}×{ch} — Built-in HUD"),
+                            PreviewMode::After => format!("{cw}×{ch} — native Built-in HUD"),
+                        }
+                    }
+                    hud::PreviewLayoutKind::Generated => {
+                        let (cw, ch) = hud_preview.canvas;
+                        format!(
+                            "{cw}×{ch} ({}) — edge-anchored Override HUD (hover any element to inspect coordinates)",
+                            display::aspect_name(cw, ch)
+                        )
+                    }
+                },
+                Err(_) => "Fix base game archives and click Refresh to retry.".to_string(),
+            };
+            self.hud_preview = Some(ActiveHudPreview { key, result, caption });
         }
-        self.fitted.as_ref().map(|f| &f.1)
+        self.hud_preview.as_ref()
     }
 
     pub(crate) fn push_result(&mut self, res: Result<String, String>) {
@@ -346,7 +386,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     /// Applies Widescreen patches, generates HUD, writes `swkotor.ini`, and optionally applies
@@ -378,7 +418,7 @@ impl SuiteApp {
             Ok(out) => self.push_apply_outcome_notes(out),
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn restore_widescreen_only(&mut self) {
@@ -395,7 +435,7 @@ impl SuiteApp {
             ),
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn apply_pazaak_all(&mut self, enable: bool) {
@@ -429,7 +469,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn undo_everything(&mut self) {
@@ -458,7 +498,7 @@ impl SuiteApp {
             }
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn enable_hud_in_screenshots(&mut self) {
@@ -468,7 +508,7 @@ impl SuiteApp {
         };
         let r = inst.save_ini_key("Game Options", "GUIsInScreenShot", "1");
         self.push_result(r);
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn test_install_write_access(&mut self) {
@@ -675,7 +715,11 @@ impl SuiteApp {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").on_hover_text("Re-read swkotor.exe, Override/, and swkotor.ini").clicked() {
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Re-read swkotor.exe, base GUI archives, Override/, and swkotor.ini")
+                    .clicked()
+                {
                     self.refresh_game();
                     self.nvidia = Some(nvidia::read_status());
                 }

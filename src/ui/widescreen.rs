@@ -1,11 +1,12 @@
 //! Widescreen & Edge-Anchored HUD view.
 
 use crate::display::{self, Mode};
-use crate::hud;
+use crate::hud::{self, ControlKind, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
 use crate::ui::{PreviewMode, SuiteApp};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+use std::borrow::Cow;
 
 pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
     // --- Card 1: Display Configuration ---
@@ -81,7 +82,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         let size = (m.width, m.height);
                         let is_selected = app.selected == size;
                         let is_desktop = app.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
-                        let is_native = display::allowed_by_original_game(m.width, m.height);
+                        let is_native = hud::has_builtin_hud(m.width, m.height);
 
                         let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
                         if is_desktop {
@@ -251,30 +252,12 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
 }
 
 fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
-    let (w, h) = app.selected;
-    let preview = app.preview;
-    let rects: Result<Vec<(String, [i32; 4])>, String> = match preview {
-        PreviewMode::Before => app
-            .base_rects
-            .clone()
-            .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into())),
-        PreviewMode::After => {
-            if hud::has_builtin_hud(w, h) {
-                app.base_rects
-                    .clone()
-                    .map(|r| r.map(|v| scale_rects(v, w, h)))
-                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
-            } else {
-                app.fitted_rects()
-                    .cloned()
-                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
-            }
-        }
-    };
+    let selected = app.selected;
+    let active = app.active_hud_preview();
 
-    let shown = match preview {
-        PreviewMode::Before if !display::allowed_by_original_game(w, h) => (800, 600),
-        _ => (w, h),
+    let shown = match active.map(|a| &a.result) {
+        Some(Ok(hud_preview)) => hud_preview.canvas,
+        _ => selected,
     };
 
     let aspect = shown.0 as f32 / shown.1 as f32;
@@ -323,23 +306,19 @@ fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
     );
 
     let pointer = resp.hover_pos();
-    let mut hovered_info: Option<String> = None;
+    let mut hovered: Option<&PreviewControl> = None;
 
-    match rects {
-        Ok(list) => {
-            for (tag, r) in &list {
-                if tag.contains("ARROW_MARGIN") || tag.contains("CMBTMSG") || tag.contains("CMBTMODE") || tag == "LBL_MAP" {
-                    continue;
-                }
-                let rr = to(*r);
+    match active.map(|a| &a.result) {
+        Some(Ok(hud_preview)) => {
+            for ctrl in &hud_preview.controls {
+                let rr = to(ctrl.rect);
                 let is_hovered = pointer.is_some_and(|pos| rr.contains(pos));
                 if is_hovered {
-                    hovered_info = Some(format!("{tag}  [{}, {}  {}×{} px]", r[0], r[1], r[2], r[3]));
+                    hovered = Some(ctrl);
                 }
-                let base_col = if tag.starts_with("BTN") || tag.starts_with("TB_") {
-                    theme::GOLD
-                } else {
-                    theme::CYAN
+                let base_col = match ctrl.kind {
+                    ControlKind::Button => theme::GOLD,
+                    ControlKind::Panel => theme::CYAN,
                 };
                 p.rect_filled(rr, CornerRadius::same(2), base_col.gamma_multiply(if is_hovered { 0.55 } else { 0.24 }));
                 p.rect_stroke(
@@ -350,51 +329,39 @@ fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
                 );
             }
         }
-        Err(e) => {
+        Some(Err(e)) => {
             p.text(screen.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.5), theme::MUTED);
+        }
+        None => {
+            p.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Select a KotOR folder to preview its HUD layout.",
+                egui::FontId::proportional(13.5),
+                theme::MUTED,
+            );
         }
     }
 
-    let caption = if let Some(info) = hovered_info {
-        info
+    let caption: Cow<'_, str> = if let Some(ctrl) = hovered {
+        Cow::Owned(format!(
+            "{}  [{}, {}  {}×{} px]",
+            ctrl.tag, ctrl.rect[0], ctrl.rect[1], ctrl.rect[2], ctrl.rect[3]
+        ))
+    } else if let Some(active) = active {
+        Cow::Borrowed(active.caption.as_str())
     } else {
-        match preview {
-            PreviewMode::Before if !display::allowed_by_original_game(w, h) => {
-                format!("Original game rejects {w}×{h} and falls back to 800×600")
-            }
-            PreviewMode::Before => format!("Original game at {w}×{h}"),
-            PreviewMode::After if hud::has_builtin_hud(w, h) => format!("{w}×{h} — native built-in HUD"),
-            PreviewMode::After => format!(
-                "{w}×{h} ({}) — edge-anchored HUD (hover any element to inspect coordinates)",
-                display::aspect_name(w, h)
-            ),
-        }
+        Cow::Borrowed("")
     };
-    p.text(
-        screen.center_bottom() + Vec2::new(0.0, 7.0),
-        egui::Align2::CENTER_TOP,
-        caption,
-        egui::FontId::proportional(12.5),
-        theme::TEXT,
-    );
-}
-
-fn scale_rects(v: Vec<(String, [i32; 4])>, w: u32, h: u32) -> Vec<(String, [i32; 4])> {
-    let sx = w as f32 / 800.0;
-    let sy = h as f32 / 600.0;
-    v.into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                [
-                    (r[0] as f32 * sx) as i32,
-                    (r[1] as f32 * sy) as i32,
-                    (r[2] as f32 * sx.min(sy)) as i32,
-                    (r[3] as f32 * sx.min(sy)) as i32,
-                ],
-            )
-        })
-        .collect()
+    if !caption.is_empty() {
+        p.text(
+            screen.center_bottom() + Vec2::new(0.0, 7.0),
+            egui::Align2::CENTER_TOP,
+            caption,
+            egui::FontId::proportional(12.5),
+            theme::TEXT,
+        );
+    }
 }
 
 fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {

@@ -5,11 +5,12 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
-use crate::hud::{self, HudCommit};
+use crate::hud::{self, HudCommit, HudPreview, HudTemplate};
 use crate::ini::{self, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::PatchHistory;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Common GOG, Steam, and retail installation paths scanned automatically.
 const LIKELY_FOLDERS: &[&str] = &[
@@ -28,6 +29,7 @@ pub struct GameInstall {
     exe: PathBuf,
     ini: PathBuf,
     history: Option<PatchHistory>,
+    hud_template: Arc<OnceLock<Result<Arc<HudTemplate>, String>>>,
 }
 
 /// Unified snapshot of a **Game Installation**'s executable, Override HUD, and INI state.
@@ -142,7 +144,13 @@ impl GameInstall {
             ));
         }
         let ini = root.join("swkotor.ini");
-        Ok(Self { root, exe, ini, history: None })
+        Ok(Self {
+            root,
+            exe,
+            ini,
+            history: None,
+            hud_template: Arc::new(OnceLock::new()),
+        })
     }
 
     /// Scans common GOG, Steam, and retail locations for valid **Game Installation**s.
@@ -180,6 +188,18 @@ impl GameInstall {
         &self.ini
     }
 
+    fn hud_template(&self) -> Result<Arc<HudTemplate>, String> {
+        self.hud_template
+            .get_or_init(|| HudTemplate::load(&self.root).map(Arc::new))
+            .clone()
+    }
+
+    /// Computes a HUD layout preview for `(width, height)`, loading the **HUD Template**
+    /// lazily on first call and caching both successes and archive errors across clones.
+    pub fn preview_hud(&self, width: u32, height: u32, patched: bool) -> Result<HudPreview, String> {
+        Ok(self.hud_template()?.preview(width, height, patched))
+    }
+
     /// Inspects executable patches, Override HUD state, and **Stock Backup** / `swkotor.ini` state.
     pub fn inspect(&self) -> Result<InstallStatus, String> {
         Ok(InstallStatus {
@@ -214,7 +234,9 @@ impl GameInstall {
         let mut skipped_no_resolution = false;
         let hud_plan = if includes_hud_routing {
             match target_hud_size {
-                Some((w, h)) => Some(hud::plan_install(&self.root, w, h)?),
+                Some((w, h)) => Some(hud::plan_install(&self.root, w, h, || {
+                    self.hud_template()?.generate(w, h)
+                })?),
                 None => {
                     if hud::installed_for(&self.root).is_none() {
                         skipped_no_resolution = true;
@@ -319,206 +341,21 @@ mod tests {
         dir
     }
 
-    /// Builds a minimal valid GFF V3.2 `GUI ` buffer with root `EXTENT` and optional `CONTROLS`.
-    fn minimal_gui_gff(root_rect: [i32; 4], controls: &[(&str, [i32; 4])]) -> Vec<u8> {
-        const GFF_INT: u32 = 5;
-        const GFF_CEXOSTRING: u32 = 10;
-        const GFF_STRUCT: u32 = 14;
-        const GFF_LIST: u32 = 15;
-
-        let labels: [&str; 7] = ["EXTENT", "LEFT", "TOP", "WIDTH", "HEIGHT", "CONTROLS", "TAG"];
-        let mut structs: Vec<(u32, u32, u32)> = Vec::new();
-        let mut fields: Vec<(u32, u32, u32)> = Vec::new();
-        let mut field_data: Vec<u8> = Vec::new();
-        let mut field_indices: Vec<u32> = Vec::new();
-        let mut list_indices: Vec<u32> = Vec::new();
-
-        let push_extent_struct = |rect: [i32; 4],
-                                  structs: &mut Vec<(u32, u32, u32)>,
-                                  fields: &mut Vec<(u32, u32, u32)>,
-                                  field_indices: &mut Vec<u32>|
-         -> u32 {
-            let si = structs.len() as u32;
-            let idx_byte_off = (field_indices.len() * 4) as u32;
-            for (i, val) in rect.iter().enumerate() {
-                let fi = fields.len() as u32;
-                fields.push((GFF_INT, (i + 1) as u32, *val as u32));
-                field_indices.push(fi);
-            }
-            structs.push((0, idx_byte_off, 4));
-            si
-        };
-
-        // Reserve slot 0 for the root struct.
-        structs.push((0xFFFF_FFFF, 0, 0));
-        let root_ext_si = push_extent_struct(root_rect, &mut structs, &mut fields, &mut field_indices);
-
-        if controls.is_empty() {
-            let fi = fields.len() as u32;
-            fields.push((GFF_STRUCT, 0, root_ext_si));
-            structs[0] = (0xFFFF_FFFF, fi, 1);
-        } else {
-            let mut child_sis = Vec::with_capacity(controls.len());
-            for &(tag, rect) in controls {
-                let child_si = structs.len() as u32;
-                structs.push((0, 0, 0));
-                let ext_si = push_extent_struct(rect, &mut structs, &mut fields, &mut field_indices);
-
-                let str_off = field_data.len() as u32;
-                field_data.extend_from_slice(&(tag.len() as u32).to_le_bytes());
-                field_data.extend_from_slice(tag.as_bytes());
-
-                let idx_byte_off = (field_indices.len() * 4) as u32;
-                let fi_tag = fields.len() as u32;
-                fields.push((GFF_CEXOSTRING, 6, str_off));
-                field_indices.push(fi_tag);
-                let fi_ext = fields.len() as u32;
-                fields.push((GFF_STRUCT, 0, ext_si));
-                field_indices.push(fi_ext);
-                structs[child_si as usize] = (0, idx_byte_off, 2);
-                child_sis.push(child_si);
-            }
-
-            let list_off = (list_indices.len() * 4) as u32;
-            list_indices.push(child_sis.len() as u32);
-            list_indices.extend(child_sis);
-
-            let root_idx_off = (field_indices.len() * 4) as u32;
-            let fi_ext = fields.len() as u32;
-            fields.push((GFF_STRUCT, 0, root_ext_si));
-            field_indices.push(fi_ext);
-            let fi_ctrls = fields.len() as u32;
-            fields.push((GFF_LIST, 5, list_off));
-            field_indices.push(fi_ctrls);
-            structs[0] = (0xFFFF_FFFF, root_idx_off, 2);
-        }
-
-        let struct_off = 56u32;
-        let field_off = struct_off + (structs.len() * 12) as u32;
-        let label_off = field_off + (fields.len() * 12) as u32;
-        let field_data_off = label_off + (labels.len() * 16) as u32;
-        let field_idx_off = field_data_off + field_data.len() as u32;
-        let list_idx_off = field_idx_off + (field_indices.len() * 4) as u32;
-
-        let mut out = Vec::new();
-        out.extend_from_slice(b"GUI V3.2");
-        for v in [
-            struct_off,
-            structs.len() as u32,
-            field_off,
-            fields.len() as u32,
-            label_off,
-            labels.len() as u32,
-            field_data_off,
-            field_data.len() as u32,
-            field_idx_off,
-            (field_indices.len() * 4) as u32,
-            list_idx_off,
-            (list_indices.len() * 4) as u32,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for (ty, data, cnt) in structs {
-            out.extend_from_slice(&ty.to_le_bytes());
-            out.extend_from_slice(&data.to_le_bytes());
-            out.extend_from_slice(&cnt.to_le_bytes());
-        }
-        for (ty, lbl, data) in fields {
-            out.extend_from_slice(&ty.to_le_bytes());
-            out.extend_from_slice(&lbl.to_le_bytes());
-            out.extend_from_slice(&data.to_le_bytes());
-        }
-        for lbl in labels {
-            let mut buf = [0u8; 16];
-            buf[..lbl.len()].copy_from_slice(lbl.as_bytes());
-            out.extend_from_slice(&buf);
-        }
-        out.extend_from_slice(&field_data);
-        for i in field_indices {
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        for i in list_indices {
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        out
-    }
-
-    /// Writes minimal valid `chitin.key` and `data/gui.bif` containing `mipc28x6`, `mipc216x12`, and `tooltip6X4`.
-    fn write_synthetic_gui_archives(game: &Path) {
-        let base = minimal_gui_gff(
-            [0, 0, 800, 600],
-            &[("LBL_PORTRAIT", [10, 10, 80, 80]), ("BTN_ACTION", [700, 520, 80, 60])],
-        );
-        let wide = minimal_gui_gff(
-            [0, 0, 1600, 1200],
-            &[("LBL_PORTRAIT", [10, 10, 80, 80]), ("BTN_ACTION", [1500, 1120, 80, 60])],
-        );
-        let tooltip = minimal_gui_gff([0, 0, 800, 600], &[]);
-        let resources: [(&str, Vec<u8>); 3] = [
-            (hud::HUD_BASE, base),
-            (hud::HUD_WIDE_REFERENCE, wide),
-            (hud::TOOLTIP_BASE, tooltip),
-        ];
-
-        // BIFFV1
-        let var_off = 20u32;
-        let mut data_off = var_off + (resources.len() * 16) as u32;
-        let mut bif = Vec::new();
-        bif.extend_from_slice(b"BIFFV1  ");
-        bif.extend_from_slice(&(resources.len() as u32).to_le_bytes());
-        bif.extend_from_slice(&0u32.to_le_bytes());
-        bif.extend_from_slice(&var_off.to_le_bytes());
-        for (i, (_, blob)) in resources.iter().enumerate() {
-            bif.extend_from_slice(&(i as u32).to_le_bytes());
-            bif.extend_from_slice(&data_off.to_le_bytes());
-            bif.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-            bif.extend_from_slice(&2047u32.to_le_bytes());
-            data_off += blob.len() as u32;
-        }
-        for (_, blob) in &resources {
-            bif.extend_from_slice(blob);
-        }
-        fs::create_dir_all(game.join("data")).unwrap();
-        fs::write(game.join("data/gui.bif"), &bif).unwrap();
-
-        // KEY V1
-        let bif_name = b"data\\gui.bif\0";
-        let file_off = 24u32;
-        let name_off = file_off + 12;
-        let key_off = name_off + bif_name.len() as u32;
-        let mut key = Vec::new();
-        key.extend_from_slice(b"KEY V1  ");
-        key.extend_from_slice(&1u32.to_le_bytes()); // bif_count
-        key.extend_from_slice(&(resources.len() as u32).to_le_bytes()); // key_count
-        key.extend_from_slice(&file_off.to_le_bytes());
-        key.extend_from_slice(&key_off.to_le_bytes());
-        // File entry
-        key.extend_from_slice(&(bif.len() as u32).to_le_bytes());
-        key.extend_from_slice(&name_off.to_le_bytes());
-        key.extend_from_slice(&(bif_name.len() as u16).to_le_bytes());
-        key.extend_from_slice(&1u16.to_le_bytes());
-        key.extend_from_slice(bif_name);
-        // Key entries
-        for (i, (resref, _)) in resources.iter().enumerate() {
-            let mut raw = [0u8; 16];
-            raw[..resref.len()].copy_from_slice(resref.as_bytes());
-            key.extend_from_slice(&raw);
-            key.extend_from_slice(&2047u16.to_le_bytes());
-            key.extend_from_slice(&(i as u32).to_le_bytes());
-        }
-        fs::write(game.join("chitin.key"), &key).unwrap();
-    }
-
-    fn make_synthetic_install(label: &str) -> (PathBuf, PathBuf) {
+    fn make_synthetic_install_without_archives(label: &str) -> (PathBuf, PathBuf) {
         let dir = temp_dir(label);
         patch::tests::fake_stock_exe(&dir);
-        write_synthetic_gui_archives(&dir);
         fs::write(
             dir.join("swkotor.ini"),
             "[Sound Options]\r\nMusic Volume=77\r\n\r\n[Graphics Options]\r\nWidth=800\r\nHeight=600\r\nFullScreen=1\r\n",
         )
         .unwrap();
         let history = dir.join("test-history.txt");
+        (dir, history)
+    }
+
+    fn make_synthetic_install(label: &str) -> (PathBuf, PathBuf) {
+        let (dir, history) = make_synthetic_install_without_archives(label);
+        hud::tests::write_synthetic_gui_archives(&dir);
         (dir, history)
     }
 
@@ -680,7 +517,10 @@ mod tests {
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
         // Even if swkotor.exe is already stock, restoring widescreen still cleans orphaned suite HUD
-        let plan = hud::plan_install(install.root(), 1920, 1080).unwrap();
+        let plan = hud::plan_install(install.root(), 1920, 1080, || {
+            HudTemplate::load(install.root())?.generate(1920, 1080)
+        })
+        .unwrap();
         hud::commit_install(install.root(), &plan).unwrap();
         let r3 = install.restore(PatchId::WIDESCREEN).unwrap();
         assert!(r3.hud_removed);
@@ -712,6 +552,129 @@ mod tests {
         assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
         assert!(!ini::backup_path(install.ini_path()).exists());
         assert!(!history.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_hud_and_builtin_workflows_perform_zero_archive_io() {
+        let (dir, history) = make_synthetic_install_without_archives("no-archives");
+        assert!(!dir.join("chitin.key").exists());
+        assert!(!dir.join("data/gui.bif").exists());
+
+        let install = GameInstall::open(&dir).unwrap().with_history(history);
+        assert!(install.inspect().unwrap().exe.all_stock());
+
+        // Non-HUD apply (Pazaak + Stability) succeeds without base GUI archives
+        let pazaak = install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+        assert_eq!(pazaak.patches_changed.len(), PatchId::PAZAAK.len());
+        assert_eq!(pazaak.hud, HudOutcome::Unchanged);
+
+        // Built-in HUD apply succeeds without reading base GUI archives
+        let builtin = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
+        let ws = install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin))
+            .unwrap();
+        assert_eq!(ws.patches_changed.len(), PatchId::WIDESCREEN.len());
+        assert_eq!(
+            ws.hud,
+            HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: false }
+        );
+
+        // Restore and Full Undo succeed without archives
+        let restored = install.restore(PatchId::WIDESCREEN).unwrap();
+        assert_eq!(restored.patches_restored.len(), PatchId::WIDESCREEN.len());
+        let undone = install.undo_all().unwrap();
+        assert_eq!(undone.patches_restored.len(), PatchId::PAZAAK.len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hud_template_cache_is_shared_across_clones_and_survives_archive_removal() {
+        let (dir, _) = make_synthetic_install("cache-reuse");
+        let install = GameInstall::open(&dir).unwrap();
+        let cloned = install.clone();
+
+        // Populate cache lazily via preview_hud
+        let preview = install.preview_hud(1920, 1080, true).unwrap();
+        assert_eq!(preview.canvas, (1920, 1080));
+        assert_eq!(preview.kind, hud::PreviewLayoutKind::Generated);
+
+        // Remove archive files completely from disk
+        fs::remove_file(dir.join("chitin.key")).unwrap();
+        fs::remove_file(dir.join("data/gui.bif")).unwrap();
+
+        // Subsequent previews on both original and cloned handle reuse the cached template
+        let preview_wide = install.preview_hud(2560, 1440, true).unwrap();
+        assert_eq!(preview_wide.canvas, (2560, 1440));
+        let preview_builtin = cloned.preview_hud(1600, 1200, false).unwrap();
+        assert_eq!(preview_builtin.canvas, (1600, 1200));
+        assert_eq!(preview_builtin.kind, hud::PreviewLayoutKind::Builtin);
+
+        // Custom-resolution apply on cloned handle reuses the exact same cached template
+        let out = cloned
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 2560, 1440))
+            .unwrap();
+        assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
+        assert!(dir.join("Override/mipc28x6.gui").is_file());
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // Reverse order: populate cache via custom apply first, then remove archives and preview
+        let (dir2, _) = make_synthetic_install("cache-apply-first");
+        let install2 = GameInstall::open(&dir2).unwrap();
+        let cloned2 = install2.clone();
+        let out2 = install2
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+            .unwrap();
+        assert_eq!(out2.hud, HudOutcome::Installed { width: 1920, height: 1080 });
+
+        fs::remove_file(dir2.join("chitin.key")).unwrap();
+        fs::remove_file(dir2.join("data/gui.bif")).unwrap();
+
+        let p2 = cloned2.preview_hud(2560, 1440, true).unwrap();
+        assert_eq!(p2.canvas, (2560, 1440));
+        assert_eq!(p2.kind, hud::PreviewLayoutKind::Generated);
+
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn archive_load_errors_stay_cached_until_fresh_open() {
+        let (dir, _) = make_synthetic_install_without_archives("error-cache");
+        let install = GameInstall::open(&dir).unwrap();
+        let cloned = install.clone();
+
+        // Exe inspection still succeeds when archives are absent
+        assert!(install.inspect().unwrap().exe.all_stock());
+
+        // First preview fails and caches the error
+        let first_err = install.preview_hud(1920, 1080, true).unwrap_err();
+        assert!(first_err.contains("chitin.key"), "unexpected error: {first_err}");
+
+        // Restore valid archives on disk
+        hud::tests::write_synthetic_gui_archives(&dir);
+
+        // Existing handles keep returning the cached error without re-reading disk
+        assert_eq!(install.preview_hud(2560, 1440, true).unwrap_err(), first_err);
+        assert_eq!(cloned.preview_hud(1920, 1080, false).unwrap_err(), first_err);
+        assert_eq!(
+            install
+                .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+                .unwrap_err(),
+            first_err
+        );
+
+        // Re-opening GameInstall clears the cache and loads the newly available archives
+        let reopened = GameInstall::open(&dir).unwrap();
+        let preview = reopened.preview_hud(1920, 1080, true).unwrap();
+        assert_eq!(preview.canvas, (1920, 1080));
+        let out = reopened
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+            .unwrap();
+        assert_eq!(out.hud, HudOutcome::Installed { width: 1920, height: 1080 });
 
         let _ = fs::remove_dir_all(&dir);
     }
