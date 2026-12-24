@@ -91,7 +91,7 @@ pub struct SuiteApp {
     pub(crate) play_with: Vec<String>,
     pub(crate) include_pazaak_in_suite: bool,
     pub(crate) nvidia: Option<Result<nvidia::Status, String>>,
-    pub(crate) crash_items: Vec<diagnose::Item>,
+    pub(crate) diagnostics: diagnose::DiagnosticsSnapshot,
     pub(crate) crash_notes: Vec<Note>,
     pub(crate) activity_notes: Vec<Note>,
     screenshot: Option<(PathBuf, u64)>,
@@ -144,7 +144,7 @@ impl SuiteApp {
             play_with: prefs::load_play_with(),
             include_pazaak_in_suite: true,
             nvidia: Some(nvidia::read_status()),
-            crash_items: Vec::new(),
+            diagnostics: diagnose::DiagnosticsSnapshot::default(),
             crash_notes: Vec::new(),
             activity_notes: Vec::new(),
             screenshot,
@@ -155,20 +155,6 @@ impl SuiteApp {
         app.refresh_game();
         app.pick_default_size();
         app
-    }
-
-    pub(crate) fn game_root(&self) -> PathBuf {
-        self.install
-            .as_ref()
-            .map(|i| i.root().to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(self.game_dir.trim()))
-    }
-
-    pub(crate) fn ini_path(&self) -> PathBuf {
-        self.install
-            .as_ref()
-            .map(|i| i.ini_path().to_path_buf())
-            .unwrap_or_else(|| self.game_root().join("swkotor.ini"))
     }
 
     pub(crate) fn refresh_game(&mut self) {
@@ -190,6 +176,7 @@ impl SuiteApp {
                 self.base_rects = None;
                 self.fitted = None;
                 self.hud_installed_for = None;
+                self.refresh_diagnostics();
                 return;
             }
         };
@@ -216,18 +203,20 @@ impl SuiteApp {
         self.base_rects = Some(hud::base_rects(inst.root()));
         self.fitted = None;
         self.install = Some(inst);
-        self.run_quick_check();
+        self.refresh_diagnostics();
     }
 
-    pub(crate) fn run_quick_check(&mut self) {
-        let (large, any_patched) = match &self.report {
-            Some(Ok(r)) => (
-                r.state(PatchId::LargeAddressAware).is_applied(),
-                r.total_applied() > 0,
-            ),
-            _ => (false, false),
+    pub(crate) fn refresh_diagnostics(&mut self) {
+        let game = match (&self.install, &self.report) {
+            (Some(inst), Some(Ok(r))) => Some(diagnose::GameDiagnosticsInput {
+                ini_path: inst.ini_path(),
+                large_address_aware: r.state(PatchId::LargeAddressAware).is_applied(),
+                hud_in_screenshots: self.hud_in_screenshots,
+                any_patch_applied: r.total_applied() > 0,
+            }),
+            _ => None,
         };
-        self.crash_items = diagnose::quick_check(large, self.hud_in_screenshots, any_patched);
+        self.diagnostics = diagnose::DiagnosticsSnapshot::capture(game.as_ref(), &diagnose::SystemHost);
     }
 
     fn pick_default_size(&mut self) {
@@ -463,12 +452,25 @@ impl SuiteApp {
 
     pub(crate) fn enable_hud_in_screenshots(&mut self) {
         let Some(inst) = self.install.clone() else {
-            self.crash_notes = vec![Note { ok: false, text: "Select a valid KotOR folder first.".into() }];
+            self.push_result(Err("Select a valid Game Installation first.".into()));
             return;
         };
         let r = inst.save_ini_key("Game Options", "GUIsInScreenShot", "1");
-        self.crash_notes = vec![note(r)];
+        self.push_result(r);
         self.refresh_game();
+    }
+
+    pub(crate) fn test_install_write_access(&mut self) {
+        let Some(inst) = self.install.as_ref() else {
+            self.push_result(Err("Select a valid Game Installation first.".into()));
+            return;
+        };
+        let res = diagnose::folder_writable(inst.root())
+            .map(|()| "Game Installation is writable — TGA screenshot saves are allowed.".to_string())
+            .map_err(|e| {
+                format!("Cannot write files in Game Installation ({e}); check Windows Controlled Folder Access.")
+            });
+        self.push_result(res);
     }
 
     fn push_apply_outcome_notes(&mut self, out: ApplyOutcome) {
@@ -785,7 +787,11 @@ impl SuiteApp {
                 .response
                 .interact(egui::Sense::click());
             if resp.clicked() {
+                let entering_diagnostics = self.active_tab != Tab::Diagnostics && tab == Tab::Diagnostics;
                 self.active_tab = tab;
+                if entering_diagnostics {
+                    self.refresh_diagnostics();
+                }
             }
             ui.add_space(4.0);
         }

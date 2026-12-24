@@ -144,11 +144,6 @@ pub fn hud_in_screenshots(ini: &Path) -> Option<bool> {
         .map(|v| v != 0)
 }
 
-pub fn read_value(ini: &Path, section: &str, key: &str) -> Option<String> {
-    let t = fs::read_to_string(ini).ok()?;
-    get(&t, section, key)
-}
-
 pub fn read_screen(ini: &Path) -> Option<ScreenSettings> {
     let t = fs::read_to_string(ini).ok()?;
     let num = |k: &str| get(&t, GRAPHICS_SECTION, k).and_then(|v| v.parse::<u32>().ok());
