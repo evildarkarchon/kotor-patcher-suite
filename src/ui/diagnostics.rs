@@ -1,4 +1,7 @@
 //! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
+//!
+//! Renders solely from immutable [`DesktopState`] queries and invokes explicit commands after
+//! read borrows end, keeping only the OS shell launch to Windows Keyboard Settings here.
 
 use crate::desktop::DesktopState;
 use crate::diagnose;
@@ -6,7 +9,36 @@ use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, RichText};
 
+enum Action {
+    TogglePatch(PatchId, bool),
+    RefreshDiagnostics,
+    OpenKeyboardSettings,
+    EnableHudInScreenshots,
+    TestWriteAccess,
+    InspectCrashes,
+}
+
 pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
+    let Some(action) = render(state, ui) else {
+        return;
+    };
+    match action {
+        Action::TogglePatch(id, on) => state.toggle_single_patch(id, on),
+        Action::RefreshDiagnostics => state.refresh_diagnostics(),
+        Action::OpenKeyboardSettings => {
+            let res = diagnose::open_keyboard_settings()
+                .map(|()| "Opened Windows Keyboard Settings.".to_string());
+            state.record_external_result(res);
+        }
+        Action::EnableHudInScreenshots => state.enable_hud_in_screenshots(),
+        Action::TestWriteAccess => state.test_install_write_access(),
+        Action::InspectCrashes => state.inspect_crashes(),
+    }
+}
+
+fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
+    let mut action = None;
+
     // --- Card 1: Complete Binary Patch Table ---
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -25,7 +57,6 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
             });
         });
 
-        let mut pending_toggle: Option<(PatchId, bool)> = None;
         if let Some(r) = state.exe_report() {
             theme::sub_card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -43,7 +74,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                         let mut on = st.is_applied();
                         let resp = ui.add_enabled(st.is_modifiable(), egui::Checkbox::without_text(&mut on));
                         if resp.changed() {
-                            pending_toggle = Some((id, on));
+                            action = Some(Action::TogglePatch(id, on));
                         }
                         ui.label(RichText::new(meta.category.label()).size(12.0).color(theme::MUTED));
                         ui.label(RichText::new(meta.name).size(12.5))
@@ -55,10 +86,10 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 });
             });
         } else {
-            ui.label(RichText::new("Select a valid KotOR folder above to inspect swkotor.exe.").color(theme::MUTED));
-        }
-        if let Some((id, on)) = pending_toggle {
-            state.toggle_single_patch(id, on);
+            ui.label(
+                RichText::new("Select a valid Game Installation above to inspect swkotor.exe.")
+                    .color(theme::MUTED),
+            );
         }
     });
 
@@ -78,7 +109,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 .on_hover_text("Re-scans running interfering overlays, Windows accessibility/Print Screen settings, and swkotor.ini.")
                 .clicked()
             {
-                state.refresh_diagnostics();
+                action = Some(Action::RefreshDiagnostics);
             }
         });
     });
@@ -120,32 +151,30 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                     theme::status_line(ui, item.ok, &item.text);
                 }
                 ui.add_space(8.0);
-                let has_valid_install = state.install_status().is_some();
+                let has_valid_install = state.has_valid_install();
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("Windows Keyboard Settings…")
                         .on_hover_text("Opens Settings → Accessibility → Keyboard to disable Print Screen opening Snipping Tool.")
                         .clicked()
                     {
-                        let res = diagnose::open_keyboard_settings()
-                            .map(|()| "Opened Windows Keyboard Settings.".to_string());
-                        state.record_external_result(res);
+                        action = Some(Action::OpenKeyboardSettings);
                     }
                     if ui
                         .add_enabled(has_valid_install, egui::Button::new("Enable GUIsInScreenShot=1"))
                         .on_hover_text("Uses KotOR's safer direct framebuffer capture instead of re-rendering the 3D scene.")
                         .clicked()
                     {
-                        state.enable_hud_in_screenshots();
+                        action = Some(Action::EnableHudInScreenshots);
                     }
                     if ui
                         .add_enabled(has_valid_install, egui::Button::new("Test Folder Write Access"))
                         .clicked()
                     {
-                        state.test_install_write_access();
+                        action = Some(Action::TestWriteAccess);
                     }
                     if ui.button("Inspect Last Windows Crashes").clicked() {
-                        state.inspect_crashes();
+                        action = Some(Action::InspectCrashes);
                     }
                 });
 
@@ -175,4 +204,6 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
             });
         });
     });
+
+    action
 }
