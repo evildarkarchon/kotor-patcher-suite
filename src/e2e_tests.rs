@@ -5,7 +5,7 @@
 
 use crate::hud::OverrideHudStatus;
 use crate::ini::ScreenSettings;
-use crate::install::{ApplyRequest, GameInstall, HudOutcome};
+use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
 use crate::patch::PatchId;
 use std::path::Path;
 
@@ -25,14 +25,15 @@ fn full_suite_flow_on_scratch_copy() {
     let out = install.apply(&ApplyRequest::with_screen(PatchId::ALL, screen)).unwrap();
     assert_eq!(out.patches_changed.len(), PatchId::ALL.len());
     assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
+    assert_eq!(out.screen, ScreenOutcome::Saved(screen));
 
     let after = install.inspect().unwrap();
     assert_eq!(after.exe.total_applied(), PatchId::ALL.len());
     assert!(after.exe.checksum_valid, "patched executable must have a valid PE checksum");
     assert!(after.exe_backup.is_some());
-    assert!(after.ini_backup.is_some());
+    assert!(after.ini.has_backup());
     assert_eq!(after.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
-    assert_eq!(after.screen.as_ref().map(|s| (s.width, s.height)), Some((2560, 1440)));
+    assert_eq!(after.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
 
     // Native resolution removes generated Override HUD files
     let native = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };

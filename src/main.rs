@@ -17,7 +17,7 @@ mod prefs;
 mod ui;
 
 use crate::hud::OverrideHudStatus;
-use crate::install::{ApplyRequest, GameInstall, HudOutcome};
+use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
 use crate::patch::PatchId;
 use std::path::PathBuf;
 
@@ -154,23 +154,8 @@ fn cli_status(args: &[String]) -> i32 {
     if let Some(line) = format_cli_override_hud_status(&status.hud_status) {
         println!("  {line}");
     }
-    if let Some(screen) = &status.screen {
-        println!(
-            "  swkotor.ini: {}x{} @ {} Hz ({}){}",
-            screen.width,
-            screen.height,
-            screen.refresh,
-            if screen.fullscreen { "full screen" } else { "windowed" },
-            status
-                .ini_backup
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|b| format!("   INI backup: {b}"))
-                .unwrap_or_default()
-        );
-    } else if let Some(b) = status.ini_backup.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
-        println!("  INI backup: {b}");
+    if let Some(line) = format_cli_ini_status(&status.ini) {
+        println!("  {line}");
     }
     for &id in PatchId::ALL {
         let meta = id.meta();
@@ -178,6 +163,22 @@ fn cli_status(args: &[String]) -> i32 {
         println!("  {:22} [{:16}] {:10} {}", meta.slug, meta.category.label(), st.label(), meta.name);
     }
     0
+}
+
+fn format_cli_ini_status(ini: &ini::IniSnapshot) -> Option<String> {
+    let backup = ini.backup_file_name();
+    match &ini.settings {
+        Ok(settings) => match (settings.screen, backup) {
+            (Some(screen), Some(b)) => Some(format!("swkotor.ini: {screen}   Stock Backup: {b}")),
+            (Some(screen), None) => Some(format!("swkotor.ini: {screen}")),
+            (None, Some(b)) => Some(format!("Stock Backup: {b}")),
+            (None, None) => None,
+        },
+        Err(reason) => match backup {
+            Some(b) => Some(format!("swkotor.ini: unreadable ({reason})   Stock Backup: {b}")),
+            None => Some(format!("swkotor.ini: unreadable ({reason})")),
+        },
+    }
 }
 
 fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> {
@@ -268,7 +269,10 @@ fn cli_apply(args: &[String]) -> i32 {
     };
     match install.apply(&req) {
         Ok(out) => {
-            if out.patches_changed.is_empty() && out.hud == HudOutcome::Unchanged && out.screen_saved.is_none() {
+            if out.patches_changed.is_empty()
+                && out.hud == HudOutcome::Unchanged
+                && !matches!(out.screen, ScreenOutcome::Saved(_))
+            {
                 println!("Nothing to do; selected patches are already applied.");
             } else {
                 for id in &out.patches_changed {
@@ -289,15 +293,9 @@ fn cli_apply(args: &[String]) -> i32 {
                     }
                     HudOutcome::Unchanged => {}
                 }
-                if let Some(s) = &out.screen_saved {
-                    println!(
-                        "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
-                        s.width,
-                        s.height,
-                        s.refresh,
-                        if s.fullscreen { "full screen" } else { "windowed" }
-                    );
-                }
+            }
+            if let Some(msg) = out.screen.status_message() {
+                println!("{msg}");
             }
             if let Some(w) = out.history_warning {
                 eprintln!("warning: couldn't record patch history: {w}");
@@ -434,6 +432,41 @@ mod tests {
 
         let bad: Vec<String> = ["--windowed"].into_iter().map(String::from).collect();
         assert!(parse_cli_screen(&bad).is_err());
+    }
+
+    #[test]
+    fn formats_cli_ini_status_variants() {
+        assert_eq!(format_cli_ini_status(&ini::IniSnapshot::default()), None);
+
+        let screen = ini::ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let readable = ini::IniSnapshot::readable(ini::IniSettings {
+            screen: Some(screen),
+            ..Default::default()
+        });
+        assert_eq!(
+            format_cli_ini_status(&readable).as_deref(),
+            Some("swkotor.ini: 2560x1440 at 60 Hz (full screen)")
+        );
+        assert_eq!(
+            format_cli_ini_status(&readable.with_backup("game/swkotor.ini.suite-backup")).as_deref(),
+            Some("swkotor.ini: 2560x1440 at 60 Hz (full screen)   Stock Backup: swkotor.ini.suite-backup")
+        );
+
+        let backup_only = ini::IniSnapshot::default().with_backup("game/swkotor.ini.widescreen-backup");
+        assert_eq!(
+            format_cli_ini_status(&backup_only).as_deref(),
+            Some("Stock Backup: swkotor.ini.widescreen-backup")
+        );
+
+        let unreadable = ini::IniSnapshot::unreadable("access denied");
+        assert_eq!(
+            format_cli_ini_status(&unreadable).as_deref(),
+            Some("swkotor.ini: unreadable (access denied)")
+        );
+        assert_eq!(
+            format_cli_ini_status(&unreadable.with_backup("game/swkotor.ini.suite-backup")).as_deref(),
+            Some("swkotor.ini: unreadable (access denied)   Stock Backup: swkotor.ini.suite-backup")
+        );
     }
 
     #[test]
