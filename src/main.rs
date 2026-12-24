@@ -20,6 +20,7 @@ mod ui;
 use crate::hud::OverrideHudStatus;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
 use crate::patch::PatchId;
+use crate::prefs::UserPrefs;
 use std::path::PathBuf;
 
 /// Frames drawn before capturing in `--screenshot` mode.
@@ -75,17 +76,19 @@ fn main() -> eframe::Result {
 /// Returns `Some(exit_code)` when handled, or `None` to launch the desktop UI.
 fn maybe_run_cli(args: &[String]) -> Option<i32> {
     let first = args.first().map(String::as_str)?;
-    match first {
-        "--help" | "-h" | "help" => {
-            print_help();
-            Some(0)
-        }
-        "--nvidia-status" => Some(cli_nvidia_status()),
-        "status" => Some(cli_status(&args[1..])),
-        "apply" => Some(cli_apply(&args[1..])),
-        "restore" => Some(cli_restore(&args[1..])),
-        _ => None,
+    if matches!(first, "--help" | "-h" | "help") {
+        print_help();
+        return Some(0);
     }
+    let run: fn(&[String], &UserPrefs) -> i32 = match first {
+        "--nvidia-status" => |_, prefs| cli_nvidia_status(prefs),
+        "status" => cli_status,
+        "apply" => cli_apply,
+        "restore" => cli_restore,
+        _ => return None,
+    };
+    let prefs = UserPrefs::default_user();
+    Some(run(&args[1..], &prefs))
 }
 
 fn print_help() {
@@ -111,15 +114,15 @@ PATCH GROUPS & SLUGS (--only, comma-separated):
     );
 }
 
-fn open_cli_install(args: &[String]) -> Result<GameInstall, String> {
+fn open_cli_install(args: &[String], prefs: &UserPrefs) -> Result<GameInstall, String> {
     let raw = flag_value(args, "--exe")
         .or_else(|| flag_value(args, "--game"))
         .unwrap_or_else(|| ".".to_string());
-    Ok(GameInstall::open(raw)?.with_default_history())
+    Ok(GameInstall::open(raw)?.with_prefs(prefs))
 }
 
-fn cli_status(args: &[String]) -> i32 {
-    let install = match open_cli_install(args) {
+fn cli_status(args: &[String], prefs: &UserPrefs) -> i32 {
+    let install = match open_cli_install(args, prefs) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("error: {e}");
@@ -199,8 +202,8 @@ fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> 
     }
 }
 
-fn cli_nvidia_status() -> i32 {
-    match nvidia::NvidiaProfile::default_system().status() {
+fn cli_nvidia_status(prefs: &UserPrefs) -> i32 {
+    match nvidia::NvidiaProfile::with_prefs(nvidia::NvapiAdapter, prefs).status() {
         Ok(status) => {
             for line in format_cli_nvidia_status(&status) {
                 println!("{line}");
@@ -234,8 +237,8 @@ fn format_cli_nvidia_status(status: &nvidia::NvidiaStatus) -> Vec<String> {
     lines
 }
 
-fn cli_apply(args: &[String]) -> i32 {
-    let install = match open_cli_install(args) {
+fn cli_apply(args: &[String], prefs: &UserPrefs) -> i32 {
+    let install = match open_cli_install(args, prefs) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("error: {e}");
@@ -310,8 +313,8 @@ fn cli_apply(args: &[String]) -> i32 {
     }
 }
 
-fn cli_restore(args: &[String]) -> i32 {
-    let install = match open_cli_install(args) {
+fn cli_restore(args: &[String], prefs: &UserPrefs) -> i32 {
+    let install = match open_cli_install(args, prefs) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("error: {e}");
@@ -593,5 +596,116 @@ mod tests {
                 "Driver Undo Snapshot: corrupt (config/kotor-patcher-suite/nvidia-undo.txt: line 1: expected 'HEX_ID=value')",
             ]
         );
+    }
+
+    #[test]
+    fn cli_install_apply_and_restore_record_patch_history_in_injected_prefs_without_touching_appdata() {
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const CHILD_GAME_ENV: &str = "KOTOR_CLI_PREFS_GAME";
+        const CHILD_PREFS_ENV: &str = "KOTOR_CLI_PREFS_DIR";
+
+        if let Ok(game_str) = std::env::var(CHILD_GAME_ENV) {
+            let prefs_dir = PathBuf::from(std::env::var_os(CHILD_PREFS_ENV).unwrap());
+            let prefs = prefs::UserPrefs::in_dir(&prefs_dir);
+
+            let base_args = vec!["--exe".to_string(), game_str.clone()];
+            let opened = open_cli_install(&base_args, &prefs).unwrap();
+            assert_eq!(opened.root(), std::path::Path::new(&game_str));
+            assert!(opened.inspect().unwrap().exe.all_stock());
+
+            assert_eq!(cli_status(&base_args, &prefs), 0);
+            assert!(
+                !prefs_dir.join("history.txt").exists(),
+                "cli_status is read-only and must not create Patch History"
+            );
+
+            let apply_args = vec![
+                "--exe".to_string(),
+                game_str.clone(),
+                "--only".to_string(),
+                "pazaak".to_string(),
+            ];
+            assert_eq!(cli_apply(&apply_args, &prefs), 0);
+            assert_eq!(
+                open_cli_install(&base_args, &prefs)
+                    .unwrap()
+                    .inspect()
+                    .unwrap()
+                    .exe
+                    .applied_count(PatchId::PAZAAK),
+                PatchId::PAZAAK.len()
+            );
+
+            assert_eq!(cli_restore(&base_args, &prefs), 0);
+            assert!(
+                open_cli_install(&base_args, &prefs)
+                    .unwrap()
+                    .inspect()
+                    .unwrap()
+                    .exe
+                    .all_stock()
+            );
+
+            // Ephemeral UserPrefs runs CLI apply/restore cleanly without creating history files.
+            let ephemeral = prefs::UserPrefs::ephemeral();
+            assert_eq!(cli_apply(&apply_args, &ephemeral), 0);
+            assert_eq!(cli_restore(&base_args, &ephemeral), 0);
+            return;
+        }
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kotor-cli-prefs-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let game = dir.join("game");
+        let prefs_dir = dir.join("prefs");
+        let appdata = dir.join("appdata");
+        let workdir = dir.join("cwd");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        patch::tests::fake_stock_exe(&game);
+        hud::tests::write_synthetic_gui_archives(&game);
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::cli_install_apply_and_restore_record_patch_history_in_injected_prefs_without_touching_appdata",
+            ])
+            .env(CHILD_GAME_ENV, &game)
+            .env(CHILD_PREFS_ENV, &prefs_dir)
+            .env("APPDATA", &appdata)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .current_dir(&workdir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "CLI UserPrefs child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let hist_text = fs::read_to_string(prefs_dir.join("history.txt")).unwrap();
+        assert!(
+            hist_text.contains(PatchId::PazaakAlternateFirstTurn.meta().name),
+            "expected Pazaak patch in scoped Patch History:\n{hist_text}"
+        );
+        assert!(
+            hist_text.contains("nothing on (original game)"),
+            "expected restored stock entry in scoped Patch History:\n{hist_text}"
+        );
+        assert_eq!(
+            fs::read_dir(&appdata).unwrap().count(),
+            0,
+            "injected CLI UserPrefs must never touch APPDATA"
+        );
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

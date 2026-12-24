@@ -8,7 +8,7 @@
 use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
 use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
-use crate::prefs::PatchHistory;
+use crate::prefs::{PatchHistory, UserPrefs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -141,7 +141,7 @@ impl GameInstall {
     /// Opens a KotOR **Game Installation** from either its directory or direct path to `swkotor.exe`.
     ///
     /// **Patch History** recording is disabled by default so tests and `--screenshot` runs never
-    /// touch per-user config folders; opt in with [`Self::with_default_history`] or [`Self::with_history`].
+    /// touch per-user config folders; opt in with [`Self::with_prefs`].
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let raw = path.as_ref();
         if raw.as_os_str().is_empty() {
@@ -184,18 +184,20 @@ impl GameInstall {
             .collect()
     }
 
-    /// Enables **Patch History** recording to an explicit store or file path (e.g. inside a temp dir for tests).
-    pub fn with_history(mut self, history: impl Into<PatchHistory>) -> Self {
-        self.history = Some(history.into());
+    /// Enables **Patch History** recording from `prefs` when a config directory is configured
+    /// (no-op for ephemeral or unavailable [`UserPrefs`]).
+    pub fn with_prefs(mut self, prefs: &UserPrefs) -> Self {
+        if let Some(history) = prefs.patch_history() {
+            self.history = Some(history);
+        }
         self
     }
 
-    /// Enables **Patch History** recording to the platform's per-user settings folder.
-    pub fn with_default_history(self) -> Self {
-        match PatchHistory::default_user() {
-            Some(history) => self.with_history(history),
-            None => self,
-        }
+    /// Enables **Patch History** recording to an explicit store or file path (e.g. inside a temp dir for tests).
+    #[cfg(test)]
+    pub fn with_history(mut self, history: impl Into<PatchHistory>) -> Self {
+        self.history = Some(history.into());
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -963,6 +965,114 @@ mod tests {
             .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
             .unwrap();
         assert_eq!(out.hud, HudOutcome::Installed { width: 1920, height: 1080 });
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn with_prefs_records_directory_history_skips_ephemeral_and_warns_non_fatally_on_read_error() {
+        const CHILD_GAME_ENV: &str = "KOTOR_INSTALL_EPHEMERAL_GAME";
+
+        if let Ok(game_dir) = std::env::var(CHILD_GAME_ENV) {
+            let install = GameInstall::open(&game_dir)
+                .unwrap()
+                .with_prefs(&UserPrefs::ephemeral());
+            let applied = install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+            assert_eq!(applied.patches_changed.len(), PatchId::PAZAAK.len());
+            assert_eq!(applied.history_warning, None);
+
+            let undone = install.undo_all().unwrap();
+            assert_eq!(undone.patches_restored.len(), PatchId::PAZAAK.len());
+            assert_eq!(undone.history_warning, None);
+            return;
+        }
+
+        let (dir, _) = make_synthetic_install_without_archives("with-prefs");
+        let prefs_dir = dir.join("prefs");
+        let history_path = prefs_dir.join("history.txt");
+
+        // 1. Directory-backed UserPrefs records Patch History on apply and undo_all.
+        let prefs = UserPrefs::in_dir(&prefs_dir);
+        let install = GameInstall::open(&dir).unwrap().with_prefs(&prefs);
+        let applied = install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+        assert_eq!(applied.patches_changed.len(), PatchId::PAZAAK.len());
+        assert_eq!(applied.history_warning, None);
+        let hist_after_apply = fs::read_to_string(&history_path).unwrap();
+        assert!(hist_after_apply.contains(PatchId::PazaakAlternateFirstTurn.meta().name));
+        assert!(hist_after_apply.contains(PatchId::PazaakReseedShuffle.meta().name));
+
+        let undone = install.undo_all().unwrap();
+        assert_eq!(undone.patches_restored.len(), PatchId::PAZAAK.len());
+        assert_eq!(undone.history_warning, None);
+        let hist_after_undo = fs::read_to_string(&history_path).unwrap();
+        assert!(hist_after_undo.contains("nothing on (original game)"));
+
+        // 2. UserPrefs::ephemeral() skips Patch History writes and never touches APPDATA or CWD.
+        let appdata = dir.join("appdata");
+        let workdir = dir.join("cwd");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "install::tests::with_prefs_records_directory_history_skips_ephemeral_and_warns_non_fatally_on_read_error",
+            ])
+            .env(CHILD_GAME_ENV, &dir)
+            .env("APPDATA", &appdata)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .current_dir(&workdir)
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "ephemeral install child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr),
+        );
+        assert_eq!(fs::read_dir(&appdata).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0);
+
+        // 3. Fail-closed history.txt read errors (invalid UTF-8 and directory obstruction)
+        // surface a non-fatal history_warning while completing binary patches and leaving
+        // the unreadable history.txt untouched.
+        let corrupt_bytes = [0xFFu8, 0xFE, b'\t', b'b', b'a', b'd'];
+        fs::write(&history_path, corrupt_bytes).unwrap();
+
+        let apply_warn = install
+            .apply(&ApplyRequest::patches(vec![PatchId::LargeAddressAware]))
+            .unwrap();
+        assert_eq!(apply_warn.patches_changed, vec![PatchId::LargeAddressAware]);
+        assert!(install.inspect().unwrap().exe.state(PatchId::LargeAddressAware).is_applied());
+        let warn = apply_warn
+            .history_warning
+            .expect("invalid UTF-8 history.txt must surface non-fatal history_warning");
+        assert!(warn.contains("history.txt"), "unexpected warning: {warn}");
+        assert_eq!(fs::read(&history_path).unwrap(), corrupt_bytes);
+
+        let restore_warn = install.restore(&[PatchId::LargeAddressAware]).unwrap();
+        assert_eq!(restore_warn.patches_restored, vec![PatchId::LargeAddressAware]);
+        assert!(!install.inspect().unwrap().exe.state(PatchId::LargeAddressAware).is_applied());
+        let warn2 = restore_warn
+            .history_warning
+            .expect("invalid UTF-8 history.txt must surface non-fatal history_warning on restore");
+        assert!(warn2.contains("history.txt"), "unexpected warning: {warn2}");
+        assert_eq!(fs::read(&history_path).unwrap(), corrupt_bytes);
+
+        fs::remove_file(&history_path).unwrap();
+        fs::create_dir(&history_path).unwrap();
+        let dir_apply = install
+            .apply(&ApplyRequest::patches(vec![PatchId::LargeAddressAware]))
+            .unwrap();
+        assert_eq!(dir_apply.patches_changed, vec![PatchId::LargeAddressAware]);
+        assert!(dir_apply.history_warning.as_deref().is_some_and(|w| w.contains("history.txt")));
+        assert!(history_path.is_dir());
+
+        let dir_undo = install.undo_all().unwrap();
+        assert_eq!(dir_undo.patches_restored, vec![PatchId::LargeAddressAware]);
+        assert!(dir_undo.history_warning.as_deref().is_some_and(|w| w.contains("history.txt")));
+        assert!(history_path.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }

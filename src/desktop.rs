@@ -231,7 +231,7 @@ impl DesktopState<SystemHost, NvapiAdapter> {
         } else {
             UserPrefs::default_user()
         };
-        Self::with_env(startup, prefs, SystemHost, NvidiaProfile::default_system())
+        Self::with_env(startup, prefs, SystemHost, NvapiAdapter)
     }
 }
 
@@ -240,7 +240,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         startup: DesktopStartup,
         prefs: UserPrefs,
         host: H,
-        nvidia_profile: NvidiaProfile<B>,
+        drs_backend: B,
     ) -> Self {
         let initial_path = startup
             .initial_game
@@ -254,6 +254,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
 
         let has_wide = startup.modes.iter().any(Mode::is_widescreen);
         let suite_stability_patches = prefs.load_suite_stability_patches();
+        let nvidia_profile = NvidiaProfile::with_prefs(drs_backend, &prefs);
 
         let mut state = Self {
             active_tab: startup.initial_tab.unwrap_or(Tab::Widescreen),
@@ -287,10 +288,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     fn open_install(&mut self, raw_path: &str) {
         self.hud_preview = None;
         let trimmed = raw_path.trim();
-        let opened = GameInstall::open(trimmed).map(|inst| match self.prefs.patch_history() {
-            Some(history) => inst.with_history(history),
-            None => inst,
-        });
+        let opened = GameInstall::open(trimmed).map(|inst| inst.with_prefs(&self.prefs));
         let inst = match opened {
             Ok(inst) => inst,
             Err(err) => {
@@ -1303,8 +1301,8 @@ mod tests {
         ]
     }
 
-    fn test_nvidia() -> NvidiaProfile<MockDrsAdapter> {
-        NvidiaProfile::new(MockDrsAdapter::without_profile(), None)
+    fn test_drs() -> MockDrsAdapter {
+        MockDrsAdapter::without_profile()
     }
 
     #[test]
@@ -1329,7 +1327,7 @@ mod tests {
             },
             prefs.clone(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s1.active_tab(), Tab::Pazaak);
         assert_eq!(s1.game_dir(), explicit_dir.to_string_lossy());
@@ -1348,7 +1346,7 @@ mod tests {
             },
             prefs.clone(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s2.active_tab(), Tab::Widescreen);
         assert_eq!(s2.game_dir(), missing_dir.to_string_lossy());
@@ -1371,7 +1369,7 @@ mod tests {
             },
             prefs.clone(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s3.game_dir(), remembered_dir.to_string_lossy());
         assert!(s3.install_status().is_some());
@@ -1388,7 +1386,7 @@ mod tests {
             },
             prefs.clone(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s4.game_dir(), detected_dir.to_string_lossy());
         assert!(s4.install_status().is_some());
@@ -1405,7 +1403,7 @@ mod tests {
             },
             empty_prefs,
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s5.game_dir(), "");
         assert!(s5.install_status().is_none());
@@ -1429,7 +1427,7 @@ mod tests {
                 },
                 UserPrefs::ephemeral(),
                 MockHost::default(),
-                test_nvidia(),
+                test_drs(),
             );
             state.open_game_dir(&game_dir);
             assert!(state.install_status().is_some());
@@ -1458,7 +1456,7 @@ mod tests {
             },
             UserPrefs::in_dir(&prefs_dir),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(
             fs::read_to_string(prefs_dir.join("last-game-dir.txt")).unwrap(),
@@ -1486,7 +1484,7 @@ mod tests {
             },
             UserPrefs::in_dir(blocker.join("suite")),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert!(blocked_state.install_status().is_some());
         assert_eq!(blocked_state.game_dir(), game_a.to_string_lossy());
@@ -1544,7 +1542,7 @@ mod tests {
             },
             UserPrefs::in_dir(&prefs_dir),
             MockHost::default(),
-            NvidiaProfile::new(adapter.clone(), None),
+            adapter.clone(),
         );
         assert_eq!(state.widescreen_view().selected_size, (1920, 1080));
         assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
@@ -1631,7 +1629,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            NvidiaProfile::new(adapter.clone(), None),
+            adapter.clone(),
         );
         // Warm cached HUD Template, then delete chitin.key to verify tab switch does not discard it.
         assert!(state.active_hud_preview().unwrap().result.is_ok());
@@ -1705,7 +1703,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(
             state.header_badge(),
@@ -1866,7 +1864,7 @@ mod tests {
             },
             UserPrefs::in_dir(&prefs_dir),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert!(state.quick_actions().include_pazaak_in_suite);
         state.select_resolution(2560, 1440);
@@ -1947,7 +1945,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         empty.toggle_single_patch(PatchId::LargeAddressAware, true);
         assert_eq!(
@@ -1978,7 +1976,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         state.select_resolution(2560, 1440);
         state.toggle_single_patch(PatchId::HudRouting, true);
@@ -2014,24 +2012,24 @@ mod tests {
         let dir = temp_dir("nvidia-controls");
         let undo_path = dir.join("nvidia-undo.txt");
 
-        let make_state = |adapter: MockDrsAdapter, undo: Option<PathBuf>| {
+        let make_state = |adapter: MockDrsAdapter, prefs: UserPrefs| {
             DesktopState::with_env(
                 DesktopStartup::default(),
-                UserPrefs::ephemeral(),
+                prefs,
                 MockHost::default(),
-                NvidiaProfile::new(adapter, undo),
+                adapter,
             )
         };
 
         // 1. NVAPI read error -> nvidia_controls() is None.
         let err_state = make_state(
             MockDrsAdapter::without_profile().with_read_error("No NVIDIA driver API detected."),
-            Some(undo_path.clone()),
+            UserPrefs::in_dir(&dir),
         );
         assert_eq!(err_state.nvidia_controls(), None);
 
         // 2. Absent snapshot + Needs Tuning -> Apply enabled, Restore disabled.
-        let absent_unsafe = make_state(MockDrsAdapter::without_profile(), Some(undo_path.clone()));
+        let absent_unsafe = make_state(MockDrsAdapter::without_profile(), UserPrefs::in_dir(&dir));
         assert_eq!(
             absent_unsafe.nvidia_controls(),
             Some(NvidiaControls {
@@ -2054,7 +2052,7 @@ mod tests {
         // 3. Absent snapshot + Old-Game Safe -> both disabled with distinct disabled-hover reasons.
         let absent_safe = make_state(
             MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
-            Some(undo_path.clone()),
+            UserPrefs::in_dir(&dir),
         );
         assert_eq!(
             absent_safe.nvidia_controls(),
@@ -2081,7 +2079,7 @@ mod tests {
         fs::write(&undo_path, "20c1221e=default\n20d690f8=default\n").unwrap();
         let available_unsafe = make_state(
             MockDrsAdapter::with_profile(&[(0x20C1_221E, 1), (0x20D6_90F8, 2)]),
-            Some(undo_path.clone()),
+            UserPrefs::in_dir(&dir),
         );
         assert_eq!(
             available_unsafe.nvidia_controls(),
@@ -2101,10 +2099,10 @@ mod tests {
             })
         );
 
-        // 5. Available snapshot + Old-Game Safe -> Apply disabled, Restore enabled.
+        // 5. Available snapshot + Old-Game Safe -> Apply disabled, Restore enabled (also via legacy fallback).
         let available_safe = make_state(
             MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
-            Some(undo_path.clone()),
+            UserPrefs::in_dir(dir.join("empty-primary")).with_legacy_dir(&dir),
         );
         assert_eq!(
             available_safe.nvidia_controls(),
@@ -2139,7 +2137,7 @@ mod tests {
                 Badge { text: "Old-Game Safe".into(), tone: Tone::Ok },
             ),
         ] {
-            let state = make_state(adapter, Some(undo_path.clone()));
+            let state = make_state(adapter, UserPrefs::in_dir(&dir));
             let controls = state.nvidia_controls().expect("corrupt snapshot still yields controls");
             assert_eq!(controls.badge, expected_badge);
             assert!(!controls.can_apply);
@@ -2163,13 +2161,14 @@ mod tests {
         let dir = temp_dir("nvidia-workflows");
 
         // 1. Happy-path apply -> already-safe no-op -> restore -> missing-snapshot error.
-        let primary = dir.join("happy").join("nvidia-undo.txt");
+        let happy_dir = dir.join("happy");
+        let primary = happy_dir.join("nvidia-undo.txt");
         let adapter = MockDrsAdapter::without_profile();
         let mut state = DesktopState::with_env(
             DesktopStartup::default(),
-            UserPrefs::ephemeral(),
+            UserPrefs::in_dir(&happy_dir),
             MockHost::default(),
-            NvidiaProfile::new(adapter.clone(), Some(primary.clone())),
+            adapter.clone(),
         );
         assert!(state.nvidia_controls().unwrap().can_apply);
         assert!(!state.nvidia_controls().unwrap().can_restore);
@@ -2233,9 +2232,9 @@ mod tests {
         });
         let mut warn_state = DesktopState::with_env(
             DesktopStartup { initial_tab: Some(Tab::Stability), ..Default::default() },
-            UserPrefs::ephemeral(),
+            UserPrefs::in_dir(&warn_dir),
             MockHost::default(),
-            NvidiaProfile::new(warn_adapter, Some(warn_primary.clone())),
+            warn_adapter,
         );
         warn_state.apply_nvidia_safe();
         assert_eq!(warn_state.activity_notes().len(), 2);
@@ -2265,22 +2264,20 @@ mod tests {
 
         // 3. Restore non-fatal undo warning (valid primary cleaned up, corrupt legacy preserved).
         let restore_dir = dir.join("restore-warn");
-        let restore_primary = restore_dir.join("primary").join("nvidia-undo.txt");
-        let restore_legacy = restore_dir.join("legacy").join("nvidia-undo.txt");
-        fs::create_dir_all(restore_primary.parent().unwrap()).unwrap();
-        fs::create_dir_all(restore_legacy.parent().unwrap()).unwrap();
+        let restore_primary_dir = restore_dir.join("primary");
+        let restore_legacy_dir = restore_dir.join("legacy");
+        let restore_primary = restore_primary_dir.join("nvidia-undo.txt");
+        let restore_legacy = restore_legacy_dir.join("nvidia-undo.txt");
+        fs::create_dir_all(&restore_primary_dir).unwrap();
+        fs::create_dir_all(&restore_legacy_dir).unwrap();
         fs::write(&restore_primary, "20c1221e=1\n20d690f8=default\n").unwrap();
         fs::write(&restore_legacy, "corrupt-legacy\n").unwrap();
 
         let mut restore_state = DesktopState::with_env(
             DesktopStartup::default(),
-            UserPrefs::ephemeral(),
+            UserPrefs::in_dir(&restore_primary_dir).with_legacy_dir(&restore_legacy_dir),
             MockHost::default(),
-            NvidiaProfile::new(
-                MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
-                Some(restore_primary.clone()),
-            )
-            .with_legacy_undo(&restore_legacy),
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
         );
         restore_state.restore_nvidia();
         assert_eq!(restore_state.activity_notes().len(), 2);
@@ -2298,15 +2295,12 @@ mod tests {
         assert!(!restore_controls.can_restore);
 
         // 4. Driver write error surfaces an error note and refreshes status afterward.
-        let err_primary = dir.join("write-err").join("nvidia-undo.txt");
+        let err_dir = dir.join("write-err");
         let mut err_state = DesktopState::with_env(
             DesktopStartup::default(),
-            UserPrefs::ephemeral(),
+            UserPrefs::in_dir(&err_dir),
             MockHost::default(),
-            NvidiaProfile::new(
-                MockDrsAdapter::without_profile().with_write_error("NVAPI save denied"),
-                Some(err_primary),
-            ),
+            MockDrsAdapter::without_profile().with_write_error("NVAPI save denied"),
         );
         err_state.apply_nvidia_safe();
         assert_eq!(
@@ -2314,6 +2308,131 @@ mod tests {
             &[Note { ok: false, text: "NVAPI save denied".into() }]
         );
         assert!(!err_state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_screenshot_mode_isolates_nvidia_profile_with_zero_disk_io_and_fail_closed_apply() {
+        const CHILD_GAME_ENV: &str = "KOTOR_DESKTOP_SCREENSHOT_NVIDIA_GAME";
+        const CHILD_LEGACY_ENV: &str = "KOTOR_DESKTOP_SCREENSHOT_NVIDIA_LEGACY";
+
+        if let Ok(game_dir) = std::env::var(CHILD_GAME_ENV) {
+            let legacy_dir = PathBuf::from(std::env::var_os(CHILD_LEGACY_ENV).unwrap());
+            let adapter = MockDrsAdapter::without_profile();
+            let mut state = DesktopState::with_env(
+                DesktopStartup {
+                    detected_dirs: Vec::new(),
+                    modes: standard_modes(),
+                    desktop: Some((2560, 1440, 60)),
+                    initial_game: Some(game_dir),
+                    initial_tab: Some(Tab::Stability),
+                },
+                UserPrefs::ephemeral().with_legacy_dir(&legacy_dir),
+                MockHost::default(),
+                adapter.clone(),
+            );
+
+            // Must ignore both APPDATA primary and legacy nvidia-undo.txt files.
+            let st = state
+                .nvidia_status()
+                .expect("nvidia_status populated")
+                .as_ref()
+                .expect("mock read succeeds");
+            assert!(!st.is_safe());
+            assert_eq!(st.undo, UndoState::None);
+
+            let controls = state.nvidia_controls().expect("nvidia_controls derived");
+            assert_eq!(controls.corrupt_banner, None);
+            assert!(controls.can_apply);
+            assert!(!controls.can_restore);
+
+            // Applying safe NVIDIA settings in ephemeral (--screenshot) mode must fail closed
+            // without touching NVAPI or writing any Driver Undo Snapshot.
+            state.apply_nvidia_safe();
+            assert!(adapter.write_calls().is_empty(), "ephemeral apply must not invoke NVAPI writes");
+            assert_eq!(state.activity_notes().len(), 1);
+            assert!(!state.activity_notes()[0].ok);
+            assert!(
+                state.activity_notes()[0].text.contains("Driver Undo Snapshot"),
+                "unexpected error note: {}",
+                state.activity_notes()[0].text
+            );
+            assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+            assert_eq!(state.nvidia_status().unwrap().as_ref().unwrap().undo, UndoState::None);
+
+            // Restoring also fails closed with zero NVAPI writes.
+            state.restore_nvidia();
+            assert!(adapter.write_calls().is_empty(), "ephemeral restore must not invoke NVAPI writes");
+            assert_eq!(state.activity_notes().len(), 1);
+            assert!(!state.activity_notes()[0].ok);
+
+            return;
+        }
+
+        let dir = temp_dir("screenshot-nvidia-isolation");
+        let game = make_game_dir(&dir.join("game"));
+        let appdata = dir.join("appdata");
+        let appdata_primary = appdata.join("kotor-patcher-suite");
+        let appdata_legacy = appdata.join("kotor-widescreen");
+        let workdir = dir.join("cwd");
+        fs::create_dir_all(&appdata_primary).unwrap();
+        fs::create_dir_all(&appdata_legacy).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+
+        let host_undo = "20c1221e=1\n20d690f8=1\n";
+        let host_legacy_corrupt = "corrupt-legacy-snapshot\n";
+        let host_last_dir = game.to_string_lossy().into_owned();
+        let host_stability = "large-address-aware";
+        let host_history = "2024-11-25T20:00:00Z\tHost history\n";
+        fs::write(appdata_primary.join("nvidia-undo.txt"), host_undo).unwrap();
+        fs::write(appdata_legacy.join("nvidia-undo.txt"), host_legacy_corrupt).unwrap();
+        fs::write(appdata_primary.join("last-game-dir.txt"), &host_last_dir).unwrap();
+        fs::write(appdata_primary.join("play-with.txt"), host_stability).unwrap();
+        fs::write(appdata_primary.join("history.txt"), host_history).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "desktop::tests::ephemeral_screenshot_mode_isolates_nvidia_profile_with_zero_disk_io_and_fail_closed_apply",
+            ])
+            .env(CHILD_GAME_ENV, &game)
+            .env(CHILD_LEGACY_ENV, &appdata_legacy)
+            .env("APPDATA", &appdata)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .current_dir(&workdir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "ephemeral screenshot NVIDIA isolation child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        // Zero disk writes or mutations anywhere in APPDATA or CWD.
+        assert_eq!(fs::read_to_string(appdata_primary.join("nvidia-undo.txt")).unwrap(), host_undo);
+        assert_eq!(
+            fs::read_to_string(appdata_legacy.join("nvidia-undo.txt")).unwrap(),
+            host_legacy_corrupt
+        );
+        assert_eq!(
+            fs::read_to_string(appdata_primary.join("last-game-dir.txt")).unwrap(),
+            host_last_dir
+        );
+        assert_eq!(
+            fs::read_to_string(appdata_primary.join("play-with.txt")).unwrap(),
+            host_stability
+        );
+        assert_eq!(
+            fs::read_to_string(appdata_primary.join("history.txt")).unwrap(),
+            host_history
+        );
+        assert_eq!(fs::read_dir(&appdata_primary).unwrap().count(), 4);
+        assert_eq!(fs::read_dir(&appdata_legacy).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2334,7 +2453,7 @@ mod tests {
             },
             UserPrefs::in_dir(&prefs_dir),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(state.suite_stability_patches(), &[]);
 
@@ -2431,7 +2550,7 @@ mod tests {
                 },
                 UserPrefs::ephemeral(),
                 MockHost::default(),
-                test_nvidia(),
+                test_drs(),
             );
             state.set_stability_in_suite(PatchId::LargeAddressAware, true);
             assert_eq!(state.suite_stability_patches(), &[PatchId::LargeAddressAware]);
@@ -2469,7 +2588,7 @@ mod tests {
             },
             UserPrefs::in_dir(blocker.join("suite")),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         blocked.set_stability_in_suite(PatchId::LargeAddressAware, true);
         assert_eq!(
@@ -2502,7 +2621,7 @@ mod tests {
             },
             UserPrefs::in_dir(&cfg),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(existing.suite_stability_patches(), &[PatchId::LargeAddressAware]);
 
@@ -2570,7 +2689,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert!(!state.has_valid_install());
         state.enable_hud_in_screenshots();
@@ -2633,7 +2752,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         let original_sha = state.exe_report().expect("valid exe report").sha256.clone();
         assert_eq!(state.host().process_names_call_count(), 1);
@@ -2769,7 +2888,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(unopened.host().process_names_call_count(), 1);
         unopened.host_mut().processes.push("Discord.exe".into());
@@ -2805,7 +2924,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         let original_sha = state.exe_report().unwrap().sha256.clone();
         assert_eq!(
@@ -2988,7 +3107,7 @@ mod tests {
             },
             prefs,
             host,
-            test_nvidia(),
+            test_drs(),
         );
         assert!(state.crash_reports().is_none(), "crashes should not be queried until requested");
 
@@ -3072,7 +3191,7 @@ mod tests {
                 utc_offset_minutes: Some(0),
                 ..MockHost::default()
             },
-            test_nvidia(),
+            test_drs(),
         );
         ephemeral.inspect_crashes();
         let eph_reports = ephemeral.crash_reports().unwrap().as_ref().unwrap();
@@ -3097,7 +3216,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
 
         // Start at 1920x1080 (smaller than 2560x1440 desktop) and choose Windowed mode.
@@ -3154,7 +3273,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s_4_3.widescreen_view().selected_size, (1024, 768));
         assert!(!s_4_3.widescreen_view().only_wide, "4:3 fallback desktop must clear only_wide filter");
@@ -3187,7 +3306,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert_eq!(s_5_4.widescreen_view().selected_size, (1280, 1024));
         assert!(!s_5_4.widescreen_view().only_wide, "5:4 fallback desktop must clear only_wide filter");
@@ -3210,7 +3329,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         let ini_view = s_ini.widescreen_view();
         assert_eq!(ini_view.selected_size, (1024, 768));
@@ -3240,7 +3359,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
 
         assert_eq!(state.available_refresh_rates(), &[144, 60]);
@@ -3302,7 +3421,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         assert!(state.active_hud_preview().is_none());
 
@@ -3409,7 +3528,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         let empty_view = state.widescreen_view();
         assert!(!empty_view.can_apply);
@@ -3584,7 +3703,7 @@ mod tests {
             },
             UserPrefs::ephemeral(),
             MockHost::default(),
-            test_nvidia(),
+            test_drs(),
         );
         let empty = state.pazaak_view();
         assert!(empty.patches.is_none());

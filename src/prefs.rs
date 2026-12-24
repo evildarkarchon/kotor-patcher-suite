@@ -467,12 +467,6 @@ impl From<PathBuf> for PatchHistory {
 }
 
 impl PatchHistory {
-    /// Opens the per-user **Patch History** store (`kotor-patcher-suite/history.txt` with
-    /// legacy `kotor-widescreen/history.txt` lookup support).
-    pub fn default_user() -> Option<Self> {
-        UserPrefs::default_user().patch_history()
-    }
-
     /// Opens a **Patch History** store backed by an explicit file path (e.g. for tests).
     pub fn at(primary: impl Into<PathBuf>) -> Self {
         Self { primary: primary.into(), legacy: None }
@@ -1289,7 +1283,6 @@ mod tests {
                         PatchHistory::at(expected_primary.join("history.txt"))
                             .with_legacy(expected_legacy.join("history.txt"))
                     );
-                    assert_eq!(PatchHistory::default_user().as_ref(), Some(&history));
                     let t = DateTime::parse_utc("2026-11-25T12:00:00Z").unwrap();
                     history.record_at(t, "Suite active").unwrap();
                     let loaded = history.load(Some);
@@ -1330,7 +1323,6 @@ mod tests {
                     assert!(prefs.patch_history().is_none());
                     assert!(prefs.driver_undo_paths().is_none());
                     assert!(prefs.clone().with_legacy_dir("ignored-legacy").driver_undo_paths().is_none());
-                    assert_eq!(PatchHistory::default_user(), None);
                 }
                 other => panic!("unexpected child test mode: {other}"),
             }
