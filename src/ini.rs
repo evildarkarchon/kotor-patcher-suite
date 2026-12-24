@@ -9,7 +9,7 @@ pub fn backup_path(ini: &Path) -> PathBuf {
     ini.with_file_name("swkotor.ini.suite-backup")
 }
 
-fn find_existing_backup(ini: &Path) -> Option<PathBuf> {
+pub fn find_existing_backup(ini: &Path) -> Option<PathBuf> {
     for name in ["swkotor.ini.suite-backup", "swkotor.ini.widescreen-backup"] {
         let p = ini.with_file_name(name);
         if p.is_file() {

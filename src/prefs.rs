@@ -5,7 +5,7 @@
 //! - `nvidia-undo.txt`: pre-change NVIDIA driver settings
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
@@ -57,13 +57,16 @@ pub fn save_play_with(slugs: &[String]) -> Result<(), String> {
     write_app_file("play-with.txt", &slugs.join("\n"))
 }
 
-pub fn record_state(summary: &str) -> Result<(), String> {
-    let f = path_in_app("history.txt").ok_or("No per-user settings folder available.")?;
-    let old = fs::read_to_string(&f).unwrap_or_default();
+pub fn default_history_path() -> Option<PathBuf> {
+    path_in_app("history.txt")
+}
+
+pub fn record_state_to(path: &Path, summary: &str) -> Result<(), String> {
+    let old = fs::read_to_string(path).unwrap_or_default();
     if old.lines().last().and_then(|l| l.split_once('\t')).map(|(_, s)| s) == Some(summary) {
         return Ok(());
     }
-    if let Some(dir) = f.parent() {
+    if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let line = format!("{}\t{}\n", local_now(), summary);
@@ -71,7 +74,7 @@ pub fn record_state(summary: &str) -> Result<(), String> {
     fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&f)
+        .open(path)
         .and_then(|mut h| h.write_all(line.as_bytes()))
         .map_err(|e| e.to_string())
 }

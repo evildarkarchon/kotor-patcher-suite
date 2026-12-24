@@ -239,11 +239,6 @@ impl ExeReport {
         self.category_recognised(WIDESCREEN_PATCH_IDS)
     }
 
-    #[cfg(test)]
-    pub fn all_widescreen_patched(&self) -> bool {
-        WIDESCREEN_PATCH_IDS.iter().all(|id| self.state(*id).is_applied())
-    }
-
     pub fn all_pazaak_recognised(&self) -> bool {
         self.category_recognised(PAZAAK_PATCH_IDS)
     }
@@ -700,30 +695,31 @@ pub fn inspect(exe: &Path) -> Result<ExeReport, String> {
 
 // --- Applying & Restoring -------------------------------------------------------------------------
 
-/// Applies (`enable = true`) or reverts (`enable = false`) the selected patches in one atomic
-/// transaction, updating the PE optional-header checksum.
-///
-/// Returns the list of patch IDs that actually changed (or upgraded from legacy).
-pub fn apply_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<Vec<PatchId>, String> {
+/// Pre-validated in-memory executable patch transaction ready to commit to disk.
+pub struct PatchPlan {
+    changed: Vec<PatchId>,
+    needs_stock_backup: bool,
+    patched_bytes: Option<Vec<u8>>,
+}
+
+/// Validates and computes executable edits entirely in memory without touching disk.
+pub fn plan_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<PatchPlan, String> {
     validate_layout()?;
     let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
     let mut img = PeImage::parse(bytes)?;
 
-    // Verify backup before mutating an untouched stock binary.
-    if enable && find_existing_backup(exe).is_none() {
-        let untouched = ALL_PATCH_IDS.iter().all(|&id| state_in(&img.data, id) == PatchState::Original);
-        if untouched {
-            let bpath = backup_path(exe);
-            fs::copy(exe, &bpath)
-                .map_err(|e| format!("Couldn't create backup {}: {e}", bpath.display()))?;
-        }
-    }
+    let needs_stock_backup = enable
+        && find_existing_backup(exe).is_none()
+        && ALL_PATCH_IDS.iter().all(|&id| state_in(&img.data, id) == PatchState::Original);
 
     // Plan every write from the current image before mutating anything.
     let mut writes: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut changed: Vec<PatchId> = Vec::new();
 
     for &id in ids {
+        if changed.contains(&id) {
+            continue;
+        }
         let def = definition(id);
         let st = state_in(&img.data, id);
         if st == PatchState::Unknown {
@@ -767,58 +763,37 @@ pub fn apply_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<Vec<Pa
     }
 
     if changed.is_empty() {
-        return Ok(changed);
+        return Ok(PatchPlan { changed, needs_stock_backup: false, patched_bytes: None });
     }
 
     for (off, payload) in writes {
         img.data[off..off + payload.len()].copy_from_slice(&payload);
     }
     img.update_checksum();
-    pe::write_atomic(exe, &img.data)?;
-    Ok(changed)
+    Ok(PatchPlan { changed, needs_stock_backup, patched_bytes: Some(img.data) })
 }
 
-/// Convenience helper for toggling a single patch with a human-readable status message.
-pub fn toggle_one(exe: &Path, id: PatchId, enable: bool) -> Result<String, String> {
-    let def = definition(id);
-    let changed = apply_patches(exe, &[id], enable)?;
-    if changed.is_empty() {
-        Ok(format!("{}: already {}.", def.name, if enable { "applied" } else { "stock" }))
-    } else {
-        Ok(format!("{}: {}.", def.name, if enable { "applied" } else { "restored to stock" }))
+/// Commits a previously validated [`PatchPlan`] to disk, backing up stock bytes first if needed.
+pub fn commit_patches(exe: &Path, plan: PatchPlan) -> Result<Vec<PatchId>, String> {
+    let Some(bytes) = plan.patched_bytes else {
+        return Ok(plan.changed);
+    };
+    if plan.needs_stock_backup && find_existing_backup(exe).is_none() {
+        let bpath = backup_path(exe);
+        fs::copy(exe, &bpath)
+            .map_err(|e| format!("Couldn't create backup {}: {e}", bpath.display()))?;
     }
+    pe::write_atomic(exe, &bytes)?;
+    Ok(plan.changed)
 }
 
-/// Applies or restores all core widescreen patches.
-pub fn apply_widescreen(exe: &Path, enable: bool) -> Result<String, String> {
-    let changed = apply_patches(exe, WIDESCREEN_PATCH_IDS, enable)?;
-    Ok(if enable {
-        if changed.is_empty() {
-            "Widescreen patches are already applied.".into()
-        } else {
-            "Applied widescreen & HUD routing patches.".into()
-        }
-    } else if changed.is_empty() {
-        "Widescreen patches are already at stock.".into()
-    } else {
-        "Restored original widescreen & HUD routing code.".into()
-    })
-}
-
-/// Applies or restores all Pazaak patches.
-pub fn apply_pazaak(exe: &Path, enable: bool) -> Result<String, String> {
-    let changed = apply_patches(exe, PAZAAK_PATCH_IDS, enable)?;
-    Ok(if enable {
-        if changed.is_empty() {
-            "Pazaak patches are already applied.".into()
-        } else {
-            "Applied Pazaak fixes (alternate first turn & RDTSC shuffle reseed).".into()
-        }
-    } else if changed.is_empty() {
-        "Pazaak patches are already at stock.".into()
-    } else {
-        "Restored original Pazaak code.".into()
-    })
+/// Applies (`enable = true`) or reverts (`enable = false`) the selected patches in one atomic
+/// transaction, updating the PE optional-header checksum.
+///
+/// Returns the list of patch IDs that actually changed (or upgraded from legacy).
+pub fn apply_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<Vec<PatchId>, String> {
+    let plan = plan_patches(exe, ids, enable)?;
+    commit_patches(exe, plan)
 }
 
 /// Restores every modifiable patch in the suite back to stock bytes.
@@ -837,11 +812,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Builds a valid PE32 image large enough to hold every patch site with stock bytes populated.
-    fn fake_stock_exe(dir: &Path) -> PathBuf {
+    pub(crate) fn fake_stock_exe(dir: &Path) -> PathBuf {
         let mut data = crate::pe::tests::minimal_pe(0x34_0000);
         for &id in ALL_PATCH_IDS {
             let def = definition(id);
