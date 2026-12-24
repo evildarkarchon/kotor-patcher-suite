@@ -1,10 +1,10 @@
 //! Stability, NVIDIA OpenGL Profile, and Experimental Executable Fixes view.
 
+use crate::desktop::DesktopState;
 use crate::nvidia::UndoState;
 use crate::patch::PatchId;
 use crate::prefs;
 use crate::ui::theme;
-use crate::ui::{Note, SuiteApp};
 use eframe::egui::{self, RichText};
 
 enum NvidiaAction {
@@ -12,7 +12,7 @@ enum NvidiaAction {
     Restore,
 }
 
-pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
+pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     // --- Card 1: NVIDIA OpenGL Driver Profile ---
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -25,7 +25,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(Ok(st)) = &app.nvidia_status {
+                if let Some(Ok(st)) = state.nvidia_status() {
                     if st.is_safe() {
                         theme::pill(ui, "Old-Game Safe", theme::OK);
                     } else {
@@ -36,7 +36,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         });
 
         let mut action: Option<NvidiaAction> = None;
-        match &app.nvidia_status {
+        match state.nvidia_status() {
             Some(Ok(st)) => {
                 theme::sub_card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -165,8 +165,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         }
 
         match action {
-            Some(NvidiaAction::Apply) => app.apply_nvidia_safe(),
-            Some(NvidiaAction::Restore) => app.restore_nvidia(),
+            Some(NvidiaAction::Apply) => state.apply_nvidia_safe(),
+            Some(NvidiaAction::Restore) => state.restore_nvidia(),
             None => {}
         }
     });
@@ -183,9 +183,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         );
 
         let mut pending_toggle: Option<(PatchId, bool)> = None;
-        let mut play_with_changed = false;
+        let mut play_with_toggle: Option<(PatchId, bool)> = None;
 
-        if let Some(Ok(r)) = &app.report {
+        if let Some(r) = state.exe_report() {
             for &id in PatchId::STABILITY {
                 let meta = id.meta();
                 let st = r.state(id);
@@ -214,13 +214,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new(meta.explanation).size(12.5).color(theme::MUTED));
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let mut with_suite = app.play_with.iter().any(|s| s == meta.slug);
+                        let mut with_suite = state.suite_stability_patches.contains(&id);
                         if ui.checkbox(&mut with_suite, "Include in Apply Suite").changed() {
-                            app.play_with.retain(|s| s != meta.slug);
-                            if with_suite {
-                                app.play_with.push(meta.slug.to_string());
-                            }
-                            play_with_changed = true;
+                            play_with_toggle = Some((id, with_suite));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             theme::code_pill(ui, meta.addresses);
@@ -234,20 +230,27 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         }
 
         if let Some((id, on)) = pending_toggle {
-            app.toggle_single_patch(id, on);
+            state.toggle_single_patch(id, on);
         }
-        if play_with_changed {
-            app.activity_notes = vec![match prefs::save_play_with(&app.play_with) {
-                Ok(()) if app.play_with.is_empty() => Note {
-                    ok: true,
-                    text: "Apply Suite will leave optional stability patches as currently set.".into(),
-                },
-                Ok(()) => Note {
-                    ok: true,
-                    text: format!("Apply Suite will also enable: {}.", app.play_with.join(", ")),
-                },
-                Err(e) => Note { ok: false, text: e },
-            }];
+        if let Some((id, include)) = play_with_toggle {
+            state.suite_stability_patches.retain(|p| *p != id);
+            if include {
+                state.suite_stability_patches.push(id);
+            }
+            let slugs: Vec<String> = PatchId::STABILITY
+                .iter()
+                .copied()
+                .filter(|p| state.suite_stability_patches.contains(p))
+                .map(|p| p.meta().slug.to_string())
+                .collect();
+            let res = prefs::save_play_with(&slugs).map(|()| {
+                if slugs.is_empty() {
+                    "Apply Suite will leave optional stability patches as currently set.".to_string()
+                } else {
+                    format!("Apply Suite will also enable: {}.", slugs.join(", "))
+                }
+            });
+            state.record_external_result(res);
         }
     });
 }

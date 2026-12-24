@@ -1,12 +1,12 @@
 //! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
 
+use crate::desktop::DesktopState;
 use crate::diagnose;
 use crate::patch::PatchId;
 use crate::ui::theme;
-use crate::ui::SuiteApp;
 use eframe::egui::{self, RichText};
 
-pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
+pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     // --- Card 1: Complete Binary Patch Table ---
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -19,14 +19,14 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(Ok(r)) = &app.report {
+                if let Some(r) = state.exe_report() {
                     theme::code_pill(ui, &format!("SHA-256: {}…", &r.sha256[..16]));
                 }
             });
         });
 
         let mut pending_toggle: Option<(PatchId, bool)> = None;
-        if let Some(Ok(r)) = &app.report {
+        if let Some(r) = state.exe_report() {
             theme::sub_card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Grid::new("all_patches_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -58,7 +58,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             ui.label(RichText::new("Select a valid KotOR folder above to inspect swkotor.exe.").color(theme::MUTED));
         }
         if let Some((id, on)) = pending_toggle {
-            app.toggle_single_patch(id, on);
+            state.toggle_single_patch(id, on);
         }
     });
 
@@ -78,7 +78,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 .on_hover_text("Re-scans running interfering overlays, Windows accessibility/Print Screen settings, and swkotor.ini.")
                 .clicked()
             {
-                app.refresh_diagnostics();
+                state.refresh_diagnostics();
             }
         });
     });
@@ -95,7 +95,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     "Keyboard & Mouse-Look Check",
                     Some("DirectInput foreground mode only receives keys while KotOR has focus."),
                 );
-                for item in &app.diagnostics.input_checks {
+                for item in &state.diagnostics().input_checks {
                     theme::status_line(ui, item.ok, &item.text);
                 }
                 ui.add_space(4.0);
@@ -116,11 +116,11 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     "Screenshot & Crash Diagnostics",
                     Some("Detects interfering overlays, checks Game Installation writability, and correlates Windows Event Log crashes with active patches."),
                 );
-                for item in &app.diagnostics.screenshot_checks {
+                for item in &state.diagnostics().screenshot_checks {
                     theme::status_line(ui, item.ok, &item.text);
                 }
                 ui.add_space(8.0);
-                let has_valid_install = app.install.is_some() && matches!(&app.report, Some(Ok(_)));
+                let has_valid_install = state.install_status().is_some();
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("Windows Keyboard Settings…")
@@ -129,27 +129,27 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     {
                         let res = diagnose::open_keyboard_settings()
                             .map(|()| "Opened Windows Keyboard Settings.".to_string());
-                        app.push_result(res);
+                        state.record_external_result(res);
                     }
                     if ui
                         .add_enabled(has_valid_install, egui::Button::new("Enable GUIsInScreenShot=1"))
                         .on_hover_text("Uses KotOR's safer direct framebuffer capture instead of re-rendering the 3D scene.")
                         .clicked()
                     {
-                        app.enable_hud_in_screenshots();
+                        state.enable_hud_in_screenshots();
                     }
                     if ui
                         .add_enabled(has_valid_install, egui::Button::new("Test Folder Write Access"))
                         .clicked()
                     {
-                        app.test_install_write_access();
+                        state.test_install_write_access();
                     }
                     if ui.button("Inspect Last Windows Crashes").clicked() {
-                        app.inspect_crashes();
+                        state.inspect_crashes();
                     }
                 });
 
-                if let Some(result) = &app.crash_reports {
+                if let Some(result) = state.crash_reports() {
                     ui.add_space(6.0);
                     theme::sub_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());

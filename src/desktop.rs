@@ -1,0 +1,1696 @@
+//! Headless desktop application state for KotOR Patcher Suite.
+//!
+//! Zero `egui` dependency: owns **Game Installation** lifecycle, display selection, **Apply Suite**
+//! and **Full Undo** workflows, derived badges and gating state, diagnostics, and **NVIDIA Driver
+//! Profile** integration beneath the thin `ui` shell.
+
+use crate::diagnose::{self, CrashReport, DiagnosticsSnapshot, HostEnv, SystemHost};
+use crate::display::{self, Mode};
+use crate::hud::{self, OverrideHudStatus};
+use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
+use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
+use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus};
+use crate::patch::{ExeReport, PatchId, PatchState};
+use crate::prefs::UserPrefs;
+use std::path::Path;
+
+const NO_INSTALL_ERROR: &str = "Select a valid Game Installation first.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Widescreen,
+    Pazaak,
+    Stability,
+    Diagnostics,
+}
+
+impl Tab {
+    pub const ALL: [Self; 4] = [Self::Widescreen, Self::Pazaak, Self::Stability, Self::Diagnostics];
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "widescreen" | "hud" => Some(Self::Widescreen),
+            "pazaak" => Some(Self::Pazaak),
+            "stability" | "driver" | "nvidia" => Some(Self::Stability),
+            "diagnostics" | "patches" | "crash" => Some(Self::Diagnostics),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Widescreen => "Widescreen & HUD",
+            Self::Pazaak => "Pazaak Fixes",
+            Self::Stability => "Stability & Driver",
+            Self::Diagnostics => "Diagnostics & Patches",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Widescreen => "Resolution, refresh rate & dynamic HUD",
+            Self::Pazaak => "Fair turn order & fresh RNG seeding",
+            Self::Stability => "NVIDIA OpenGL, 4 GB LAA & focus fixes",
+            Self::Diagnostics => "Full patch map, input & crash log",
+        }
+    }
+}
+
+/// `egui`-free semantic color tone mapped to palette colors by the UI theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Ok,
+    Cyan,
+    Gold,
+    Warn,
+    Danger,
+    Muted,
+}
+
+/// Text + semantic tone for a derived header or navigation-rail badge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Badge {
+    pub text: String,
+    pub tone: Tone,
+}
+
+/// Summary of the opened **Game Installation** shown in the navigation-rail quick-actions card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickInstallSummary {
+    Ready {
+        exe_backup_protected: bool,
+        ini_backup_preserved: bool,
+        checksum_valid: bool,
+    },
+    Unavailable(String),
+}
+
+/// Derived view model for the navigation-rail **Apply Suite** / **Full Undo** quick-actions card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickActions {
+    pub summary: QuickInstallSummary,
+    pub include_pazaak_in_suite: bool,
+    pub selected_size: (u32, u32),
+    pub can_apply_suite: bool,
+    pub can_undo: bool,
+}
+
+/// Activity banner entry emitted by desktop workflows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub ok: bool,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewMode {
+    Before,
+    After,
+}
+
+pub struct ActiveHudPreview {
+    pub key: ((u32, u32), PreviewMode),
+    pub result: Result<hud::HudPreview, String>,
+    pub caption: String,
+}
+
+/// Coherent **Game Installation** handle and last inspected status.
+enum OpenedInstall {
+    Unopened(String),
+    Opened {
+        install: GameInstall,
+        status: Result<Box<InstallStatus>, String>,
+    },
+}
+
+/// Plain startup environment data passed to [`DesktopState::with_env`].
+#[derive(Clone, Debug, Default)]
+pub struct DesktopStartup {
+    pub detected_dirs: Vec<String>,
+    pub modes: Vec<Mode>,
+    pub desktop: Option<(u32, u32, u32)>,
+    pub initial_game: Option<String>,
+    pub initial_tab: Option<Tab>,
+}
+
+/// Headless desktop controller shared by the thin `egui` shell and automated tests.
+pub struct DesktopState<H = SystemHost, B = NvapiAdapter> {
+    active_tab: Tab,
+    game_dir: String,
+    detected_dirs: Vec<String>,
+    install: OpenedInstall,
+    prefs: UserPrefs,
+    host: H,
+    nvidia_profile: NvidiaProfile<B>,
+    nvidia_status: Option<Result<NvidiaStatus, String>>,
+    diagnostics: DiagnosticsSnapshot,
+    crash_reports: Option<Result<Vec<CrashReport>, String>>,
+    activity_notes: Vec<Note>,
+    include_pazaak_in_suite: bool,
+    // Temporary `pub(crate)` until #23 encapsulates Stability Apply Suite opt-ins.
+    pub(crate) suite_stability_patches: Vec<PatchId>,
+    modes: Vec<Mode>,
+    desktop: Option<(u32, u32, u32)>,
+    // Temporary `pub(crate)` until #24 encapsulates display selection invariants.
+    pub(crate) selected: (u32, u32),
+    pub(crate) refresh: u32,
+    pub(crate) fullscreen: bool,
+    pub(crate) only_wide: bool,
+    pub(crate) preview: PreviewMode,
+    hud_preview: Option<ActiveHudPreview>,
+}
+
+impl DesktopState<SystemHost, NvapiAdapter> {
+    /// Production constructor wiring real OS/system defaults (using [`UserPrefs::ephemeral`]
+    /// when `ephemeral` is `true`, e.g. for `--screenshot` runs).
+    pub fn new(initial_game: Option<String>, initial_tab: Option<Tab>, ephemeral: bool) -> Self {
+        let detected_dirs = GameInstall::detect_known()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+        let startup = DesktopStartup {
+            detected_dirs,
+            modes: display::list_modes(),
+            desktop: display::current_mode(),
+            initial_game,
+            initial_tab,
+        };
+        let prefs = if ephemeral {
+            UserPrefs::ephemeral()
+        } else {
+            UserPrefs::default_user()
+        };
+        Self::with_env(startup, prefs, SystemHost, NvidiaProfile::default_system())
+    }
+}
+
+impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
+    pub fn with_env(
+        startup: DesktopStartup,
+        prefs: UserPrefs,
+        host: H,
+        nvidia_profile: NvidiaProfile<B>,
+    ) -> Self {
+        let initial_path = startup
+            .initial_game
+            .and_then(|s| {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            })
+            .or_else(|| prefs.load_last_game_dir().filter(|d| GameInstall::open(d).is_ok()))
+            .or_else(|| startup.detected_dirs.first().cloned())
+            .unwrap_or_default();
+
+        let has_wide = startup.modes.iter().any(Mode::is_widescreen);
+        let suite_stability_patches = prefs.load_suite_stability_patches();
+
+        let mut state = Self {
+            active_tab: startup.initial_tab.unwrap_or(Tab::Widescreen),
+            game_dir: String::new(),
+            detected_dirs: startup.detected_dirs,
+            install: OpenedInstall::Unopened(String::new()),
+            prefs,
+            host,
+            nvidia_profile,
+            nvidia_status: None,
+            diagnostics: DiagnosticsSnapshot::default(),
+            crash_reports: None,
+            activity_notes: Vec::new(),
+            include_pazaak_in_suite: true,
+            suite_stability_patches,
+            modes: startup.modes,
+            desktop: startup.desktop,
+            selected: (1920, 1080),
+            refresh: display::SAFE_HZ,
+            fullscreen: true,
+            only_wide: has_wide,
+            preview: PreviewMode::After,
+            hud_preview: None,
+        };
+        state.open_install(&initial_path);
+        state.refresh_nvidia();
+        state.pick_default_size();
+        state
+    }
+
+    fn open_install(&mut self, raw_path: &str) {
+        self.hud_preview = None;
+        let trimmed = raw_path.trim();
+        let opened = GameInstall::open(trimmed).map(|inst| match self.prefs.patch_history() {
+            Some(history) => inst.with_history(history),
+            None => inst,
+        });
+        let inst = match opened {
+            Ok(inst) => inst,
+            Err(err) => {
+                self.game_dir = trimmed.to_string();
+                self.install = OpenedInstall::Unopened(err);
+                self.capture_diagnostics();
+                return;
+            }
+        };
+        let root_str = inst.root().to_string_lossy().to_string();
+        self.game_dir = root_str.clone();
+        self.prefs.save_last_game_dir(&root_str);
+        let status = inst.inspect().map(Box::new);
+        if let Ok(st) = &status {
+            let _ = inst.record_history(st);
+        }
+        self.install = OpenedInstall::Opened { install: inst, status };
+        self.capture_diagnostics();
+    }
+
+    fn capture_diagnostics(&mut self) {
+        let game = match &self.install {
+            OpenedInstall::Opened { status: Ok(st), .. } => Some(diagnose::GameDiagnosticsInput {
+                ini: &st.ini,
+                large_address_aware: st.exe.state(PatchId::LargeAddressAware).is_applied(),
+                any_patch_applied: st.exe.total_applied() > 0,
+            }),
+            _ => None,
+        };
+        self.diagnostics = DiagnosticsSnapshot::capture(game.as_ref(), &self.host);
+    }
+
+    pub fn refresh_nvidia(&mut self) {
+        self.nvidia_status = Some(self.nvidia_profile.status());
+    }
+
+    fn pick_default_size(&mut self) {
+        let ini_screen = self.install_status().and_then(|st| IniSnapshot::screen(&st.ini));
+        if let Some(s) = ini_screen
+            && self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height))
+        {
+            self.selected = (s.width, s.height);
+            self.refresh = s.refresh;
+            self.fullscreen = s.fullscreen;
+            if !display::aspect_name(s.width, s.height).contains(':')
+                || (s.width as f32 / s.height as f32) <= 1.4
+            {
+                self.only_wide = false;
+            }
+            self.fix_refresh();
+            return;
+        }
+        if let Some((w, h, _)) = self.desktop {
+            self.selected = (w, h);
+            self.refresh = display::SAFE_HZ;
+        } else if let Some(m) = self.modes.iter().find(|m| m.is_widescreen()) {
+            self.selected = (m.width, m.height);
+        }
+        self.fix_refresh();
+    }
+
+    pub(crate) fn fix_refresh(&mut self) {
+        if let Some(m) = self.mode(self.selected)
+            && !m.refresh_rates.contains(&self.refresh)
+        {
+            self.refresh = if m.refresh_rates.contains(&display::SAFE_HZ) {
+                display::SAFE_HZ
+            } else {
+                m.refresh_rates
+                    .iter()
+                    .copied()
+                    .filter(|r| *r <= display::SAFE_HZ)
+                    .max()
+                    .or(m.refresh_rates.last().copied())
+                    .unwrap_or(60)
+            };
+        }
+    }
+
+    pub fn mode(&self, size: (u32, u32)) -> Option<&Mode> {
+        self.modes.iter().find(|m| (m.width, m.height) == size)
+    }
+
+    fn opened_install(&self) -> Option<&GameInstall> {
+        match &self.install {
+            OpenedInstall::Opened { install, .. } => Some(install),
+            OpenedInstall::Unopened(_) => None,
+        }
+    }
+
+    fn install_root(&self) -> Option<&Path> {
+        self.opened_install().map(GameInstall::root)
+    }
+
+    /// Opens a **Game Installation** explicitly (Browse, Detected dropdown, or pressing Enter),
+    /// discarding cached **HUD Template** / preview state and picking default display settings.
+    pub fn open_game_dir(&mut self, path: &str) {
+        self.open_install(path);
+        self.pick_default_size();
+    }
+
+    /// Re-reads the **Game Installation** (reloading base GUI archives and **HUD Template**) and
+    /// **NVIDIA Driver Profile**. If `draft_path` was edited in the input box, opens `draft_path`
+    /// and re-picks default display settings only when the resolved **Game Installation** root
+    /// actually changed; otherwise preserves current display selections.
+    pub fn refresh_all(&mut self, draft_path: &str) {
+        let prev_root = self.install_root().map(Path::to_path_buf);
+        let trimmed = draft_path.trim();
+        let edited = trimmed != self.game_dir;
+        let target = if edited {
+            trimmed.to_string()
+        } else {
+            self.game_dir.clone()
+        };
+        self.open_install(&target);
+        if edited {
+            let root_changed = match (prev_root.as_deref(), self.install_root()) {
+                (Some(prev), Some(next)) => !same_install_root(prev, next),
+                (None, Some(_)) => true,
+                (_, None) => false,
+            };
+            if root_changed {
+                self.pick_default_size();
+            }
+        }
+        self.refresh_nvidia();
+    }
+
+    /// Post-mutation status refresh: re-runs `inspect()` on the existing `GameInstall` handle so
+    /// the cached **HUD Template** and active preview survive patch toggles, applies, and undos,
+    /// without re-recording **Patch History**.
+    pub fn refresh_status(&mut self) {
+        if let OpenedInstall::Opened { install, status } = &mut self.install {
+            *status = install.inspect().map(Box::new);
+        }
+        self.capture_diagnostics();
+    }
+
+    pub fn active_hud_preview(&mut self) -> Option<&ActiveHudPreview> {
+        let key = (self.selected, self.preview);
+        if self.hud_preview.as_ref().is_none_or(|active| active.key != key) {
+            let inst = self.opened_install()?;
+            let (w, h) = self.selected;
+            let patched = self.preview == PreviewMode::After;
+            let result = inst.preview_hud(w, h, patched);
+            let caption = match &result {
+                Ok(hud_preview) => match hud_preview.kind {
+                    hud::PreviewLayoutKind::OriginalFallback { requested: (rw, rh) } => {
+                        format!("Original game rejects {rw}×{rh} and falls back to 800×600")
+                    }
+                    hud::PreviewLayoutKind::Builtin => {
+                        let (cw, ch) = hud_preview.canvas;
+                        match self.preview {
+                            PreviewMode::Before => format!("Original game at {cw}×{ch} — Built-in HUD"),
+                            PreviewMode::After => format!("{cw}×{ch} — Built-in HUD"),
+                        }
+                    }
+                    hud::PreviewLayoutKind::Generated => {
+                        let (cw, ch) = hud_preview.canvas;
+                        format!(
+                            "{cw}×{ch} ({}) — edge-anchored Override HUD (hover any element to inspect coordinates)",
+                            display::aspect_name(cw, ch)
+                        )
+                    }
+                },
+                Err(_) => "Fix base game archives and click Refresh to retry.".to_string(),
+            };
+            self.hud_preview = Some(ActiveHudPreview { key, result, caption });
+        } else if self.opened_install().is_none() {
+            return None;
+        }
+        self.hud_preview.as_ref()
+    }
+
+    pub fn nvidia_status(&self) -> Option<&Result<NvidiaStatus, String>> {
+        self.nvidia_status.as_ref()
+    }
+
+    /// Switches the active tab; no-op when already on `tab`. Transitioning into Stability
+    /// refreshes the **NVIDIA Driver Profile** and transitioning into Diagnostics refreshes
+    /// `swkotor.ini` and host diagnostics.
+    pub fn select_tab(&mut self, tab: Tab) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        match tab {
+            Tab::Stability => self.refresh_nvidia(),
+            Tab::Diagnostics => self.refresh_diagnostics(),
+            Tab::Widescreen | Tab::Pazaak => {}
+        }
+    }
+
+    /// Re-reads only `swkotor.ini` (when a valid **Game Installation** is open) and re-captures
+    /// host diagnostics without re-reading `swkotor.exe` or discarding the cached **HUD Template**.
+    pub fn refresh_diagnostics(&mut self) {
+        if let OpenedInstall::Opened { install, status: Ok(st) } = &mut self.install {
+            st.ini = install.inspect_ini();
+        }
+        self.capture_diagnostics();
+    }
+
+    pub fn diagnostics(&self) -> &DiagnosticsSnapshot {
+        &self.diagnostics
+    }
+
+    #[cfg(test)]
+    pub fn host(&self) -> &H {
+        &self.host
+    }
+
+    pub fn header_badge(&self) -> Badge {
+        match self.install_status() {
+            Some(st) if st.exe.is_known_original() => {
+                Badge { text: "GOG v1.03 Stock".into(), tone: Tone::Ok }
+            }
+            Some(st) if st.exe.states.iter().any(|(_, s)| *s == PatchState::Legacy) => {
+                Badge { text: "Legacy Patch Detected".into(), tone: Tone::Cyan }
+            }
+            Some(st) if st.exe.total_applied() > 0 => Badge {
+                text: format!("GOG v1.03 · {} Active", st.exe.total_applied()),
+                tone: Tone::Gold,
+            },
+            Some(st) if st.exe.all_widescreen_recognised() && st.exe.all_pazaak_recognised() => {
+                Badge { text: "v1.03 Recognised".into(), tone: Tone::Ok }
+            }
+            Some(_) => Badge { text: "Unrecognised Exe".into(), tone: Tone::Danger },
+            None => Badge { text: "No Game Selected".into(), tone: Tone::Warn },
+        }
+    }
+
+    pub fn tab_badge(&self, tab: Tab) -> Badge {
+        let Some(st) = self.install_status() else {
+            return Badge { text: "—".into(), tone: Tone::Muted };
+        };
+        let r = &st.exe;
+        match tab {
+            Tab::Widescreen => {
+                let ws_c = r.applied_count(PatchId::WIDESCREEN);
+                match &st.hud_status {
+                    OverrideHudStatus::Installed { width, height } => Badge {
+                        text: format!("{width}x{height}"),
+                        tone: if ws_c == PatchId::WIDESCREEN.len() { Tone::Ok } else { Tone::Cyan },
+                    },
+                    OverrideHudStatus::Incomplete { width, height, .. } => {
+                        Badge { text: format!("{width}x{height}!"), tone: Tone::Warn }
+                    }
+                    OverrideHudStatus::ForeignConflict { .. } => {
+                        Badge { text: "Conflict".into(), tone: Tone::Danger }
+                    }
+                    OverrideHudStatus::None => Badge {
+                        text: format!("{ws_c}/{}", PatchId::WIDESCREEN.len()),
+                        tone: if ws_c == PatchId::WIDESCREEN.len() { Tone::Ok } else { Tone::Muted },
+                    },
+                }
+            }
+            Tab::Pazaak => {
+                let pz_c = r.applied_count(PatchId::PAZAAK);
+                Badge {
+                    text: format!("{pz_c}/{}", PatchId::PAZAAK.len()),
+                    tone: if pz_c == PatchId::PAZAAK.len() {
+                        Tone::Ok
+                    } else if pz_c > 0 {
+                        Tone::Cyan
+                    } else {
+                        Tone::Muted
+                    },
+                }
+            }
+            Tab::Stability => {
+                let st_c = r.applied_count(PatchId::STABILITY);
+                Badge {
+                    text: format!("{st_c}/{}", PatchId::STABILITY.len()),
+                    tone: if st_c > 0 { Tone::Cyan } else { Tone::Muted },
+                }
+            }
+            Tab::Diagnostics => {
+                let total = r.total_applied();
+                Badge {
+                    text: format!("{total}/{}", PatchId::ALL.len()),
+                    tone: if total > 0 { Tone::Gold } else { Tone::Muted },
+                }
+            }
+        }
+    }
+
+    pub fn nav_badges(&self) -> [(Tab, Badge); 4] {
+        Tab::ALL.map(|tab| (tab, self.tab_badge(tab)))
+    }
+
+    pub fn quick_actions(&self) -> QuickActions {
+        let (summary, can_apply_suite, can_undo) = match &self.install {
+            OpenedInstall::Opened { status: Ok(st), .. } => (
+                QuickInstallSummary::Ready {
+                    exe_backup_protected: st.exe_backup.is_some(),
+                    ini_backup_preserved: st.ini.has_backup(),
+                    checksum_valid: st.exe.checksum_valid,
+                },
+                st.exe.all_widescreen_recognised(),
+                st.exe.total_applied() > 0 || st.hud_status.has_suite_files(),
+            ),
+            OpenedInstall::Unopened(err) | OpenedInstall::Opened { status: Err(err), .. } => {
+                (QuickInstallSummary::Unavailable(err.clone()), false, false)
+            }
+        };
+        QuickActions {
+            summary,
+            include_pazaak_in_suite: self.include_pazaak_in_suite,
+            selected_size: self.selected,
+            can_apply_suite,
+            can_undo,
+        }
+    }
+
+    pub fn set_include_pazaak_in_suite(&mut self, include: bool) {
+        self.include_pazaak_in_suite = include;
+    }
+
+    pub fn activity_notes(&self) -> &[Note] {
+        &self.activity_notes
+    }
+
+    pub fn dismiss_notes(&mut self) {
+        self.activity_notes.clear();
+    }
+
+    pub fn apply_suite(&mut self) {
+        self.apply_widescreen_workflow(true);
+    }
+
+    pub fn apply_widescreen(&mut self) {
+        self.apply_widescreen_workflow(false);
+    }
+
+    /// Applies Widescreen **Patch**es, synchronizes the **Override HUD** (or removes it for a
+    /// **Built-in HUD** size), updates `swkotor.ini`, and when `include_suite_extras` is set also
+    /// applies Pazaak (when enabled) and opted-in Stability **Patch**es.
+    fn apply_widescreen_workflow(&mut self, include_suite_extras: bool) {
+        self.activity_notes.clear();
+        let Some(inst) = self.opened_install().cloned() else {
+            self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
+            return;
+        };
+        let (w, h) = self.selected;
+
+        let mut batch: Vec<PatchId> = PatchId::WIDESCREEN.to_vec();
+        if include_suite_extras {
+            if self.include_pazaak_in_suite {
+                batch.extend_from_slice(PatchId::PAZAAK);
+            }
+            for &id in PatchId::STABILITY {
+                if self.suite_stability_patches.contains(&id) && !batch.contains(&id) {
+                    batch.push(id);
+                }
+            }
+        }
+
+        let fullscreen = self.fullscreen || !self.windowed_ok();
+        let settings = ScreenSettings { width: w, height: h, refresh: self.refresh, fullscreen };
+        match inst.apply(&ApplyRequest::with_screen(batch, settings)) {
+            Ok(out) => self.push_apply_outcome_notes(out),
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_status();
+    }
+
+    pub fn restore_widescreen_only(&mut self) {
+        self.activity_notes.clear();
+        let Some(inst) = self.opened_install().cloned() else {
+            self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
+            return;
+        };
+        match inst.restore(PatchId::WIDESCREEN) {
+            Ok(out) => self.push_restore_outcome_notes(
+                out,
+                "Widescreen patches were already at stock.",
+                "Restored original widescreen & HUD routing code.",
+            ),
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_status();
+    }
+
+    pub fn apply_pazaak_all(&mut self, enable: bool) {
+        self.activity_notes.clear();
+        let Some(inst) = self.opened_install().cloned() else {
+            self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
+            return;
+        };
+        if enable {
+            match inst.apply(&ApplyRequest::patches(PatchId::PAZAAK)) {
+                Ok(out) => {
+                    let msg = if out.patches_changed.is_empty() {
+                        "Pazaak patches are already applied."
+                    } else {
+                        "Applied Pazaak fixes (alternate first turn & RDTSC shuffle reseed)."
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg.into() });
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes
+                            .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        } else {
+            match inst.restore(PatchId::PAZAAK) {
+                Ok(out) => self.push_restore_outcome_notes(
+                    out,
+                    "Pazaak patches are already at stock.",
+                    "Restored original Pazaak code.",
+                ),
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        }
+        self.refresh_status();
+    }
+
+    /// **Full Undo**: restores every applied **Patch** to stock `swkotor.exe` bytes and removes
+    /// suite-owned **Override HUD** files while preserving `swkotor.ini` (ADR-0001).
+    pub fn full_undo(&mut self) {
+        self.activity_notes.clear();
+        let Some(inst) = self.opened_install().cloned() else {
+            self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
+            return;
+        };
+        match inst.undo_all() {
+            Ok(out) => {
+                let exe_msg = if out.patches_restored.is_empty() {
+                    "swkotor.exe was already at stock bytes.".into()
+                } else {
+                    format!(
+                        "Restored {} binary patch(es) to stock swkotor.exe.",
+                        out.patches_restored.len()
+                    )
+                };
+                self.activity_notes.push(Note { ok: true, text: exe_msg });
+                if out.hud_removed {
+                    self.activity_notes.push(Note {
+                        ok: true,
+                        text: "Removed suite-owned Override HUD files from Override/.".into(),
+                    });
+                }
+                if let Some(w) = out.history_warning {
+                    self.activity_notes
+                        .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+                }
+            }
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_status();
+    }
+
+    /// Toggles a single binary **Patch**; toggling `hud-routing` also synchronizes the
+    /// **Override HUD** for the currently selected resolution (or removes it on disable).
+    pub fn toggle_single_patch(&mut self, id: PatchId, enable: bool) {
+        self.activity_notes.clear();
+        let Some(inst) = self.opened_install().cloned() else {
+            self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
+            return;
+        };
+        let meta = id.meta();
+        if enable {
+            let (w, h) = self.selected;
+            let req = if id == PatchId::HudRouting {
+                ApplyRequest::with_hud_size(vec![id], w, h)
+            } else {
+                ApplyRequest::patches(vec![id])
+            };
+            match inst.apply(&req) {
+                Ok(out) => {
+                    let msg = if out.patches_changed.is_empty() {
+                        format!("{}: already applied.", meta.name)
+                    } else {
+                        format!("{}: applied.", meta.name)
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg });
+                    self.push_hud_outcome_note(out.hud);
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes
+                            .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        } else {
+            match inst.restore(&[id]) {
+                Ok(out) => {
+                    let msg = if out.patches_restored.is_empty() {
+                        format!("{}: already stock.", meta.name)
+                    } else {
+                        format!("{}: restored to stock.", meta.name)
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg });
+                    if out.hud_removed {
+                        self.activity_notes.push(Note {
+                            ok: true,
+                            text: "Removed suite-owned Override HUD files from Override/.".into(),
+                        });
+                    }
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes
+                            .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        }
+        self.refresh_status();
+    }
+
+    pub fn apply_nvidia_safe(&mut self) {
+        let res = self.nvidia_profile.apply_safe().map(|out| {
+            let msg = if out.changed {
+                "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
+            } else {
+                "NVIDIA Driver Profile for swkotor.exe already has safe settings applied."
+            };
+            (msg, out.undo_warning)
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    pub fn restore_nvidia(&mut self) {
+        let res = self.nvidia_profile.restore().map(|out| {
+            (
+                "Restored previous NVIDIA Driver Profile settings for swkotor.exe.",
+                out.undo_warning,
+            )
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    fn record_nvidia_outcome(&mut self, res: Result<(&'static str, Option<String>), String>) {
+        self.activity_notes.clear();
+        match res {
+            Ok((msg, undo_warning)) => {
+                self.activity_notes.push(Note { ok: true, text: msg.into() });
+                if let Some(w) = undo_warning {
+                    self.activity_notes.push(Note { ok: false, text: format!("Warning: {w}") });
+                }
+            }
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_nvidia();
+    }
+
+    pub fn enable_hud_in_screenshots(&mut self) {
+        let Some(inst) = self.opened_install().cloned() else {
+            self.record_external_result(Err(NO_INSTALL_ERROR.into()));
+            return;
+        };
+        let r = inst.enable_hud_in_screenshots().map(|commit| match commit {
+            IniCommit::Written => "Saved GUIsInScreenShot=1 in swkotor.ini.".to_string(),
+            IniCommit::Unchanged => "GUIsInScreenShot=1 is already set in swkotor.ini.".to_string(),
+        });
+        self.record_external_result(r);
+        self.refresh_status();
+    }
+
+    pub fn test_install_write_access(&mut self) {
+        let Some(inst) = self.opened_install() else {
+            self.record_external_result(Err(NO_INSTALL_ERROR.into()));
+            return;
+        };
+        let res = diagnose::folder_writable(inst.root())
+            .map(|()| "Game Installation is writable — TGA screenshot saves are allowed.".to_string())
+            .map_err(|e| {
+                format!("Cannot write files in Game Installation ({e}); check Windows Controlled Folder Access.")
+            });
+        self.record_external_result(res);
+    }
+
+    pub fn inspect_crashes(&mut self) {
+        let history = self.prefs.patch_history();
+        self.crash_reports = Some(diagnose::inspect_crashes(5, history.as_ref(), &self.host));
+    }
+
+    /// Replaces the activity banner with the outcome of an external OS shell action (e.g.
+    /// launching Windows Keyboard Settings from the thin `ui` shell).
+    pub fn record_external_result(&mut self, res: Result<String, String>) {
+        let note = match res {
+            Ok(text) => Note { ok: true, text },
+            Err(text) => Note { ok: false, text },
+        };
+        self.activity_notes = vec![note];
+    }
+
+    fn push_apply_outcome_notes(&mut self, out: ApplyOutcome) {
+        if out.patches_changed.is_empty() {
+            self.activity_notes.push(Note {
+                ok: true,
+                text: "Executable patches were already up to date.".into(),
+            });
+        } else {
+            let names: Vec<&str> = out
+                .patches_changed
+                .iter()
+                .map(|id| id.meta().short_name)
+                .collect();
+            self.activity_notes.push(Note {
+                ok: true,
+                text: format!("Applied executable patches: {}.", names.join(", ")),
+            });
+        }
+        self.push_hud_outcome_note(out.hud);
+        if let Some(msg) = out.screen.status_message() {
+            self.activity_notes.push(Note { ok: true, text: msg });
+        }
+        if let Some(w) = out.history_warning {
+            self.activity_notes
+                .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+        }
+    }
+
+    fn push_hud_outcome_note(&mut self, hud: HudOutcome) {
+        match hud {
+            HudOutcome::Installed { width, height } => self.activity_notes.push(Note {
+                ok: true,
+                text: format!("Installed {width}x{height} edge-anchored Override HUD in Override/."),
+            }),
+            HudOutcome::RemovedForBuiltin { width, height, .. } => self.activity_notes.push(Note {
+                ok: true,
+                text: format!("{width}x{height} uses a Built-in HUD, so no Override HUD files are needed."),
+            }),
+            HudOutcome::SkippedNoResolution => self.activity_notes.push(Note {
+                ok: true,
+                text: "No Override HUD installed (no target resolution provided).".into(),
+            }),
+            HudOutcome::Unchanged => {}
+        }
+    }
+
+    fn push_restore_outcome_notes(
+        &mut self,
+        out: RestoreOutcome,
+        already_stock: &str,
+        restored_msg: &str,
+    ) {
+        let msg = if out.patches_restored.is_empty() { already_stock } else { restored_msg };
+        self.activity_notes.push(Note { ok: true, text: msg.into() });
+        if out.hud_removed {
+            self.activity_notes.push(Note {
+                ok: true,
+                text: "Removed suite-owned Override HUD files from Override/.".into(),
+            });
+        }
+        if let Some(w) = out.history_warning {
+            self.activity_notes
+                .push(Note { ok: false, text: format!("Patch History warning: {w}") });
+        }
+    }
+
+    pub fn windowed_ok(&self) -> bool {
+        display::windowed_possible(self.selected, self.desktop.map(|(w, h, _)| (w, h)))
+    }
+
+    pub fn modes(&self) -> &[Mode] {
+        &self.modes
+    }
+
+    pub fn desktop(&self) -> Option<(u32, u32, u32)> {
+        self.desktop
+    }
+
+    pub fn exe_report(&self) -> Option<&ExeReport> {
+        self.install_status().map(|st| &st.exe)
+    }
+
+    pub fn hud_status(&self) -> &OverrideHudStatus {
+        match self.install_status() {
+            Some(st) => &st.hud_status,
+            None => &OverrideHudStatus::None,
+        }
+    }
+
+    pub fn crash_reports(&self) -> Option<&Result<Vec<CrashReport>, String>> {
+        self.crash_reports.as_ref()
+    }
+
+    pub fn active_tab(&self) -> Tab {
+        self.active_tab
+    }
+
+    pub fn game_dir(&self) -> &str {
+        &self.game_dir
+    }
+
+    pub fn detected_dirs(&self) -> &[String] {
+        &self.detected_dirs
+    }
+
+    pub fn install_status(&self) -> Option<&InstallStatus> {
+        match &self.install {
+            OpenedInstall::Opened { status: Ok(s), .. } => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+fn same_install_root(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diagnose::MockHost;
+    use crate::hud;
+    use crate::nvidia::MockDrsAdapter;
+    use crate::patch;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kotor-desktop-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_game_dir(root: &Path) -> PathBuf {
+        fs::create_dir_all(root).unwrap();
+        patch::tests::fake_stock_exe(root);
+        hud::tests::write_synthetic_gui_archives(root);
+        fs::write(
+            root.join("swkotor.ini"),
+            "[Sound Options]\r\nMusic Volume=77\r\n\r\n[Graphics Options]\r\nWidth=1920\r\nHeight=1080\r\nRefreshRate=60\r\nFullScreen=1\r\n",
+        )
+        .unwrap();
+        root.to_path_buf()
+    }
+
+    fn standard_modes() -> Vec<Mode> {
+        vec![
+            Mode { width: 2560, height: 1440, refresh_rates: vec![144, 60] },
+            Mode { width: 1920, height: 1080, refresh_rates: vec![144, 60] },
+            Mode { width: 1280, height: 720, refresh_rates: vec![60] },
+            Mode { width: 1024, height: 768, refresh_rates: vec![60] },
+            Mode { width: 800, height: 600, refresh_rates: vec![60] },
+        ]
+    }
+
+    fn test_nvidia() -> NvidiaProfile<MockDrsAdapter> {
+        NvidiaProfile::new(MockDrsAdapter::without_profile(), None)
+    }
+
+    #[test]
+    fn startup_precedence_resolves_explicit_remembered_detected_and_empty_without_fallback_on_invalid_explicit() {
+        let dir = temp_dir("startup-precedence");
+        let explicit_dir = make_game_dir(&dir.join("explicit"));
+        let remembered_dir = make_game_dir(&dir.join("remembered"));
+        let detected_dir = make_game_dir(&dir.join("detected"));
+        let prefs_dir = dir.join("prefs");
+
+        let prefs = UserPrefs::in_dir(&prefs_dir);
+        prefs.save_last_game_dir(&remembered_dir.to_string_lossy());
+
+        // 1. Explicit valid launch path beats remembered and detected.
+        let s1 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(explicit_dir.to_string_lossy().into_owned()),
+                initial_tab: Some(Tab::Pazaak),
+            },
+            prefs.clone(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s1.active_tab(), Tab::Pazaak);
+        assert_eq!(s1.game_dir(), explicit_dir.to_string_lossy());
+        assert!(s1.install_status().is_some(), "explicit valid path must open cleanly");
+
+        // 2. Explicit invalid launch path reports an error and NEVER silently falls back.
+        prefs.save_last_game_dir(&remembered_dir.to_string_lossy());
+        let missing_dir = dir.join("does-not-exist");
+        let s2 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(missing_dir.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            prefs.clone(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s2.active_tab(), Tab::Widescreen);
+        assert_eq!(s2.game_dir(), missing_dir.to_string_lossy());
+        assert!(s2.install_status().is_none());
+        match s2.quick_actions().summary {
+            QuickInstallSummary::Unavailable(err) => {
+                assert!(err.contains("swkotor.exe"), "unexpected error: {err}");
+            }
+            QuickInstallSummary::Ready { .. } => panic!("explicit invalid path must not open"),
+        }
+
+        // 3. Remembered valid last-game-dir.txt beats detected list when no explicit arg is given.
+        let s3 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            prefs.clone(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s3.game_dir(), remembered_dir.to_string_lossy());
+        assert!(s3.install_status().is_some());
+
+        // 4. Stale/deleted last-game-dir.txt falls back to first detected installation.
+        prefs.save_last_game_dir(&dir.join("deleted-install").to_string_lossy());
+        let s4 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            prefs.clone(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s4.game_dir(), detected_dir.to_string_lossy());
+        assert!(s4.install_status().is_some());
+
+        // 5. Empty when explicit, remembered, and detected are all absent.
+        let empty_prefs = UserPrefs::in_dir(dir.join("empty-prefs"));
+        let s5 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            empty_prefs,
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s5.game_dir(), "");
+        assert!(s5.install_status().is_none());
+        assert!(matches!(s5.quick_actions().summary, QuickInstallSummary::Unavailable(_)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefs_persistence_remembers_opened_install_tolerates_unwritable_dir_and_ephemeral_writes_nothing() {
+        const CHILD_ENV: &str = "KOTOR_DESKTOP_EPHEMERAL_CHILD";
+
+        if let Ok(game_dir) = std::env::var(CHILD_ENV) {
+            let mut state = DesktopState::with_env(
+                DesktopStartup {
+                    detected_dirs: Vec::new(),
+                    modes: standard_modes(),
+                    desktop: Some((2560, 1440, 60)),
+                    initial_game: None,
+                    initial_tab: None,
+                },
+                UserPrefs::ephemeral(),
+                MockHost::default(),
+                test_nvidia(),
+            );
+            state.open_game_dir(&game_dir);
+            assert!(state.install_status().is_some());
+            assert_eq!(state.game_dir(), game_dir);
+            state.apply_suite();
+            assert!(state.install_status().unwrap().exe.total_applied() > 0);
+            state.toggle_single_patch(PatchId::LargeAddressAware, true);
+            state.full_undo();
+            assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+            return;
+        }
+
+        let dir = temp_dir("prefs-isolation");
+        let game_a = make_game_dir(&dir.join("game-a"));
+        let game_b = make_game_dir(&dir.join("game-b"));
+        let prefs_dir = dir.join("prefs");
+
+        // Directory-backed prefs persist last-game-dir.txt and initial Patch History on open_game_dir.
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game_a.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::in_dir(&prefs_dir),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("last-game-dir.txt")).unwrap(),
+            game_a.to_string_lossy()
+        );
+        assert!(prefs_dir.join("history.txt").is_file());
+
+        state.open_game_dir(&game_b.to_string_lossy());
+        assert_eq!(state.game_dir(), game_b.to_string_lossy());
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("last-game-dir.txt")).unwrap(),
+            game_b.to_string_lossy()
+        );
+
+        // Unwritable prefs dir never blocks opening a valid Game Installation.
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, "blocker").unwrap();
+        let blocked_state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game_a.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::in_dir(blocker.join("suite")),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert!(blocked_state.install_status().is_some());
+        assert_eq!(blocked_state.game_dir(), game_a.to_string_lossy());
+
+        // Ephemeral mode writes zero files to APPDATA or CWD even when opening a valid Game Installation.
+        let appdata = dir.join("appdata");
+        let workdir = dir.join("cwd");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::create_dir_all(&workdir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "desktop::tests::prefs_persistence_remembers_opened_install_tolerates_unwritable_dir_and_ephemeral_writes_nothing",
+            ])
+            .env(CHILD_ENV, &game_a)
+            .env("APPDATA", &appdata)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("HOME")
+            .current_dir(&workdir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ephemeral child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        assert_eq!(fs::read_dir(&appdata).unwrap().count(), 0, "ephemeral mode must not touch APPDATA");
+        assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0, "ephemeral mode must not touch CWD");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_game_dir_and_refresh_all_distinguish_same_root_from_changed_root_and_preserve_or_reload_hud_template() {
+        let dir = temp_dir("refresh-and-hud-cache");
+        let game_a = make_game_dir(&dir.join("game-a"));
+        let game_b = make_game_dir(&dir.join("game-b"));
+        fs::write(
+            game_b.join("swkotor.ini"),
+            "[Graphics Options]\r\nWidth=2560\r\nHeight=1440\r\nRefreshRate=144\r\nFullScreen=1\r\n",
+        )
+        .unwrap();
+
+        let prefs_dir = dir.join("prefs");
+        let adapter = MockDrsAdapter::without_profile();
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game_a.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::in_dir(&prefs_dir),
+            MockHost::default(),
+            NvidiaProfile::new(adapter.clone(), None),
+        );
+        assert_eq!(state.selected, (1920, 1080));
+        assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+
+        // Populate HUD Template + preview cache for 1920x1080.
+        assert!(state.active_hud_preview().expect("preview available").result.is_ok());
+
+        // Remove base GUI archive on disk, then mutate resolution and run post-mutation refresh_status().
+        // Cached HUD Template inside GameInstall must survive so a fresh resolution preview still succeeds.
+        fs::remove_file(game_a.join("chitin.key")).unwrap();
+        let history_before = fs::read_to_string(prefs_dir.join("history.txt")).unwrap();
+        state.selected = (2560, 1440);
+        state.refresh_status();
+        assert!(
+            state.active_hud_preview().expect("preview available").result.is_ok(),
+            "refresh_status must keep cached HUD Template alive"
+        );
+        assert_eq!(
+            fs::read_to_string(prefs_dir.join("history.txt")).unwrap(),
+            history_before,
+            "refresh_status must not re-record Patch History"
+        );
+
+        // Customize display choices and mutate NVIDIA profile externally; refresh_all on the same path
+        // must preserve display choices, discard cached HUD Template (observing missing chitin.key),
+        // and refresh the NVIDIA Driver Profile.
+        state.selected = (1280, 720);
+        state.refresh = 60;
+        state.fullscreen = false;
+        adapter.write_settings(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]).unwrap();
+
+        state.refresh_all(&game_a.to_string_lossy());
+        assert_eq!(state.selected, (1280, 720));
+        assert!(!state.fullscreen);
+        assert!(
+            state.active_hud_preview().expect("preview error cached").result.is_err(),
+            "refresh_all must discard cached HUD Template and reload archives"
+        );
+        assert!(
+            state.nvidia_status().unwrap().as_ref().unwrap().is_safe(),
+            "refresh_all must refresh NVIDIA Driver Profile"
+        );
+
+        // Restore archives and pass an edited draft path resolving to the SAME root (swkotor.exe);
+        // display choices stay preserved while freshly restored archives load cleanly.
+        hud::tests::write_synthetic_gui_archives(&game_a);
+        state.refresh_all(&game_a.join("swkotor.exe").to_string_lossy());
+        assert_eq!(state.game_dir(), game_a.to_string_lossy());
+        assert_eq!(state.selected, (1280, 720));
+        assert!(!state.fullscreen);
+        assert!(state.active_hud_preview().expect("preview reloaded").result.is_ok());
+
+        // Edited draft path pointing to a DIFFERENT Game Installation root must re-pick defaults.
+        state.refresh_all(&game_b.to_string_lossy());
+        assert_eq!(state.game_dir(), game_b.to_string_lossy());
+        assert_eq!(state.selected, (2560, 1440));
+        assert_eq!(state.refresh, 144);
+        assert!(state.fullscreen);
+
+        // Explicit open_game_dir always re-picks default display settings even for the same root.
+        state.selected = (1280, 720);
+        state.open_game_dir(&game_b.to_string_lossy());
+        assert_eq!(state.selected, (2560, 1440));
+        assert_eq!(state.refresh, 144);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_tab_refreshes_nvidia_on_stability_and_diagnostics_on_diagnostics_and_is_noop_when_unchanged() {
+        let dir = temp_dir("select-tab");
+        let game = make_game_dir(&dir.join("game"));
+        let adapter = MockDrsAdapter::without_profile();
+
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: Some(Tab::Widescreen),
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            NvidiaProfile::new(adapter.clone(), None),
+        );
+        // Warm HUD template cache, then delete chitin.key to verify tab switch does not discard it.
+        assert!(state.active_hud_preview().unwrap().result.is_ok());
+        fs::remove_file(game.join("chitin.key")).unwrap();
+
+        let initial_scans = state.host().process_names_call_count();
+        assert_eq!(initial_scans, 1);
+
+        // Externally enable GUIsInScreenShot=1 in swkotor.ini; switching to Diagnostics must re-read
+        // swkotor.ini and run exactly one process scan without discarding the cached HUD Template.
+        fs::write(
+            game.join("swkotor.ini"),
+            "[Game Options]\r\nGUIsInScreenShot=1\r\n[Graphics Options]\r\nWidth=1920\r\nHeight=1080\r\n",
+        )
+        .unwrap();
+        state.select_tab(Tab::Diagnostics);
+        assert_eq!(state.active_tab(), Tab::Diagnostics);
+        assert_eq!(state.host().process_names_call_count(), initial_scans + 1);
+        assert!(
+            state
+                .diagnostics()
+                .screenshot_checks
+                .iter()
+                .any(|item| item.ok && item.text.contains("GUIsInScreenShot=1")),
+            "switching to Diagnostics must refresh swkotor.ini checks"
+        );
+        state.selected = (2560, 1440);
+        assert!(
+            state.active_hud_preview().unwrap().result.is_ok(),
+            "Diagnostics refresh must keep cached HUD Template alive"
+        );
+
+        // Selecting Diagnostics again is a no-op (zero extra process scans).
+        state.select_tab(Tab::Diagnostics);
+        assert_eq!(state.host().process_names_call_count(), initial_scans + 1);
+
+        // Externally update NVIDIA profile; switching to Stability refreshes nvidia_status,
+        // while re-selecting Stability is a no-op.
+        assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+        adapter.write_settings(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]).unwrap();
+        state.select_tab(Tab::Stability);
+        assert_eq!(state.active_tab(), Tab::Stability);
+        assert!(state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
+
+        // Revert adapter back to unsafe; clicking Stability again must NOT re-query because it's a no-op.
+        adapter.write_settings(&[(0x20C1_221E, 0), (0x20D6_90F8, 2)]).unwrap();
+        state.select_tab(Tab::Stability);
+        assert!(
+            state.nvidia_status().unwrap().as_ref().unwrap().is_safe(),
+            "selecting already-active Stability tab must be a no-op"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn header_badge_tab_badges_and_quick_actions_reflect_coherent_install_states() {
+        use crate::ini::ScreenSettings;
+        use crate::install::ApplyRequest;
+
+        let dir = temp_dir("badges-and-gating");
+
+        // 1. Missing / unopened installation.
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "No Game Selected".into(), tone: Tone::Warn }
+        );
+        for (_, badge) in state.nav_badges() {
+            assert_eq!(badge, Badge { text: "—".into(), tone: Tone::Muted });
+        }
+        let qa = state.quick_actions();
+        assert!(!qa.can_apply_suite);
+        assert!(!qa.can_undo);
+        assert!(qa.include_pazaak_in_suite);
+        assert!(matches!(qa.summary, QuickInstallSummary::Unavailable(_)));
+
+        // 2. Valid stock synthetic installation.
+        let game = make_game_dir(&dir.join("stock"));
+        state.open_game_dir(&game.to_string_lossy());
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "v1.03 Recognised".into(), tone: Tone::Ok }
+        );
+        assert_eq!(state.tab_badge(Tab::Widescreen), Badge { text: "0/3".into(), tone: Tone::Muted });
+        assert_eq!(state.tab_badge(Tab::Pazaak), Badge { text: "0/2".into(), tone: Tone::Muted });
+        assert_eq!(state.tab_badge(Tab::Stability), Badge { text: "0/3".into(), tone: Tone::Muted });
+        assert_eq!(state.tab_badge(Tab::Diagnostics), Badge { text: "0/8".into(), tone: Tone::Muted });
+        let qa = state.quick_actions();
+        assert!(qa.can_apply_suite);
+        assert!(!qa.can_undo);
+        assert_eq!(
+            qa.summary,
+            QuickInstallSummary::Ready {
+                exe_backup_protected: false,
+                ini_backup_preserved: false,
+                checksum_valid: true,
+            }
+        );
+
+        // 3. Patched install with installed Override HUD + partial Pazaak + Stability.
+        let direct = GameInstall::open(&game).unwrap();
+        let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        direct
+            .apply(&ApplyRequest::with_screen(
+                vec![
+                    PatchId::ResolutionGate,
+                    PatchId::HudRouting,
+                    PatchId::TooltipRouting,
+                    PatchId::PazaakAlternateFirstTurn,
+                    PatchId::LargeAddressAware,
+                ],
+                screen,
+            ))
+            .unwrap();
+        state.refresh_status();
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "GOG v1.03 · 5 Active".into(), tone: Tone::Gold }
+        );
+        assert_eq!(
+            state.tab_badge(Tab::Widescreen),
+            Badge { text: "2560x1440".into(), tone: Tone::Ok }
+        );
+        assert_eq!(state.tab_badge(Tab::Pazaak), Badge { text: "1/2".into(), tone: Tone::Cyan });
+        assert_eq!(state.tab_badge(Tab::Stability), Badge { text: "1/3".into(), tone: Tone::Cyan });
+        assert_eq!(state.tab_badge(Tab::Diagnostics), Badge { text: "5/8".into(), tone: Tone::Gold });
+        let qa = state.quick_actions();
+        assert!(qa.can_apply_suite);
+        assert!(qa.can_undo);
+        assert_eq!(
+            qa.summary,
+            QuickInstallSummary::Ready {
+                exe_backup_protected: true,
+                ini_backup_preserved: true,
+                checksum_valid: true,
+            }
+        );
+
+        // 4. Incomplete Override HUD (missing tooltip6X4.gui) -> warning badge & still undoable.
+        fs::remove_file(game.join("Override/tooltip6X4.gui")).unwrap();
+        state.refresh_status();
+        assert_eq!(
+            state.tab_badge(Tab::Widescreen),
+            Badge { text: "2560x1440!".into(), tone: Tone::Warn }
+        );
+        assert!(state.quick_actions().can_undo);
+
+        // 5. Foreign conflict Override HUD -> danger badge.
+        fs::write(game.join("Override/mipc28x6.gui"), b"FOREIGN_HUD").unwrap();
+        state.refresh_status();
+        assert_eq!(
+            state.tab_badge(Tab::Widescreen),
+            Badge { text: "Conflict".into(), tone: Tone::Danger }
+        );
+
+        // 6. Legacy patch detected -> cyan header badge.
+        let legacy_dir = dir.join("legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        patch::tests::write_legacy_pazaak_reseed_exe(&legacy_dir);
+        state.open_game_dir(&legacy_dir.to_string_lossy());
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "Legacy Patch Detected".into(), tone: Tone::Cyan }
+        );
+        assert!(state.quick_actions().can_undo);
+
+        // 7. Unrecognised exe (corrupted widescreen site) -> danger header badge, apply disabled.
+        let corrupt_dir = dir.join("corrupt");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        let corrupt_exe = patch::tests::fake_stock_exe(&corrupt_dir);
+        patch::tests::corrupt_patch_site(&corrupt_exe, PatchId::ResolutionGate);
+        state.open_game_dir(&corrupt_dir.to_string_lossy());
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "Unrecognised Exe".into(), tone: Tone::Danger }
+        );
+        assert!(!state.quick_actions().can_apply_suite);
+        assert!(!state.quick_actions().can_undo);
+
+        // 8. Non-PE swkotor.exe (Opened with inspect Err) degrades coherently.
+        let bad_pe_dir = dir.join("bad-pe");
+        fs::create_dir_all(&bad_pe_dir).unwrap();
+        fs::write(bad_pe_dir.join("swkotor.exe"), b"not a valid PE").unwrap();
+        state.open_game_dir(&bad_pe_dir.to_string_lossy());
+        assert!(state.install_status().is_none());
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "No Game Selected".into(), tone: Tone::Warn }
+        );
+        assert_eq!(state.tab_badge(Tab::Widescreen), Badge { text: "—".into(), tone: Tone::Muted });
+        let qa_bad = state.quick_actions();
+        assert!(!qa_bad.can_apply_suite);
+        assert!(!qa_bad.can_undo);
+        assert!(matches!(qa_bad.summary, QuickInstallSummary::Unavailable(ref msg) if msg.contains("PE")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_suite_composes_widescreen_optional_pazaak_and_stability_opt_ins_and_full_undo_preserves_ini() {
+        let dir = temp_dir("apply-suite-and-undo");
+        let game = make_game_dir(&dir.join("game"));
+        let stock_exe = fs::read(game.join("swkotor.exe")).unwrap();
+        let prefs_dir = dir.join("prefs");
+        fs::create_dir_all(&prefs_dir).unwrap();
+        // Seed play-with.txt with valid, duplicate, non-stability, and unknown slugs.
+        fs::write(
+            prefs_dir.join("play-with.txt"),
+            "large-address-aware\nunknown-slug\nresolution-gate\nlarge-address-aware\n",
+        )
+        .unwrap();
+
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::in_dir(&prefs_dir),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert!(state.quick_actions().include_pazaak_in_suite);
+        state.selected = (2560, 1440);
+        state.refresh = 60;
+        state.fullscreen = true;
+
+        // Warm HUD Template cache, then remove chitin.key after Apply Suite to verify Full Undo
+        // preserves the cached HUD Template via refresh_status.
+        assert!(state.active_hud_preview().unwrap().result.is_ok());
+
+        // Apply Suite: Widescreen (3) + Pazaak (2) + LargeAddressAware (1) = 6 patches + 2560x1440 HUD + INI.
+        state.apply_suite();
+        let st = state.install_status().expect("valid install after Apply Suite");
+        assert_eq!(st.exe.applied_count(PatchId::WIDESCREEN), 3);
+        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), 2);
+        assert_eq!(st.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(st.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        assert_eq!(st.exe.state(PatchId::MoviesKeepScreen), PatchState::Stock);
+        assert_eq!(st.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
+        assert_eq!(st.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
+        assert!(!state.activity_notes().is_empty());
+        assert!(state.activity_notes().iter().all(|n| n.ok));
+        assert!(fs::read_to_string(prefs_dir.join("history.txt")).unwrap().contains("Made-to-fit HUD files"));
+
+        // Player edits audio volume in swkotor.ini during gameplay (ADR-0001 preservation check).
+        let ini_path = game.join("swkotor.ini");
+        let edited_ini = fs::read_to_string(&ini_path).unwrap().replace("Music Volume=77", "Music Volume=42");
+        fs::write(&ini_path, edited_ini).unwrap();
+        fs::remove_file(game.join("chitin.key")).unwrap();
+
+        // Full Undo restores exact stock exe & removes Override HUD while preserving swkotor.ini & HUD cache.
+        state.full_undo();
+        assert_eq!(fs::read(game.join("swkotor.exe")).unwrap(), stock_exe);
+        assert!(!game.join("Override/mipc28x6.gui").exists());
+        assert!(fs::read_to_string(&ini_path).unwrap().contains("Music Volume=42"));
+        let after_undo = state.install_status().unwrap();
+        assert_eq!(after_undo.exe.total_applied(), 0);
+        assert_eq!(after_undo.hud_status, OverrideHudStatus::None);
+        assert!(after_undo.exe_backup.is_some());
+        assert!(after_undo.ini.has_backup());
+        assert!(state.activity_notes().iter().all(|n| n.ok));
+        state.selected = (1920, 1080);
+        assert!(
+            state.active_hud_preview().unwrap().result.is_ok(),
+            "Full Undo refresh_status must preserve cached HUD Template"
+        );
+
+        state.dismiss_notes();
+        assert!(state.activity_notes().is_empty());
+
+        // Disabling include_pazaak_in_suite excludes Pazaak from Apply Suite while keeping Widescreen + Stability opt-ins.
+        hud::tests::write_synthetic_gui_archives(&game);
+        state.set_include_pazaak_in_suite(false);
+        assert!(!state.quick_actions().include_pazaak_in_suite);
+        state.selected = (1024, 768); // Built-in HUD size
+        state.apply_suite();
+        let after_no_pazaak = state.install_status().unwrap();
+        assert_eq!(after_no_pazaak.exe.applied_count(PatchId::WIDESCREEN), 3);
+        assert_eq!(after_no_pazaak.exe.applied_count(PatchId::PAZAAK), 0);
+        assert_eq!(after_no_pazaak.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_no_pazaak.hud_status, OverrideHudStatus::None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toggle_single_patch_handles_hud_routing_sync_other_patches_and_unopened_errors() {
+        let dir = temp_dir("single-patch-toggle");
+
+        // Unopened install surfaces glossary-aligned error notes on workflow commands.
+        let mut empty = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        empty.toggle_single_patch(PatchId::LargeAddressAware, true);
+        assert_eq!(
+            empty.activity_notes(),
+            &[Note { ok: false, text: "Select a valid Game Installation first.".into() }]
+        );
+        empty.apply_suite();
+        assert_eq!(
+            empty.activity_notes(),
+            &[Note { ok: false, text: "Select a valid Game Installation first.".into() }]
+        );
+        empty.full_undo();
+        assert_eq!(
+            empty.activity_notes(),
+            &[Note { ok: false, text: "Select a valid Game Installation first.".into() }]
+        );
+
+        // Valid install: toggling hud-routing on synchronizes Override HUD without editing swkotor.ini.
+        let game = make_game_dir(&dir.join("game"));
+        let ini_before = fs::read(game.join("swkotor.ini")).unwrap();
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        state.selected = (2560, 1440);
+        state.toggle_single_patch(PatchId::HudRouting, true);
+        let st = state.install_status().unwrap();
+        assert_eq!(st.exe.state(PatchId::HudRouting), PatchState::Applied);
+        assert_eq!(st.exe.state(PatchId::ResolutionGate), PatchState::Stock);
+        assert_eq!(st.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
+        assert_eq!(fs::read(game.join("swkotor.ini")).unwrap(), ini_before);
+        assert!(state.activity_notes().iter().all(|n| n.ok));
+
+        // Toggling hud-routing off restores only hud-routing and removes suite Override HUD.
+        state.toggle_single_patch(PatchId::HudRouting, false);
+        let st = state.install_status().unwrap();
+        assert_eq!(st.exe.state(PatchId::HudRouting), PatchState::Stock);
+        assert_eq!(st.hud_status, OverrideHudStatus::None);
+        assert!(!game.join("Override/mipc28x6.gui").exists());
+
+        // Toggling a non-HUD patch affects only that patch.
+        state.toggle_single_patch(PatchId::LargeAddressAware, true);
+        assert_eq!(
+            state.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+            PatchState::Applied
+        );
+        assert_eq!(state.install_status().unwrap().exe.total_applied(), 1);
+        state.toggle_single_patch(PatchId::LargeAddressAware, false);
+        assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,11 +1,11 @@
 //! Dedicated Pazaak Mini-Game Fixes view.
 
+use crate::desktop::DesktopState;
 use crate::patch::{PatchId, PatchState};
 use crate::ui::theme;
-use crate::ui::SuiteApp;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 
-pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
+pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     // --- Card 1: Overview & Pazaak Patches ---
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -18,7 +18,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(Ok(r)) = &app.report {
+                if let Some(r) = state.exe_report() {
                     let count = r.applied_count(PatchId::PAZAAK);
                     let col = if count == PatchId::PAZAAK.len() { theme::OK } else { theme::MUTED };
                     theme::pill(ui, &format!("{count}/{} Applied", PatchId::PAZAAK.len()), col);
@@ -29,7 +29,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         let mut pending_toggle: Option<(PatchId, bool)> = None;
         let mut has_legacy_reseed = false;
 
-        if let Some(Ok(r)) = &app.report {
+        if let Some(r) = state.exe_report() {
             has_legacy_reseed = r.state(PatchId::PazaakReseedShuffle) == PatchState::Legacy;
             if has_legacy_reseed {
                 theme::sub_card().show(ui, |ui| {
@@ -83,11 +83,11 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         }
 
         if let Some((id, on)) = pending_toggle {
-            app.toggle_single_patch(id, on);
+            state.toggle_single_patch(id, on);
         }
 
         ui.add_space(10.0);
-        let can_pazaak = matches!(&app.report, Some(Ok(r)) if r.all_pazaak_recognised());
+        let can_pazaak = state.exe_report().is_some_and(|r| r.all_pazaak_recognised());
         ui.horizontal(|ui| {
             let apply_label = if has_legacy_reseed {
                 "Upgrade & Apply Pazaak Fixes"
@@ -95,10 +95,10 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 "Apply All Pazaak Fixes"
             };
             if ui.add_enabled(can_pazaak, theme::primary_button(apply_label, 210.0)).clicked() {
-                app.apply_pazaak_all(true);
+                state.apply_pazaak_all(true);
             }
             if ui.add_enabled(can_pazaak, theme::secondary_button("Restore Pazaak Only", 175.0)).clicked() {
-                app.apply_pazaak_all(false);
+                state.apply_pazaak_all(false);
             }
         });
     });

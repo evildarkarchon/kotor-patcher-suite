@@ -14,7 +14,6 @@ const LAST_GAME_DIR_FILE: &str = "last-game-dir.txt";
 const PLAY_WITH_FILE: &str = "play-with.txt";
 const HISTORY_FILE: &str = "history.txt";
 
-#[allow(dead_code)] // Consumed by DesktopState in #21
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PrefsStore {
     Directory {
@@ -27,13 +26,11 @@ enum PrefsStore {
 
 /// Scoped per-user desktop settings store (`last-game-dir.txt`, `play-with.txt`, and
 /// **Patch History**) backed by a real config folder, a test directory, or an ephemeral no-op.
-#[allow(dead_code)] // Consumed by DesktopState in #21
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserPrefs {
     store: PrefsStore,
 }
 
-#[allow(dead_code)] // Consumed by DesktopState in #21
 impl UserPrefs {
     /// Opens the per-user settings store in the platform config directory
     /// (`kotor-patcher-suite/` with optional legacy `kotor-widescreen/` lookup support).
@@ -46,12 +43,14 @@ impl UserPrefs {
     }
 
     /// Opens a settings store rooted at an explicit directory (e.g. a temporary test folder).
+    #[allow(dead_code)] // Consumed by tests and injected callers
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         Self { store: PrefsStore::Directory { dir: dir.into(), legacy_dir: None } }
     }
 
     /// Attaches a legacy settings directory (e.g. `kotor-widescreen/`) for **Patch History**
     /// fallback merging. No-op for ephemeral or unavailable stores.
+    #[allow(dead_code)] // Consumed by tests and injected callers
     pub fn with_legacy_dir(mut self, legacy_dir: impl Into<PathBuf>) -> Self {
         if let PrefsStore::Directory { legacy_dir: slot, .. } = &mut self.store {
             *slot = Some(legacy_dir.into());
@@ -112,6 +111,7 @@ impl UserPrefs {
     /// Persists canonical, deduplicated Stability **Patch** slugs for **Apply Suite** to
     /// `play-with.txt`. Returns `Ok(())` as a no-op in ephemeral mode, and `Err` when the settings
     /// folder is unavailable or unwritable.
+    #[allow(dead_code)] // Consumed by DesktopState::set_stability_in_suite in #23
     pub fn save_suite_stability_patches(&self, patches: &[PatchId]) -> Result<(), String> {
         let root = match &self.store {
             PrefsStore::Ephemeral => return Ok(()),
@@ -182,26 +182,7 @@ fn write_app_file(name: &str, content: &str) -> Result<(), String> {
     fs::write(&f, content).map_err(|e| format!("Couldn't save {name}: {e}"))
 }
 
-pub fn load_last_game_dir() -> Option<String> {
-    let p = path_in_app("last-game-dir.txt")?;
-    let s = fs::read_to_string(p).ok()?;
-    let trimmed = s.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-pub fn save_last_game_dir(dir: &str) {
-    if !dir.trim().is_empty() {
-        let _ = write_app_file("last-game-dir.txt", dir.trim());
-    }
-}
-
-pub fn load_play_with() -> Vec<String> {
-    path_in_app("play-with.txt")
-        .and_then(|f| fs::read_to_string(f).ok())
-        .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
-        .unwrap_or_default()
-}
-
+// Kept until #23 migrates the Stability view onto DesktopState::set_stability_in_suite.
 pub fn save_play_with(slugs: &[String]) -> Result<(), String> {
     write_app_file("play-with.txt", &slugs.join("\n"))
 }

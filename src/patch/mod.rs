@@ -586,6 +586,18 @@ pub(crate) mod tests {
         path
     }
 
+    /// Writes a synthetic PE32 `swkotor.exe` containing standalone `pazaak_patcher.py`'s legacy
+    /// `reseed-shuffle` cave at `0x73CF00` (with a valid PE checksum).
+    pub(crate) fn write_legacy_pazaak_reseed_exe(dir: &Path) -> PathBuf {
+        let mut bytes = synthetic_stock_pe();
+        plant_legacy_python_reseed(&mut bytes);
+        let mut pe = PeImage::parse(bytes).unwrap();
+        pe.update_checksum();
+        let path = dir.join("swkotor.exe");
+        fs::write(&path, &pe.data).unwrap();
+        path
+    }
+
     /// Overwrites the first site of `id` in `exe` with `0x90` NOPs via PE section translation so
     /// `GameInstall` integration tests can induce a `Conflict` without coupling to raw site offsets.
     pub(crate) fn corrupt_patch_site(exe: &Path, id: PatchId) {

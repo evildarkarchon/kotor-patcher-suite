@@ -1,14 +1,14 @@
 //! Widescreen & Edge-Anchored HUD view.
 
+use crate::desktop::{DesktopState, PreviewMode};
 use crate::display::{self, Mode};
 use crate::hud::{self, ControlKind, OverrideHudStatus, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
-use crate::ui::{PreviewMode, SuiteApp};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use std::borrow::Cow;
 
-pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
+pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     // --- Card 1: Display Configuration ---
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -21,7 +21,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some((dw, dh, dhz)) = app.desktop {
+                if let Some((dw, dh, dhz)) = state.desktop() {
                     theme::pill(ui, &format!("Desktop: {dw}×{dh} @ {dhz} Hz"), theme::CYAN);
                 }
             });
@@ -29,14 +29,14 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
 
         // Filter bar + refresh / fullscreen controls
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut app.only_wide, true, "Widescreen (16:9 / 16:10 / Ultrawide)");
-            ui.selectable_value(&mut app.only_wide, false, "All Monitor Modes");
+            ui.selectable_value(&mut state.only_wide, true, "Widescreen (16:9 / 16:10 / Ultrawide)");
+            ui.selectable_value(&mut state.only_wide, false, "All Monitor Modes");
             ui.separator();
 
             ui.label(RichText::new("Refresh:").color(theme::MUTED));
-            let rates = app.mode(app.selected).map(|m| m.refresh_rates.clone()).unwrap_or_else(|| vec![60]);
+            let rates = state.mode(state.selected).map(|m| m.refresh_rates.clone()).unwrap_or_else(|| vec![60]);
             egui::ComboBox::from_id_salt("ws_hz")
-                .selected_text(format!("{} Hz", app.refresh))
+                .selected_text(format!("{} Hz", state.refresh))
                 .width(120.0)
                 .show_ui(ui, |ui| {
                     for r in rates {
@@ -47,18 +47,18 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         } else {
                             format!("{r} Hz")
                         };
-                        ui.selectable_value(&mut app.refresh, r, label);
+                        ui.selectable_value(&mut state.refresh, r, label);
                     }
                 });
 
             ui.separator();
-            ui.radio_value(&mut app.fullscreen, true, "Full screen");
-            let windowed_ok = app.windowed_ok();
+            ui.radio_value(&mut state.fullscreen, true, "Full screen");
+            let windowed_ok = state.windowed_ok();
             if !windowed_ok {
-                app.fullscreen = true;
+                state.fullscreen = true;
             }
             ui.add_enabled_ui(windowed_ok, |ui| {
-                ui.radio_value(&mut app.fullscreen, false, "Windowed");
+                ui.radio_value(&mut state.fullscreen, false, "Windowed");
             })
             .response
             .on_disabled_hover_text("KotOR only honors windowed mode when the desktop is strictly larger than the chosen resolution in both dimensions.");
@@ -67,10 +67,10 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
 
         // Filtered resolution chip grid inside a neat bounded scroll box
-        let modes: Vec<Mode> = app
-            .modes
+        let modes: Vec<Mode> = state
+            .modes()
             .iter()
-            .filter(|m| !app.only_wide || m.is_widescreen())
+            .filter(|m| !state.only_wide || m.is_widescreen())
             .cloned()
             .collect();
 
@@ -80,8 +80,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 ui.horizontal_wrapped(|ui| {
                     for m in &modes {
                         let size = (m.width, m.height);
-                        let is_selected = app.selected == size;
-                        let is_desktop = app.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
+                        let is_selected = state.selected == size;
+                        let is_desktop = state.desktop().is_some_and(|(dw, dh, _)| (dw, dh) == size);
                         let is_native = hud::has_builtin_hud(m.width, m.height);
 
                         let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
@@ -123,8 +123,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                             "Custom resolution (installs an edge-anchored Override HUD)"
                         };
                         if ui.add(btn).on_hover_text(tip).clicked() {
-                            app.selected = size;
-                            app.fix_refresh();
+                            state.selected = size;
+                            state.fix_refresh();
                         }
                     }
                 });
@@ -132,19 +132,19 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         });
 
         ui.add_space(4.0);
-        if app.refresh > display::SAFE_HZ {
+        if state.refresh > display::SAFE_HZ {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
                         "▲ {} Hz runs KotOR at {} FPS; high refresh rates can cause OpenGL driver crashes.",
-                        app.refresh, app.refresh
+                        state.refresh, state.refresh
                     ))
                     .size(12.0)
                     .color(theme::WARN),
                 );
                 if ui.small_button("Switch to 60 Hz").clicked() {
-                    app.refresh = display::SAFE_HZ;
-                    app.fix_refresh();
+                    state.refresh = display::SAFE_HZ;
+                    state.fix_refresh();
                 }
             });
         } else {
@@ -164,8 +164,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Interactive HUD Layout Preview").size(15.5).strong().color(theme::GOLD));
             ui.add_space(10.0);
-            ui.selectable_value(&mut app.preview, PreviewMode::Before, "Original Game");
-            ui.selectable_value(&mut app.preview, PreviewMode::After, "With Suite HUD");
+            ui.selectable_value(&mut state.preview, PreviewMode::Before, "Original Game");
+            ui.selectable_value(&mut state.preview, PreviewMode::After, "With Suite HUD");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 theme::pill(ui, "640×480 Menus", theme::MUTED);
@@ -174,7 +174,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             });
         });
         ui.add_space(4.0);
-        draw_hud_preview(app, ui, Vec2::new(ui.available_width(), 248.0));
+        draw_hud_preview(state, ui, Vec2::new(ui.available_width(), 248.0));
     });
 
     ui.add_space(10.0);
@@ -185,7 +185,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Widescreen & HUD Binary Patches").size(15.0).strong().color(theme::GOLD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                match &app.hud_status {
+                match state.hud_status() {
                     OverrideHudStatus::None => {
                         theme::pill(ui, "Override HUD: none", theme::MUTED)
                             .interact(egui::Sense::hover())
@@ -220,7 +220,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 }
             });
         });
-        if let OverrideHudStatus::ForeignConflict { files, has_suite_files } = &app.hud_status {
+        if let OverrideHudStatus::ForeignConflict { files, has_suite_files } = state.hud_status() {
             ui.add_space(4.0);
             let detail = if *has_suite_files {
                 "Built-in HUD sizes and Undo Everything stay safe — foreign files are never overwritten or deleted."
@@ -239,7 +239,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
 
         let mut pending_toggle: Option<(PatchId, bool)> = None;
-        if let Some(Ok(r)) = &app.report {
+        if let Some(r) = state.exe_report() {
             ui.columns(3, |cols| {
                 for (i, &id) in PatchId::WIDESCREEN.iter().enumerate() {
                     let meta = id.meta();
@@ -270,33 +270,33 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             ui.label(RichText::new("Select a valid KotOR folder above to inspect and toggle widescreen patches.").color(theme::MUTED));
         }
         if let Some((id, on)) = pending_toggle {
-            app.toggle_single_patch(id, on);
+            state.toggle_single_patch(id, on);
         }
 
         ui.add_space(10.0);
-        let can_apply = matches!(&app.report, Some(Ok(r)) if r.all_widescreen_recognised());
-        let (w, h) = app.selected;
+        let can_apply = state.exe_report().is_some_and(|r| r.all_widescreen_recognised());
+        let (w, h) = state.selected;
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(can_apply, theme::primary_button(&format!("Apply Widescreen ({w}×{h})"), 220.0))
                 .on_hover_text("Patches swkotor.exe widescreen sites, installs an Override HUD for custom sizes (or removes it for Built-in HUD sizes), and updates swkotor.ini.")
                 .clicked()
             {
-                app.apply_widescreen_workflow(false);
+                state.apply_widescreen();
             }
             if ui
                 .add_enabled(can_apply, theme::secondary_button("Restore Widescreen Only", 180.0))
                 .clicked()
             {
-                app.restore_widescreen_only();
+                state.restore_widescreen_only();
             }
         });
     });
 }
 
-fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
-    let selected = app.selected;
-    let active = app.active_hud_preview();
+fn draw_hud_preview(state: &mut DesktopState, ui: &mut egui::Ui, max: Vec2) {
+    let selected = state.selected;
+    let active = state.active_hud_preview();
 
     let shown = match active.map(|a| &a.result) {
         Some(Ok(hud_preview)) => hud_preview.canvas,

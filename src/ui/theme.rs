@@ -170,3 +170,15 @@ pub fn state_color(state: crate::patch::PatchState) -> Color32 {
         crate::patch::PatchState::Conflict => DANGER,
     }
 }
+
+/// Semantic palette color for a headless [`crate::desktop::Tone`].
+pub fn tone_color(tone: crate::desktop::Tone) -> Color32 {
+    match tone {
+        crate::desktop::Tone::Ok => OK,
+        crate::desktop::Tone::Cyan => CYAN,
+        crate::desktop::Tone::Gold => GOLD,
+        crate::desktop::Tone::Warn => WARN,
+        crate::desktop::Tone::Danger => DANGER,
+        crate::desktop::Tone::Muted => MUTED,
+    }
+}
