@@ -13,10 +13,8 @@ mod ini;
 mod install;
 mod nvidia;
 mod patch;
-mod pe;
 mod prefs;
 mod ui;
-mod x86;
 
 use crate::install::{ApplyRequest, GameInstall, HudOutcome};
 use std::path::PathBuf;
