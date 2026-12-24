@@ -1,11 +1,11 @@
 //! Per-user persistent state in `%APPDATA%\kotor-patcher-suite\`:
-//! - `last-game-dir.txt`: remembered game installation folder
+//! - `last-game-dir.txt`: remembered **Game Installation** path
 //! - `play-with.txt`: optional/experimental patch slugs included in Apply Suite
-//! - `history.txt`: timestamped history of active patches for crash correlation
+//! - `history.txt`: canonical UTC **Patch History** for **Crash Report** correlation
 //! - `nvidia-undo.txt`: pre-change NVIDIA driver settings
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 fn app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
@@ -57,83 +57,308 @@ pub fn save_play_with(slugs: &[String]) -> Result<(), String> {
     write_app_file("play-with.txt", &slugs.join("\n"))
 }
 
-pub fn default_history_path() -> Option<PathBuf> {
-    path_in_app("history.txt")
+/// Second-precision calendar date and time (timezone-agnostic value type).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
 }
 
-pub fn record_state_to(path: &Path, summary: &str) -> Result<(), String> {
-    let old = fs::read_to_string(path).unwrap_or_default();
-    if old.lines().last().and_then(|l| l.split_once('\t')).map(|(_, s)| s) == Some(summary) {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let line = format!("{}\t{}\n", local_now(), summary);
-    use std::io::Write;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut h| h.write_all(line.as_bytes()))
-        .map_err(|e| e.to_string())
-}
-
-pub fn state_at(when: &str) -> Option<String> {
-    let t = fs::read_to_string(path_in_app("history.txt")?)
-        .or_else(|_| {
-            legacy_dir()
-                .map(|d| d.join("history.txt"))
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, ""))
-                .and_then(fs::read_to_string)
+impl DateTime {
+    /// Returns the current system UTC timestamp at second precision on all platforms.
+    pub fn now_utc() -> Self {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self::from_unix_secs(secs).unwrap_or(Self {
+            year: 1970,
+            month: 1,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
         })
-        .ok()?;
-    t.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(stamp, _)| *stamp <= when)
-        .last()
-        .map(|(_, s)| s.to_string())
+    }
+
+    /// Converts Unix epoch seconds (UTC) into calendar date and time.
+    pub fn from_unix_secs(secs: i64) -> Option<Self> {
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        let z = days.checked_add(719_468)?;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        if !(0..=9999).contains(&y) {
+            return None;
+        }
+        Some(Self {
+            year: y as u16,
+            month: m as u8,
+            day: d as u8,
+            hour: (rem / 3600) as u8,
+            minute: ((rem % 3600) / 60) as u8,
+            second: (rem % 60) as u8,
+        })
+    }
+
+    /// Converts a valid calendar date and time into Unix epoch seconds.
+    pub fn to_unix_secs(self) -> Option<i64> {
+        if !(1..=12).contains(&self.month)
+            || self.day == 0
+            || self.day > days_in_month(self.year, self.month)
+            || self.hour >= 24
+            || self.minute >= 60
+            || self.second >= 60
+        {
+            return None;
+        }
+        let y = i64::from(self.year) - i64::from(self.month <= 2);
+        let era = y.div_euclid(400);
+        let yoe = y - era * 400;
+        let mp = if self.month > 2 { i64::from(self.month) - 3 } else { i64::from(self.month) + 9 };
+        let doy = (153 * mp + 2) / 5 + i64::from(self.day) - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146_097 + doe - 719_468;
+        let time = i64::from(self.hour) * 3600 + i64::from(self.minute) * 60 + i64::from(self.second);
+        days.checked_mul(86_400)?.checked_add(time)
+    }
+
+    /// Shifts this timestamp by `minutes` (positive or negative).
+    #[cfg(test)]
+    pub fn add_minutes(self, minutes: i32) -> Option<Self> {
+        let secs = self.to_unix_secs()?.checked_add(i64::from(minutes) * 60)?;
+        Self::from_unix_secs(secs)
+    }
+
+    /// Parses canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ` or with fractional seconds `...[.fff]Z`).
+    pub fn parse_utc(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let body = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+        let base = match body.split_once('.') {
+            Some((prefix, frac)) => {
+                if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                prefix
+            }
+            None => body,
+        };
+        parse_ymd_hms(base, b'T')
+    }
+
+    /// Parses an untagged legacy local timestamp (`YYYY-MM-DD HH:MM:SS`).
+    pub fn parse_legacy_local(raw: &str) -> Option<Self> {
+        parse_ymd_hms(raw.trim(), b' ')
+    }
+
+    /// Formats as canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+    pub fn format_utc(self) -> String {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    /// Formats as local wall-clock time (`YYYY-MM-DD HH:MM:SS`), matching Windows Event Viewer.
+    pub fn format_local(self) -> String {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            self.year, self.month, self.day, self.hour, self.minute, self.second
+        )
+    }
+
+    /// Formats as explicitly labeled UTC (`YYYY-MM-DD HH:MM:SS UTC`) when local timezone
+    /// conversion is unavailable.
+    pub fn format_utc_display(self) -> String {
+        format!("{} UTC", self.format_local())
+    }
 }
 
-#[cfg(windows)]
-fn local_now() -> String {
-    use windows_sys::Win32::Foundation::SYSTEMTIME;
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    let t: SYSTEMTIME = unsafe {
-        let mut t = std::mem::zeroed();
-        GetLocalTime(&mut t);
-        t
+fn days_in_month(year: u16, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_ymd_hms(s: &str, sep: u8) -> Option<DateTime> {
+    let b = s.as_bytes();
+    if b.len() != 19 || b[4] != b'-' || b[7] != b'-' || b[10] != sep || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let dt = DateTime {
+        year: parse_ascii_u16(&s[0..4])?,
+        month: parse_ascii_u8(&s[5..7])?,
+        day: parse_ascii_u8(&s[8..10])?,
+        hour: parse_ascii_u8(&s[11..13])?,
+        minute: parse_ascii_u8(&s[14..16])?,
+        second: parse_ascii_u8(&s[17..19])?,
     };
-    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+    dt.to_unix_secs()?;
+    Some(dt)
 }
 
-#[cfg(not(windows))]
-fn local_now() -> String {
-    utc_now()
+fn parse_ascii_u16(s: &str) -> Option<u16> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn utc_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    format_utc(secs)
+fn parse_ascii_u8(s: &str) -> Option<u8> {
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
-fn format_utc(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
+/// A parsed **Patch History** entry normalized to UTC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistoryEntry {
+    utc: DateTime,
+    summary: String,
+}
+
+/// Chronologically sorted UTC **Patch History** loaded into memory for **Crash Report** correlation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadedPatchHistory {
+    entries: Vec<HistoryEntry>,
+}
+
+impl LoadedPatchHistory {
+    /// Returns the active **Patch** and **Override HUD** summary at or immediately before `utc`.
+    pub fn state_at(&self, utc: DateTime) -> Option<&str> {
+        let idx = self.entries.partition_point(|e| e.utc <= utc);
+        if idx == 0 {
+            None
+        } else {
+            Some(self.entries[idx - 1].summary.as_str())
+        }
+    }
+}
+
+/// Persistent **Patch History** store shared by **Game Installation** writes and **Crash Report** lookups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PatchHistory {
+    primary: PathBuf,
+    legacy: Option<PathBuf>,
+}
+
+impl From<PathBuf> for PatchHistory {
+    fn from(path: PathBuf) -> Self {
+        Self::at(path)
+    }
+}
+
+impl PatchHistory {
+    /// Opens the per-user **Patch History** store (`kotor-patcher-suite/history.txt` with
+    /// legacy `kotor-widescreen/history.txt` lookup support).
+    pub fn default_user() -> Option<Self> {
+        let mut store = Self::at(path_in_app("history.txt")?);
+        if let Some(legacy) = legacy_dir().map(|d| d.join("history.txt")) {
+            store = store.with_legacy(legacy);
+        }
+        Some(store)
+    }
+
+    /// Opens a **Patch History** store backed by an explicit file path (e.g. for tests).
+    pub fn at(primary: impl Into<PathBuf>) -> Self {
+        Self { primary: primary.into(), legacy: None }
+    }
+
+    /// Attaches a legacy **Patch History** file (e.g. `kotor-widescreen/history.txt`) to merge
+    /// chronologically on read.
+    pub fn with_legacy(mut self, legacy: impl Into<PathBuf>) -> Self {
+        self.legacy = Some(legacy.into());
+        self
+    }
+
+    /// Records `summary` at the current UTC time if it differs from the most recent entry.
+    pub fn record(&self, summary: &str) -> Result<(), String> {
+        self.record_at(DateTime::now_utc(), summary)
+    }
+
+    /// Records `summary` at the specified UTC timestamp if it differs from the most recent entry.
+    pub fn record_at(&self, utc: DateTime, summary: &str) -> Result<(), String> {
+        let old = fs::read_to_string(&self.primary).unwrap_or_default();
+        let last_summary = old
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .and_then(|l| l.split_once('\t'))
+            .map(|(_, s)| s);
+        if last_summary == Some(summary) {
+            return Ok(());
+        }
+        if let Some(dir) = self.primary.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let prefix = if !old.is_empty() && !old.ends_with('\n') { "\n" } else { "" };
+        let line = format!("{prefix}{}\t{summary}\n", utc.format_utc());
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.primary)
+            .and_then(|mut h| h.write_all(line.as_bytes()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Loads and chronologically sorts all parseable **Patch History** entries in UTC.
+    ///
+    /// Legacy entries are loaded before primary entries and sorted stably so timestamp ties
+    /// resolve in favor of the primary store (and later lines within a file).
+    pub fn load(&self, mut local_to_utc: impl FnMut(DateTime) -> Option<DateTime>) -> LoadedPatchHistory {
+        let mut entries = Vec::new();
+        if let Some(legacy) = &self.legacy {
+            if legacy != &self.primary {
+                if let Ok(text) = fs::read_to_string(legacy) {
+                    parse_history_lines(&text, &mut local_to_utc, &mut entries);
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(&self.primary) {
+            parse_history_lines(&text, &mut local_to_utc, &mut entries);
+        }
+        entries.sort_by_key(|e| e.utc);
+        LoadedPatchHistory { entries }
+    }
+}
+
+fn parse_history_lines(
+    text: &str,
+    local_to_utc: &mut impl FnMut(DateTime) -> Option<DateTime>,
+    out: &mut Vec<HistoryEntry>,
+) {
+    for line in text.lines() {
+        let Some((raw_stamp, summary)) = line.split_once('\t') else {
+            continue;
+        };
+        let stamp = raw_stamp.trim();
+        let utc = if stamp.ends_with('Z') || stamp.ends_with('z') {
+            DateTime::parse_utc(stamp)
+        } else {
+            DateTime::parse_legacy_local(stamp).and_then(&mut *local_to_utc)
+        };
+        if let Some(utc) = utc {
+            out.push(HistoryEntry { utc, summary: summary.to_string() });
+        }
+    }
 }
 
 fn nvidia_undo_file() -> Option<PathBuf> {
@@ -172,9 +397,185 @@ pub fn clear_nvidia_undo() {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("kotor-prefs-{label}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
-    fn formats_utc() {
-        assert_eq!(super::format_utc(0), "1970-01-01 00:00:00");
-        assert_eq!(super::format_utc(1_795_663_565), "2026-11-26 03:26:05");
+    fn patch_history_records_canonical_utc_and_deduplicates_across_format_transitions() {
+        let dir = temp_dir("record-utc");
+        let path = dir.join("history.txt");
+
+        // Seed with a legacy untagged local-time entry (without trailing newline to test boundary safety).
+        fs::write(&path, "2026-11-25 10:00:00\tPazaak fixes").unwrap();
+
+        let history = PatchHistory::at(&path);
+
+        // Recording the same summary across the legacy -> UTC format transition is deduplicated.
+        let t1 = DateTime::from_unix_secs(1_795_663_565).unwrap();
+        assert_eq!(t1.format_utc(), "2026-11-26T03:26:05Z");
+        assert_eq!(DateTime::from_unix_secs(0).unwrap().format_utc(), "1970-01-01T00:00:00Z");
+
+        history.record_at(t1, "Pazaak fixes").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "2026-11-25 10:00:00\tPazaak fixes");
+
+        // Recording a changed summary appends a canonical UTC entry on a new line.
+        history.record_at(t1, "Widescreen; Pazaak fixes").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "2026-11-25 10:00:00\tPazaak fixes\n2026-11-26T03:26:05Z\tWidescreen; Pazaak fixes\n"
+        );
+
+        // Consecutive duplicate canonical UTC entry is skipped.
+        let t2 = DateTime::from_unix_secs(1_795_663_625).unwrap();
+        history.record_at(t2, "Widescreen; Pazaak fixes").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "2026-11-25 10:00:00\tPazaak fixes\n2026-11-26T03:26:05Z\tWidescreen; Pazaak fixes\n"
+        );
+
+        // Live `record()` writes canonical UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+        history.record("nothing on (original game)").unwrap();
+        let final_text = fs::read_to_string(&path).unwrap();
+        let last_line = final_text.lines().last().unwrap();
+        let (stamp, summary) = last_line.split_once('\t').unwrap();
+        assert_eq!(summary, "nothing on (original game)");
+        assert!(stamp.ends_with('Z'), "expected canonical UTC stamp ending with Z, got {stamp}");
+        assert_eq!(stamp.len(), 20, "expected YYYY-MM-DDTHH:MM:SSZ, got {stamp}");
+        assert_eq!(&stamp[10..11], "T");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_history_correlates_mixed_utc_and_legacy_local_entries_across_timezones() {
+        let dir = temp_dir("mixed-tz");
+        let path = dir.join("history.txt");
+        fs::write(
+            &path,
+            concat!(
+                "2026-11-25 18:00:00\tLegacy state\n",
+                "2026-11-26T00:00:00Z\tUTC state\n",
+                "not-a-valid-line\n",
+                "2026-02-30 12:00:00\tInvalid date ignored\n",
+            ),
+        )
+        .unwrap();
+        let history = PatchHistory::at(&path);
+
+        // UTC-8: local 2026-11-25 18:00:00 == 2026-11-26T02:00:00Z (after UTC state).
+        let pst = history.load(|local| local.add_minutes(480));
+        assert_eq!(pst.state_at(DateTime::parse_utc("2026-11-25T23:59:59Z").unwrap()), None);
+        assert_eq!(
+            pst.state_at(DateTime::parse_utc("2026-11-26T01:00:00Z").unwrap()),
+            Some("UTC state")
+        );
+        assert_eq!(
+            pst.state_at(DateTime::parse_utc("2026-11-26T02:00:00Z").unwrap()),
+            Some("Legacy state")
+        );
+
+        // UTC+9: local 2026-11-25 18:00:00 == 2026-11-25T09:00:00Z (before UTC state).
+        let jst = history.load(|local| local.add_minutes(-540));
+        assert_eq!(jst.state_at(DateTime::parse_utc("2026-11-25T08:59:59Z").unwrap()), None);
+        assert_eq!(
+            jst.state_at(DateTime::parse_utc("2026-11-25T09:00:00Z").unwrap()),
+            Some("Legacy state")
+        );
+        assert_eq!(
+            jst.state_at(DateTime::parse_utc("2026-11-25T23:59:59Z").unwrap()),
+            Some("Legacy state")
+        );
+        assert_eq!(
+            jst.state_at(DateTime::parse_utc("2026-11-26T00:00:00Z").unwrap()),
+            Some("UTC state")
+        );
+
+        // Leap vs non-leap midnight rollover check across UTC+9.
+        let leap_path = dir.join("leap.txt");
+        fs::write(&leap_path, "2024-03-01 01:30:00\tLeap\n2026-03-01 01:30:00\tNon-leap\n").unwrap();
+        let leap_history = PatchHistory::at(&leap_path).load(|local| local.add_minutes(-540));
+        assert_eq!(
+            leap_history.state_at(DateTime::parse_utc("2024-02-29T16:30:00Z").unwrap()),
+            Some("Leap")
+        );
+        assert_eq!(
+            leap_history.state_at(DateTime::parse_utc("2026-02-28T16:30:00Z").unwrap()),
+            Some("Non-leap")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_history_merges_legacy_and_primary_chronologically_with_stable_tie_ordering() {
+        let dir = temp_dir("merge-legacy");
+        let legacy = dir.join("kotor-widescreen-history.txt");
+        let primary = dir.join("kotor-patcher-suite-history.txt");
+
+        // Under UTC-8:
+        //   2026-11-20 10:00:00 local == 2026-11-20T18:00:00Z
+        //   2026-11-22 10:00:00 local == 2026-11-22T18:00:00Z
+        fs::write(
+            &legacy,
+            concat!(
+                "2026-11-20 10:00:00\tLegacy widescreen only\n",
+                "2026-11-22 10:00:00\tLegacy tie entry\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &primary,
+            concat!(
+                "2026-11-21T12:00:00Z\tPrimary earlier entry\n",
+                "2026-11-22T18:00:00Z\tPrimary tie winner\n",
+                "2026-11-25T05:00:00Z\tFirst at same instant\n",
+                "2026-11-25T05:00:00Z\tSecond at same instant\n",
+            ),
+        )
+        .unwrap();
+
+        let utc_minus_8 = |local: DateTime| local.add_minutes(480);
+        let merged = PatchHistory::at(&primary).with_legacy(&legacy).load(utc_minus_8);
+
+        // Pre-upgrade crash still correlates against legacy file even when primary exists.
+        assert_eq!(
+            merged.state_at(DateTime::parse_utc("2026-11-20T19:00:00Z").unwrap()),
+            Some("Legacy widescreen only")
+        );
+        // Chronological interleaving picks primary entry between legacy entries.
+        assert_eq!(
+            merged.state_at(DateTime::parse_utc("2026-11-21T15:00:00Z").unwrap()),
+            Some("Primary earlier entry")
+        );
+        // Timestamp tie between legacy and primary resolves stably in favor of primary.
+        assert_eq!(
+            merged.state_at(DateTime::parse_utc("2026-11-22T18:00:00Z").unwrap()),
+            Some("Primary tie winner")
+        );
+        // Timestamp tie within the same file resolves stably in favor of the later line.
+        assert_eq!(
+            merged.state_at(DateTime::parse_utc("2026-11-25T05:00:00Z").unwrap()),
+            Some("Second at same instant")
+        );
+
+        // Legacy-only lookup (primary does not exist yet) still correlates.
+        let missing_primary = dir.join("missing-primary.txt");
+        let legacy_only = PatchHistory::at(&missing_primary).with_legacy(&legacy).load(utc_minus_8);
+        assert_eq!(
+            legacy_only.state_at(DateTime::parse_utc("2026-11-20T18:00:00Z").unwrap()),
+            Some("Legacy widescreen only")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

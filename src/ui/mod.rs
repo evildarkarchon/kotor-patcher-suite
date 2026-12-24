@@ -92,7 +92,7 @@ pub struct SuiteApp {
     pub(crate) include_pazaak_in_suite: bool,
     pub(crate) nvidia: Option<Result<nvidia::Status, String>>,
     pub(crate) diagnostics: diagnose::DiagnosticsSnapshot,
-    pub(crate) crash_notes: Vec<Note>,
+    pub(crate) crash_reports: Option<Result<Vec<diagnose::CrashReport>, String>>,
     pub(crate) activity_notes: Vec<Note>,
     screenshot: Option<(PathBuf, u64)>,
     frame: u64,
@@ -145,7 +145,7 @@ impl SuiteApp {
             include_pazaak_in_suite: true,
             nvidia: Some(nvidia::read_status()),
             diagnostics: diagnose::DiagnosticsSnapshot::default(),
-            crash_notes: Vec::new(),
+            crash_reports: None,
             activity_notes: Vec::new(),
             screenshot,
             frame: 0,
@@ -217,6 +217,11 @@ impl SuiteApp {
             _ => None,
         };
         self.diagnostics = diagnose::DiagnosticsSnapshot::capture(game.as_ref(), &diagnose::SystemHost);
+    }
+
+    pub(crate) fn inspect_crashes(&mut self) {
+        let history = prefs::PatchHistory::default_user();
+        self.crash_reports = Some(diagnose::inspect_crashes(5, history.as_ref(), &diagnose::SystemHost));
     }
 
     fn pick_default_size(&mut self) {

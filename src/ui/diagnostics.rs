@@ -2,9 +2,8 @@
 
 use crate::diagnose;
 use crate::patch::{self, PatchId};
-use crate::prefs;
 use crate::ui::theme;
-use crate::ui::{Note, SuiteApp};
+use crate::ui::SuiteApp;
 use eframe::egui::{self, RichText};
 
 pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
@@ -157,55 +156,34 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         app.test_install_write_access();
                     }
                     if ui.button("Inspect Last Windows Crashes").clicked() {
-                        app.crash_notes = query_crashes();
+                        app.inspect_crashes();
                     }
                 });
 
-                if !app.crash_notes.is_empty() {
+                if let Some(result) = &app.crash_reports {
                     ui.add_space(6.0);
                     theme::sub_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for n in &app.crash_notes {
-                            theme::status_line(ui, n.ok, &n.text);
+                        match result {
+                            Ok(reports) if reports.is_empty() => {
+                                theme::status_line(
+                                    ui,
+                                    true,
+                                    "No Application Event Log crashes recorded for swkotor.exe.",
+                                );
+                            }
+                            Ok(reports) => {
+                                for report in reports {
+                                    theme::status_line(ui, report.is_external_fault(), &report.display_line());
+                                }
+                            }
+                            Err(err) => {
+                                theme::status_line(ui, false, err);
+                            }
                         }
                     });
                 }
             });
         });
     });
-}
-
-fn query_crashes() -> Vec<Note> {
-    match diagnose::last_game_crashes(5) {
-        Ok(list) if list.is_empty() => vec![Note {
-            ok: true,
-            text: "No Application Event Log crashes recorded for swkotor.exe.".into(),
-        }],
-        Ok(list) => {
-            let all = list.clone();
-            list.into_iter()
-                .map(|(when, module, offset)| {
-                    let same = all.iter().filter(|(w, m, o)| *w != when && *m == module && *o == offset).count();
-                    let in_game = module.eq_ignore_ascii_case("swkotor.exe");
-                    let whose = if in_game {
-                        "inside swkotor.exe".to_string()
-                    } else if module.to_ascii_lowercase().starts_with("nvogl") {
-                        format!("inside {module} (NVIDIA OpenGL driver)")
-                    } else {
-                        format!("inside {module}")
-                    };
-                    let mut text = format!("{when}: fault {whose} @ {offset}.");
-                    if same > 0 {
-                        text.push_str(&format!(" Matches {same} other crash(es)."));
-                    }
-                    match prefs::state_at(&when) {
-                        Some(st) => text.push_str(&format!(" Active at time: {st}.")),
-                        None => text.push_str(" (Prior to suite history.)"),
-                    }
-                    Note { ok: !in_game, text }
-                })
-                .collect()
-        }
-        Err(e) => vec![Note { ok: false, text: e }],
-    }
 }
