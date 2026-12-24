@@ -23,3 +23,11 @@ _Avoid_: state log, audit trail, prefs history
 **Full Undo**:
 Restoring every suite-applied **Patch** back to stock bytes and removing any suite-owned **Override HUD** from a **Game Installation**, while leaving the player's `swkotor.ini` edits intact unless explicitly restored from backup.
 _Avoid_: reset, wipe, revert all
+
+**Crash Report**:
+A Windows Application Event Log crash for `swkotor.exe` correlated with **Patch History** to identify the faulting module, repeated fault occurrences, and active **Patch**es and **Override HUD** at crash time.
+_Avoid_: crash note, crash event, crash log entry
+
+**Interfering Overlay**:
+A running overlay, screen-capture, or recording process known to steal focus from full-screen KotOR or intercept DirectInput keys.
+_Avoid_: suspect, overlay app, capture hook
