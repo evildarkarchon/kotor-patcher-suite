@@ -47,3 +47,11 @@ _Avoid_: crash note, crash event, crash log entry
 **Interfering Overlay**:
 A running overlay, screen-capture, or recording process known to steal focus from full-screen KotOR or intercept DirectInput keys.
 _Avoid_: suspect, overlay app, capture hook
+
+**NVIDIA Driver Profile**:
+The machine-wide NVAPI per-application profile for `swkotor.exe` that controls KotOR's OpenGL driver settings (`Threaded optimization` and `Vulkan/OpenGL present method`), independent of any single **Game Installation**.
+_Avoid_: driver profile, GPU profile, NVAPI profile
+
+**Driver Undo Snapshot**:
+The one-time record of a user's pre-change **NVIDIA Driver Profile** settings saved before applying safe values, used to restore prior settings and cleared once restored (distinct from a **Stock Backup**, since prior values may already be customized).
+_Avoid_: nvidia undo, undo file, previous settings
