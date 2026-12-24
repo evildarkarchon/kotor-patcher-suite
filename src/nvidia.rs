@@ -168,8 +168,10 @@ impl NvidiaProfile<NvapiAdapter> {
     /// primary (`kotor-patcher-suite/nvidia-undo.txt`) and legacy
     /// (`kotor-widescreen/nvidia-undo.txt`) **Driver Undo Snapshot** paths.
     pub fn default_system() -> Self {
-        let primary_undo = crate::prefs::app_dir().map(|d| d.join(UNDO_FILE_NAME));
-        let legacy_undo = crate::prefs::legacy_dir().map(|d| d.join(UNDO_FILE_NAME));
+        let (primary_undo, legacy_undo) = match crate::prefs::UserPrefs::default_user().driver_undo_paths() {
+            Some(paths) => (Some(paths.primary), paths.legacy),
+            None => (None, None),
+        };
         Self { backend: NvapiAdapter, primary_undo, legacy_undo }
     }
 }
