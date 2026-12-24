@@ -68,11 +68,13 @@ kotor-patcher-suite status --exe "E:\Games\KotOR REA"
 
 # Apply specific groups or individual patches
 kotor-patcher-suite apply --exe "E:\Games\KotOR REA" --only pazaak
-kotor-patcher-suite apply --exe "E:\Games\KotOR REA" --only widescreen,pazaak
+kotor-patcher-suite apply --exe "E:\Games\KotOR REA" --only widescreen --size 2560x1440 --refresh 60
+kotor-patcher-suite apply --exe "E:\Games\KotOR REA" --only widescreen,pazaak --size 1920x1080 --windowed
 kotor-patcher-suite apply --exe "E:\Games\KotOR REA" --only alternate-first-turn,large-address-aware
 
-# Restore selected or all patches back to exact stock bytes
-kotor-patcher-suite restore --exe "E:\Games\KotOR REA" --only all
+# Restore selected patches or run Full Undo (leaves swkotor.ini edits intact)
+kotor-patcher-suite restore --exe "E:\Games\KotOR REA" --only widescreen
+kotor-patcher-suite restore --exe "E:\Games\KotOR REA"
 
 # Launch GUI pre-pointed at a specific game folder and tab
 kotor-patcher-suite --game "E:\Games\KotOR REA" --tab pazaak

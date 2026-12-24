@@ -10,6 +10,7 @@ mod e2e_tests;
 mod folder_picker;
 mod hud;
 mod ini;
+mod install;
 mod nvidia;
 mod patch;
 mod pe;
@@ -17,7 +18,8 @@ mod prefs;
 mod ui;
 mod x86;
 
-use std::path::{Path, PathBuf};
+use crate::install::{ApplyRequest, GameInstall, HudOutcome};
+use std::path::PathBuf;
 
 /// Frames drawn before capturing in `--screenshot` mode.
 const SCREENSHOT_FRAME: u64 = 45;
@@ -98,8 +100,8 @@ fn maybe_run_cli(args: &[String]) -> Option<i32> {
             }
         }
         "status" => Some(cli_status(&args[1..])),
-        "apply" => Some(cli_apply(&args[1..], true)),
-        "restore" => Some(cli_apply(&args[1..], false)),
+        "apply" => Some(cli_apply(&args[1..])),
+        "restore" => Some(cli_restore(&args[1..])),
         _ => None,
     }
 }
@@ -115,6 +117,7 @@ GUI USAGE:
 CLI USAGE:
   kotor-patcher-suite status  --exe <folder-or-exe>
   kotor-patcher-suite apply   --exe <folder-or-exe> [--only <patches>]
+                              [--size <WxH> [--refresh <Hz>] [--windowed]]
   kotor-patcher-suite restore --exe <folder-or-exe> [--only <patches>]
   kotor-patcher-suite --nvidia-status
 
@@ -126,35 +129,29 @@ PATCH GROUPS & SLUGS (--only, comma-separated):
     );
 }
 
-fn resolve_exe_arg(args: &[String]) -> Result<PathBuf, String> {
+fn open_cli_install(args: &[String]) -> Result<GameInstall, String> {
     let raw = flag_value(args, "--exe")
         .or_else(|| flag_value(args, "--game"))
         .unwrap_or_else(|| ".".to_string());
-    let mut p = PathBuf::from(raw);
-    if p.is_dir() {
-        p = p.join("swkotor.exe");
-    }
-    if !p.is_file() {
-        return Err(format!("{} not found; pass the game folder or swkotor.exe with --exe", p.display()));
-    }
-    Ok(p)
+    Ok(GameInstall::open(raw)?.with_default_history())
 }
 
 fn cli_status(args: &[String]) -> i32 {
-    let exe = match resolve_exe_arg(args) {
-        Ok(p) => p,
+    let install = match open_cli_install(args) {
+        Ok(i) => i,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
-    let report = match patch::inspect(&exe) {
-        Ok(r) => r,
+    let status = match install.inspect() {
+        Ok(s) => s,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
         }
     };
+    let report = &status.exe;
     let build = if report.is_known_original() {
         "GOG v1.03 (stock)".to_string()
     } else if report.total_applied() > 0 {
@@ -162,7 +159,7 @@ fn cli_status(args: &[String]) -> i32 {
     } else {
         format!("unrecognised build (sha256 {}...)", &report.sha256[..16])
     };
-    println!("{}: {build}", exe.display());
+    println!("{}: {build}", install.exe_path().display());
     println!(
         "  PE checksum: {}   Backup: {}",
         if report.checksum_valid { "valid" } else { "mismatch" },
@@ -173,10 +170,26 @@ fn cli_status(args: &[String]) -> i32 {
             .and_then(|n| n.to_str())
             .unwrap_or("none")
     );
-    if let Some(parent) = exe.parent() {
-        if let Some(size) = hud::installed_for(parent) {
-            println!("  Override HUD: installed for {size}");
-        }
+    if let Some(size) = &status.hud_installed_for {
+        println!("  Override HUD: installed for {size}");
+    }
+    if let Some(screen) = &status.screen {
+        println!(
+            "  swkotor.ini: {}x{} @ {} Hz ({}){}",
+            screen.width,
+            screen.height,
+            screen.refresh,
+            if screen.fullscreen { "full screen" } else { "windowed" },
+            status
+                .ini_backup
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|b| format!("   INI backup: {b}"))
+                .unwrap_or_default()
+        );
+    } else if let Some(b) = status.ini_backup.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        println!("  INI backup: {b}");
     }
     for &id in patch::ALL_PATCH_IDS {
         let def = patch::definition(id);
@@ -186,9 +199,9 @@ fn cli_status(args: &[String]) -> i32 {
     0
 }
 
-fn cli_apply(args: &[String], enable: bool) -> i32 {
-    let exe = match resolve_exe_arg(args) {
-        Ok(p) => p,
+fn cli_apply(args: &[String]) -> i32 {
+    let install = match open_cli_install(args) {
+        Ok(i) => i,
         Err(e) => {
             eprintln!("error: {e}");
             return 1;
@@ -203,35 +216,58 @@ fn cli_apply(args: &[String], enable: bool) -> i32 {
             }
         },
         None => {
-            if enable {
-                // Default apply: Widescreen + Pazaak (safe non-experimental core patches)
-                let mut v = patch::WIDESCREEN_PATCH_IDS.to_vec();
-                v.extend_from_slice(patch::PAZAAK_PATCH_IDS);
-                v
-            } else {
-                patch::ALL_PATCH_IDS.to_vec()
-            }
+            // Default apply: Widescreen + Pazaak (safe non-experimental core patches)
+            let mut v = patch::WIDESCREEN_PATCH_IDS.to_vec();
+            v.extend_from_slice(patch::PAZAAK_PATCH_IDS);
+            v
         }
     };
-    match patch::apply_patches(&exe, &ids, enable) {
-        Ok(changed) if changed.is_empty() => {
-            println!(
-                "Nothing to do; selected patches are already {}.",
-                if enable { "applied" } else { "at stock" }
-            );
-            0
+    let screen = match parse_cli_screen(args) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
         }
-        Ok(changed) => {
-            for id in changed {
-                let def = patch::definition(id);
-                println!("{} {}", if enable { "Applied" } else { "Restored" }, def.slug);
-            }
-            if !enable {
-                if let Some(parent) = exe.parent() {
-                    if ids.contains(&patch::PatchId::HudRouting) {
-                        let _ = hud::remove_ours(&Path::new(parent).join("Override"));
-                    }
+    };
+    let req = match screen {
+        Some(s) => ApplyRequest::with_screen(ids, s),
+        None => ApplyRequest::patches(ids),
+    };
+    match install.apply(&req) {
+        Ok(out) => {
+            if out.patches_changed.is_empty() && out.hud == HudOutcome::Unchanged && out.screen_saved.is_none() {
+                println!("Nothing to do; selected patches are already applied.");
+            } else {
+                for id in &out.patches_changed {
+                    println!("Applied {}", patch::definition(*id).slug);
                 }
+                match out.hud {
+                    HudOutcome::Installed { width, height } => {
+                        println!("Generated {width}x{height} Override HUD files.");
+                    }
+                    HudOutcome::RemovedForBuiltin { width, height, removed_any: true } => {
+                        println!("Removed generated Override HUD files ({width}x{height} uses the built-in HUD).");
+                    }
+                    HudOutcome::RemovedForBuiltin { width, height, removed_any: false } => {
+                        println!("{width}x{height} uses the built-in HUD; no Override files needed.");
+                    }
+                    HudOutcome::SkippedNoResolution => {
+                        println!("Note: hud-routing enabled without --size; no Override/ HUD or swkotor.ini screen size was written.");
+                    }
+                    HudOutcome::Unchanged => {}
+                }
+                if let Some(s) = &out.screen_saved {
+                    println!(
+                        "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
+                        s.width,
+                        s.height,
+                        s.refresh,
+                        if s.fullscreen { "full screen" } else { "windowed" }
+                    );
+                }
+            }
+            if let Some(w) = out.history_warning {
+                eprintln!("warning: couldn't record patch history: {w}");
             }
             0
         }
@@ -240,6 +276,91 @@ fn cli_apply(args: &[String], enable: bool) -> i32 {
             1
         }
     }
+}
+
+fn cli_restore(args: &[String]) -> i32 {
+    let install = match open_cli_install(args) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let res = match flag_value(args, "--only") {
+        Some(spec) => match patch::resolve_selector(&spec) {
+            Ok(ids) => install.restore(&ids),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        },
+        None => install.undo_all(),
+    };
+    match res {
+        Ok(out) => {
+            if out.patches_restored.is_empty() && !out.hud_removed {
+                println!("Nothing to do; selected patches are already at stock.");
+            } else {
+                for id in &out.patches_restored {
+                    println!("Restored {}", patch::definition(*id).slug);
+                }
+                if out.hud_removed {
+                    println!("Removed generated Override HUD files.");
+                }
+            }
+            if let Some(w) = out.history_warning {
+                eprintln!("warning: couldn't record patch history: {w}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn parse_size(raw: &str) -> Result<(u32, u32), String> {
+    let sep = if raw.contains('×') { '×' } else if raw.contains('X') { 'X' } else { 'x' };
+    let (w, h) = raw
+        .split_once(sep)
+        .ok_or_else(|| format!("invalid --size \"{raw}\"; expected WIDTHxHEIGHT (e.g. 2560x1440)"))?;
+    let width: u32 = w
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid width in --size \"{raw}\""))?;
+    let height: u32 = h
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("invalid height in --size \"{raw}\""))?;
+    Ok((width, height))
+}
+
+fn parse_cli_screen(args: &[String]) -> Result<Option<ini::ScreenSettings>, String> {
+    let size = flag_value(args, "--size");
+    let refresh_flag = flag_value(args, "--refresh");
+    let windowed = args.iter().any(|a| a == "--windowed");
+    let Some(size_str) = size else {
+        if refresh_flag.is_some() || windowed {
+            return Err("--refresh and --windowed require --size <WxH>".into());
+        }
+        return Ok(None);
+    };
+    let (width, height) = parse_size(&size_str)?;
+    let refresh = match refresh_flag {
+        Some(r) => r
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("invalid --refresh \"{r}\"; expected a positive Hz value"))?,
+        None => display::SAFE_HZ,
+    };
+    Ok(Some(ini::ScreenSettings { width, height, refresh, fullscreen: !windowed }))
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -255,4 +376,30 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_size_and_screen_flags() {
+        assert_eq!(parse_size("2560x1440").unwrap(), (2560, 1440));
+        assert_eq!(parse_size("1920X1080").unwrap(), (1920, 1080));
+        assert_eq!(parse_size("3440×1440").unwrap(), (3440, 1440));
+        assert!(parse_size("0x1080").is_err());
+        assert!(parse_size("bad").is_err());
+
+        let args: Vec<String> = ["--size", "2560x1440", "--refresh", "120", "--windowed"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            parse_cli_screen(&args).unwrap(),
+            Some(ini::ScreenSettings { width: 2560, height: 1440, refresh: 120, fullscreen: false })
+        );
+
+        let bad: Vec<String> = ["--windowed"].into_iter().map(String::from).collect();
+        assert!(parse_cli_screen(&bad).is_err());
+    }
 }

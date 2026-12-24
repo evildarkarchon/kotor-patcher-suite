@@ -1,7 +1,6 @@
 //! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
 
 use crate::diagnose;
-use crate::ini;
 use crate::patch::{self, PatchId};
 use crate::prefs;
 use crate::ui::theme;
@@ -126,9 +125,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                             .on_hover_text("Uses KotOR's safer direct framebuffer capture instead of re-rendering the 3D scene.")
                             .clicked()
                         {
-                            let r = ini::save_key(&app.ini_path(), "Game Options", "GUIsInScreenShot", "1");
-                            app.crash_notes = vec![crate::ui::note(r)];
-                            app.run_quick_check();
+                            app.enable_hud_in_screenshots();
                         }
                         if ui.button("Test Folder Write Access").clicked() {
                             app.crash_notes = vec![match diagnose::folder_writable(&app.game_root()) {

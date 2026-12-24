@@ -10,23 +10,14 @@ use crate::diagnose;
 use crate::display::{self, Mode};
 use crate::folder_picker;
 use crate::hud;
-use crate::ini::{self, ScreenSettings};
+use crate::ini::ScreenSettings;
+use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, RestoreOutcome};
 use crate::nvidia;
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-
-/// Common GOG, Steam, and retail installation paths scanned automatically.
-const LIKELY_FOLDERS: &[&str] = &[
-    r"E:\Games\KotOR REA",
-    r"E:\Games\GOG\Star Wars - KotOR",
-    r"C:\GOG Games\Star Wars - KotOR",
-    r"C:\Program Files (x86)\GOG Galaxy\Games\Star Wars - KotOR",
-    r"C:\Program Files (x86)\Steam\steamapps\common\swkotor",
-    r"C:\Program Files (x86)\LucasArts\SWKotOR",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -82,7 +73,11 @@ pub struct SuiteApp {
     pub(crate) active_tab: Tab,
     pub(crate) game_dir: String,
     pub(crate) detected_dirs: Vec<String>,
+    pub(crate) install: Option<GameInstall>,
     pub(crate) report: Option<Result<ExeReport, String>>,
+    pub(crate) screen_in_ini: Option<ScreenSettings>,
+    pub(crate) hud_in_screenshots: Option<bool>,
+    pub(crate) ini_backup: Option<PathBuf>,
     pub(crate) modes: Vec<Mode>,
     pub(crate) desktop: Option<(u32, u32, u32)>,
     pub(crate) selected: (u32, u32),
@@ -113,12 +108,13 @@ impl SuiteApp {
         screenshot: Option<(PathBuf, u64)>,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
-        let detected_dirs = detect_installs();
+        let detected_dirs: Vec<String> = GameInstall::detect_known()
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
         let game_dir = initial_game
             .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                prefs::load_last_game_dir().filter(|d| Path::new(d).join("swkotor.exe").exists())
-            })
+            .or_else(|| prefs::load_last_game_dir().filter(|d| GameInstall::open(d).is_ok()))
             .or_else(|| detected_dirs.first().cloned())
             .unwrap_or_default();
 
@@ -130,7 +126,11 @@ impl SuiteApp {
             active_tab: initial_tab.unwrap_or(Tab::Widescreen),
             game_dir,
             detected_dirs,
+            install: None,
             report: None,
+            screen_in_ini: None,
+            hud_in_screenshots: None,
+            ini_backup: None,
             modes,
             desktop,
             selected: (1920, 1080),
@@ -157,47 +157,66 @@ impl SuiteApp {
         app
     }
 
-    pub(crate) fn exe_path(&self) -> PathBuf {
-        let p = PathBuf::from(self.game_dir.trim());
-        if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("swkotor.exe")) {
-            p
-        } else {
-            p.join("swkotor.exe")
-        }
-    }
-
     pub(crate) fn game_root(&self) -> PathBuf {
-        let p = PathBuf::from(self.game_dir.trim());
-        if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("swkotor.exe")) {
-            p.parent().map(Path::to_path_buf).unwrap_or(p)
-        } else {
-            p
-        }
+        self.install
+            .as_ref()
+            .map(|i| i.root().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(self.game_dir.trim()))
     }
 
     pub(crate) fn ini_path(&self) -> PathBuf {
-        self.game_root().join("swkotor.ini")
+        self.install
+            .as_ref()
+            .map(|i| i.ini_path().to_path_buf())
+            .unwrap_or_else(|| self.game_root().join("swkotor.ini"))
     }
 
     pub(crate) fn refresh_game(&mut self) {
-        let exe = self.exe_path();
-        let root = self.game_root();
-        if self.game_dir.trim().is_empty() || !exe.is_file() {
-            self.report = Some(Err("No swkotor.exe found in this folder.".into()));
-            self.base_rects = None;
-            self.fitted = None;
-            self.hud_installed_for = None;
-            return;
-        }
+        let opened = GameInstall::open(self.game_dir.trim()).map(|inst| {
+            if self.screenshot.is_none() {
+                inst.with_default_history()
+            } else {
+                inst
+            }
+        });
+        let inst = match opened {
+            Ok(i) => i,
+            Err(e) => {
+                self.install = None;
+                self.report = Some(Err(e));
+                self.screen_in_ini = None;
+                self.hud_in_screenshots = None;
+                self.ini_backup = None;
+                self.base_rects = None;
+                self.fitted = None;
+                self.hud_installed_for = None;
+                return;
+            }
+        };
         if self.screenshot.is_none() {
-            prefs::save_last_game_dir(&root.to_string_lossy());
+            prefs::save_last_game_dir(&inst.root().to_string_lossy());
         }
-        self.report = Some(patch::inspect(&exe));
-        self.base_rects = Some(hud::base_rects(&root));
+        match inst.inspect() {
+            Ok(status) => {
+                let _ = inst.record_history(&status);
+                self.hud_installed_for = status.hud_installed_for;
+                self.screen_in_ini = status.screen;
+                self.hud_in_screenshots = status.hud_in_screenshots;
+                self.ini_backup = status.ini_backup;
+                self.report = Some(Ok(status.exe));
+            }
+            Err(e) => {
+                self.hud_installed_for = None;
+                self.screen_in_ini = None;
+                self.hud_in_screenshots = None;
+                self.ini_backup = None;
+                self.report = Some(Err(e));
+            }
+        }
+        self.base_rects = Some(hud::base_rects(inst.root()));
         self.fitted = None;
-        self.hud_installed_for = hud::installed_for(&root);
+        self.install = Some(inst);
         self.run_quick_check();
-        self.record_history();
     }
 
     pub(crate) fn run_quick_check(&mut self) {
@@ -208,33 +227,11 @@ impl SuiteApp {
             ),
             _ => (false, false),
         };
-        self.crash_items = diagnose::quick_check(large, ini::hud_in_screenshots(&self.ini_path()), any_patched);
-    }
-
-    fn record_history(&self) {
-        if self.screenshot.is_some() {
-            return;
-        }
-        let Some(Ok(r)) = &self.report else { return };
-        let mut on: Vec<&str> = Vec::new();
-        for &id in patch::ALL_PATCH_IDS {
-            if r.state(id).is_applied() {
-                on.push(patch::definition(id).name);
-            }
-        }
-        if self.hud_installed_for.is_some() {
-            on.push("Made-to-fit HUD files");
-        }
-        let summary = if on.is_empty() {
-            "nothing on (original game)".to_string()
-        } else {
-            on.join("; ")
-        };
-        let _ = prefs::record_state(&summary);
+        self.crash_items = diagnose::quick_check(large, self.hud_in_screenshots, any_patched);
     }
 
     fn pick_default_size(&mut self) {
-        if let Some(s) = ini::read_screen(&self.ini_path()) {
+        if let Some(s) = self.screen_in_ini.clone() {
             if self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height)) {
                 self.selected = (s.width, s.height);
                 self.refresh = s.refresh;
@@ -282,12 +279,13 @@ impl SuiteApp {
     }
 
     pub(crate) fn fitted_rects(&mut self) -> Option<&Result<Vec<(String, [i32; 4])>, String>> {
+        let root = self.install.as_ref()?.root().to_path_buf();
         if !matches!(self.report, Some(Ok(_))) {
             return None;
         }
         if self.fitted.as_ref().map(|f| f.0) != Some(self.selected) {
             let (w, h) = self.selected;
-            let r = hud::generate(&self.game_root(), w, h).map(|g| g.rects);
+            let r = hud::generate(&root, w, h).map(|g| g.rects);
             self.fitted = Some((self.selected, r));
         }
         self.fitted.as_ref().map(|f| &f.1)
@@ -299,17 +297,54 @@ impl SuiteApp {
 
     pub(crate) fn toggle_single_patch(&mut self, id: PatchId, enable: bool) {
         self.activity_notes.clear();
-        let exe = self.exe_path();
-        let root = self.game_root();
-        self.activity_notes.push(note(patch::toggle_one(&exe, id, enable)));
-        if id == PatchId::HudRouting {
-            let r = if enable {
-                let (w, h) = self.selected;
-                hud::install(&root, w, h)
+        let Some(inst) = self.install.clone() else {
+            self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
+            return;
+        };
+        let def = patch::definition(id);
+        if enable {
+            let (w, h) = self.selected;
+            let req = if id == PatchId::HudRouting {
+                ApplyRequest::with_hud_size(vec![id], w, h)
             } else {
-                hud::remove_ours(&root.join("Override")).map(|()| "Removed generated HUD files from Override/.".into())
+                ApplyRequest::patches(vec![id])
             };
-            self.activity_notes.push(note(r));
+            match inst.apply(&req) {
+                Ok(out) => {
+                    let msg = if out.patches_changed.is_empty() {
+                        format!("{}: already applied.", def.name)
+                    } else {
+                        format!("{}: applied.", def.name)
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg });
+                    self.push_hud_outcome_note(out.hud);
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        } else {
+            match inst.restore(&[id]) {
+                Ok(out) => {
+                    let msg = if out.patches_restored.is_empty() {
+                        format!("{}: already stock.", def.name)
+                    } else {
+                        format!("{}: restored to stock.", def.name)
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg });
+                    if out.hud_removed {
+                        self.activity_notes.push(Note {
+                            ok: true,
+                            text: "Removed generated HUD files from Override/.".into(),
+                        });
+                    }
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
         }
         self.refresh_game();
     }
@@ -318,8 +353,10 @@ impl SuiteApp {
     /// Pazaak and any stability patches opted into "Include in Apply Suite".
     pub(crate) fn apply_widescreen_workflow(&mut self, include_suite_extras: bool) {
         self.activity_notes.clear();
-        let exe = self.exe_path();
-        let root = self.game_root();
+        let Some(inst) = self.install.clone() else {
+            self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
+            return;
+        };
         let (w, h) = self.selected;
 
         let mut batch: Vec<PatchId> = patch::WIDESCREEN_PATCH_IDS.to_vec();
@@ -335,70 +372,170 @@ impl SuiteApp {
             }
         }
 
-        match patch::apply_patches(&exe, &batch, true) {
-            Ok(changed) => {
-                if changed.is_empty() {
-                    self.activity_notes.push(Note {
-                        ok: true,
-                        text: "Executable patches were already up to date.".into(),
-                    });
-                } else {
-                    let names: Vec<&str> = changed.iter().map(|id| patch::definition(*id).short_name).collect();
-                    self.activity_notes.push(Note {
-                        ok: true,
-                        text: format!("Applied executable patches: {}.", names.join(", ")),
-                    });
-                }
-            }
-            Err(e) => {
-                self.activity_notes.push(Note { ok: false, text: e });
-                self.refresh_game();
-                return;
-            }
-        }
-
-        match hud::install(&root, w, h) {
-            Ok(msg) => self.activity_notes.push(Note { ok: true, text: msg }),
-            Err(e) => {
-                self.activity_notes.push(Note { ok: false, text: e });
-                self.refresh_game();
-                return;
-            }
-        }
-
         let fullscreen = self.fullscreen || !self.windowed_ok();
         let settings = ScreenSettings { width: w, height: h, refresh: self.refresh, fullscreen };
-        self.activity_notes.push(note(ini::save_screen(&self.ini_path(), &settings)));
+        match inst.apply(&ApplyRequest::with_screen(batch, settings)) {
+            Ok(out) => self.push_apply_outcome_notes(out),
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_game();
+    }
+
+    pub(crate) fn restore_widescreen_only(&mut self) {
+        self.activity_notes.clear();
+        let Some(inst) = self.install.clone() else {
+            self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
+            return;
+        };
+        match inst.restore(patch::WIDESCREEN_PATCH_IDS) {
+            Ok(out) => self.push_restore_outcome_notes(
+                out,
+                "Widescreen patches were already at stock.",
+                "Restored original widescreen & HUD routing code.",
+            ),
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
         self.refresh_game();
     }
 
     pub(crate) fn apply_pazaak_all(&mut self, enable: bool) {
         self.activity_notes.clear();
-        self.activity_notes.push(note(patch::apply_pazaak(&self.exe_path(), enable)));
+        let Some(inst) = self.install.clone() else {
+            self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
+            return;
+        };
+        if enable {
+            match inst.apply(&ApplyRequest::patches(patch::PAZAAK_PATCH_IDS)) {
+                Ok(out) => {
+                    let msg = if out.patches_changed.is_empty() {
+                        "Pazaak patches are already applied."
+                    } else {
+                        "Applied Pazaak fixes (alternate first turn & RDTSC shuffle reseed)."
+                    };
+                    self.activity_notes.push(Note { ok: true, text: msg.into() });
+                    if let Some(w) = out.history_warning {
+                        self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+                    }
+                }
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        } else {
+            match inst.restore(patch::PAZAAK_PATCH_IDS) {
+                Ok(out) => self.push_restore_outcome_notes(
+                    out,
+                    "Pazaak patches are already at stock.",
+                    "Restored original Pazaak code.",
+                ),
+                Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+            }
+        }
         self.refresh_game();
     }
 
     pub(crate) fn undo_everything(&mut self) {
         self.activity_notes.clear();
-        match patch::restore_all(&self.exe_path()) {
-            Ok(restored) if restored.is_empty() => self.activity_notes.push(Note {
-                ok: true,
-                text: "swkotor.exe was already at stock bytes.".into(),
-            }),
-            Ok(restored) => self.activity_notes.push(Note {
-                ok: true,
-                text: format!("Restored {} binary patch(es) to stock swkotor.exe.", restored.len()),
-            }),
-            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
-        }
-        match hud::remove_ours(&self.game_root().join("Override")) {
-            Ok(()) => self.activity_notes.push(Note {
-                ok: true,
-                text: "Removed generated HUD/tooltip files from Override/.".into(),
-            }),
+        let Some(inst) = self.install.clone() else {
+            self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
+            return;
+        };
+        match inst.undo_all() {
+            Ok(out) => {
+                let exe_msg = if out.patches_restored.is_empty() {
+                    "swkotor.exe was already at stock bytes.".into()
+                } else {
+                    format!("Restored {} binary patch(es) to stock swkotor.exe.", out.patches_restored.len())
+                };
+                self.activity_notes.push(Note { ok: true, text: exe_msg });
+                if out.hud_removed {
+                    self.activity_notes.push(Note {
+                        ok: true,
+                        text: "Removed generated HUD/tooltip files from Override/.".into(),
+                    });
+                }
+                if let Some(w) = out.history_warning {
+                    self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+                }
+            }
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
         self.refresh_game();
+    }
+
+    pub(crate) fn enable_hud_in_screenshots(&mut self) {
+        let Some(inst) = self.install.clone() else {
+            self.crash_notes = vec![Note { ok: false, text: "Select a valid KotOR folder first.".into() }];
+            return;
+        };
+        let r = inst.save_ini_key("Game Options", "GUIsInScreenShot", "1");
+        self.crash_notes = vec![note(r)];
+        self.refresh_game();
+    }
+
+    fn push_apply_outcome_notes(&mut self, out: ApplyOutcome) {
+        if out.patches_changed.is_empty() {
+            self.activity_notes.push(Note {
+                ok: true,
+                text: "Executable patches were already up to date.".into(),
+            });
+        } else {
+            let names: Vec<&str> = out
+                .patches_changed
+                .iter()
+                .map(|id| patch::definition(*id).short_name)
+                .collect();
+            self.activity_notes.push(Note {
+                ok: true,
+                text: format!("Applied executable patches: {}.", names.join(", ")),
+            });
+        }
+        self.push_hud_outcome_note(out.hud);
+        if let Some(s) = out.screen_saved {
+            self.activity_notes.push(Note {
+                ok: true,
+                text: format!(
+                    "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
+                    s.width,
+                    s.height,
+                    s.refresh,
+                    if s.fullscreen { "full screen" } else { "windowed" }
+                ),
+            });
+        }
+        if let Some(w) = out.history_warning {
+            self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+        }
+    }
+
+    fn push_hud_outcome_note(&mut self, hud: HudOutcome) {
+        match hud {
+            HudOutcome::Installed { width, height } => self.activity_notes.push(Note {
+                ok: true,
+                text: format!("Generated {width}x{height} edge-anchored HUD and tooltip files in Override/."),
+            }),
+            HudOutcome::RemovedForBuiltin { width, height, .. } => self.activity_notes.push(Note {
+                ok: true,
+                text: format!("{width}x{height} uses the game's built-in HUD, so no Override files are needed."),
+            }),
+            HudOutcome::SkippedNoResolution => self.activity_notes.push(Note {
+                ok: true,
+                text: "No Override HUD generated (no target resolution provided).".into(),
+            }),
+            HudOutcome::Unchanged => {}
+        }
+    }
+
+    fn push_restore_outcome_notes(&mut self, out: RestoreOutcome, already_stock: &str, restored_msg: &str) {
+        let msg = if out.patches_restored.is_empty() { already_stock } else { restored_msg };
+        self.activity_notes.push(Note { ok: true, text: msg.into() });
+        if out.hud_removed {
+            self.activity_notes.push(Note {
+                ok: true,
+                text: "Removed generated HUD/tooltip files from Override/.".into(),
+            });
+        }
+        if let Some(w) = out.history_warning {
+            self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
+        }
     }
 
     fn screenshot_step(&mut self, ctx: &egui::Context) {
@@ -665,11 +802,18 @@ impl SuiteApp {
                     match &self.report {
                         Some(Ok(r)) => {
                             let backup_txt = if r.backup_path.is_some() {
-                                "Backup: protected"
+                                "Exe backup: protected"
                             } else {
-                                "Backup: created on first patch"
+                                "Exe backup: created on first patch"
                             };
                             ui.label(RichText::new(backup_txt).size(11.5).color(theme::MUTED));
+                            if self.ini_backup.is_some() {
+                                ui.label(
+                                    RichText::new("INI backup: preserved (kept on Undo)")
+                                        .size(11.5)
+                                        .color(theme::MUTED),
+                                );
+                            }
                             ui.label(
                                 RichText::new(format!(
                                     "PE checksum: {}",
@@ -713,14 +857,6 @@ impl SuiteApp {
             });
         });
     }
-}
-
-fn detect_installs() -> Vec<String> {
-    LIKELY_FOLDERS
-        .iter()
-        .filter(|f| Path::new(f).join("swkotor.exe").is_file())
-        .map(|s| (*s).to_string())
-        .collect()
 }
 
 pub(crate) fn note(r: Result<String, String>) -> Note {

@@ -242,10 +242,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 .add_enabled(can_apply, theme::secondary_button("Restore Widescreen Only", 180.0))
                 .clicked()
             {
-                app.activity_notes.clear();
-                app.activity_notes.push(crate::ui::note(patch::apply_widescreen(&app.exe_path(), false)));
-                let _ = hud::remove_ours(&app.game_root().join("Override"));
-                app.refresh_game();
+                app.restore_widescreen_only();
             }
         });
     });

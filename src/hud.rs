@@ -311,14 +311,25 @@ pub fn base_rects(game: &Path) -> Result<Vec<(String, [i32; 4])>, String> {
     Ok(g.controls()?.1.into_iter().map(|(t, e)| (t, e.rect)).collect())
 }
 
-pub fn install(game: &Path, w: u32, h: u32) -> Result<String, String> {
+pub enum HudPlan {
+    RemoveBuiltin { width: u32, height: u32 },
+    Install { width: u32, height: u32, generated: Generated },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudCommit {
+    Installed { width: u32, height: u32 },
+    RemovedForBuiltin { width: u32, height: u32, removed_any: bool },
+}
+
+/// Validates `Override/` ownership and generates HUD/tooltip bytes in memory without touching disk.
+pub fn plan_install(game: &Path, w: u32, h: u32) -> Result<HudPlan, String> {
+    if has_builtin_hud(w, h) {
+        return Ok(HudPlan::RemoveBuiltin { width: w, height: h });
+    }
     let override_dir = game.join("Override");
     let ours = owned_files(&override_dir);
     let names = [format!("{HUD_BASE}.gui"), format!("{TOOLTIP_BASE}.gui")];
-    if has_builtin_hud(w, h) {
-        remove_ours(&override_dir)?;
-        return Ok(format!("{w}x{h} uses the game's built-in HUD, so no Override files are needed."));
-    }
     for n in &names {
         let p = override_dir.join(n);
         if p.exists() && !ours.iter().any(|o| o.eq_ignore_ascii_case(n)) {
@@ -327,16 +338,34 @@ pub fn install(game: &Path, w: u32, h: u32) -> Result<String, String> {
             ));
         }
     }
-    let g = generate(game, w, h)?;
-    fs::create_dir_all(&override_dir).map_err(|e| format!("Couldn't create Override: {e}"))?;
-    fs::write(override_dir.join(&names[0]), &g.hud_bytes).map_err(|e| format!("Couldn't write the HUD: {e}"))?;
-    fs::write(override_dir.join(&names[1]), &g.tooltip_bytes).map_err(|e| format!("Couldn't write the tooltip panel: {e}"))?;
-    let marker = format!(
-        "Written by KotOR Patcher Suite for {w}x{h}. These files are removed by Undo.\n{}\n{}\n",
-        names[0], names[1]
-    );
-    fs::write(override_dir.join(MARKER_FILE), marker).map_err(|e| format!("Couldn't write {MARKER_FILE}: {e}"))?;
-    Ok(format!("Generated {w}x{h} edge-anchored HUD and tooltip files in Override/."))
+    let generated = generate(game, w, h)?;
+    Ok(HudPlan::Install { width: w, height: h, generated })
+}
+
+/// Writes a pre-validated [`HudPlan`] into the Game Installation's `Override/` directory.
+pub fn commit_install(game: &Path, plan: &HudPlan) -> Result<HudCommit, String> {
+    match plan {
+        HudPlan::RemoveBuiltin { width, height } => {
+            let removed_any = remove_ours(game)?;
+            Ok(HudCommit::RemovedForBuiltin { width: *width, height: *height, removed_any })
+        }
+        HudPlan::Install { width, height, generated } => {
+            let override_dir = game.join("Override");
+            let names = [format!("{HUD_BASE}.gui"), format!("{TOOLTIP_BASE}.gui")];
+            fs::create_dir_all(&override_dir).map_err(|e| format!("Couldn't create Override: {e}"))?;
+            fs::write(override_dir.join(&names[0]), &generated.hud_bytes)
+                .map_err(|e| format!("Couldn't write the HUD: {e}"))?;
+            fs::write(override_dir.join(&names[1]), &generated.tooltip_bytes)
+                .map_err(|e| format!("Couldn't write the tooltip panel: {e}"))?;
+            let marker = format!(
+                "Written by KotOR Patcher Suite for {width}x{height}. These files are removed by Undo.\n{}\n{}\n",
+                names[0], names[1]
+            );
+            fs::write(override_dir.join(MARKER_FILE), marker)
+                .map_err(|e| format!("Couldn't write {MARKER_FILE}: {e}"))?;
+            Ok(HudCommit::Installed { width: *width, height: *height })
+        }
+    }
 }
 
 fn owned_files(override_dir: &Path) -> Vec<String> {
@@ -359,18 +388,24 @@ pub fn installed_for(game: &Path) -> Option<String> {
         .map(|s| s.trim_end_matches('.').to_string())
 }
 
-pub fn remove_ours(override_dir: &Path) -> Result<(), String> {
-    for n in owned_files(override_dir) {
+/// Removes suite-owned Override HUD files and marker from a Game Installation.
+/// Returns `Ok(true)` if any file was removed, or `Ok(false)` if none were present.
+pub fn remove_ours(game: &Path) -> Result<bool, String> {
+    let override_dir = game.join("Override");
+    let mut removed_any = false;
+    for n in owned_files(&override_dir) {
         let p = override_dir.join(&n);
         if p.exists() {
             fs::remove_file(&p).map_err(|e| format!("Couldn't remove {n}: {e}"))?;
+            removed_any = true;
         }
     }
     let m = override_dir.join(MARKER_FILE);
     if m.exists() {
         fs::remove_file(&m).map_err(|e| format!("Couldn't remove {MARKER_FILE}: {e}"))?;
+        removed_any = true;
     }
-    Ok(())
+    Ok(removed_any)
 }
 
 fn u32_at(d: &[u8], at: usize) -> Result<u32, String> {
