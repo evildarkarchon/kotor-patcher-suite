@@ -5,11 +5,12 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
-use crate::hud::{self, HudCommit};
-use crate::ini::{self, ScreenSettings};
+use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
+use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::PatchHistory;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Common GOG, Steam, and retail installation paths scanned automatically.
 const LIKELY_FOLDERS: &[&str] = &[
@@ -26,31 +27,34 @@ const LIKELY_FOLDERS: &[&str] = &[
 pub struct GameInstall {
     root: PathBuf,
     exe: PathBuf,
-    ini: PathBuf,
+    ini: GameIni,
+    override_store: OverrideStore,
     history: Option<PatchHistory>,
+    hud_template: Arc<OnceLock<Result<Arc<HudTemplate>, String>>>,
 }
 
-/// Unified snapshot of a **Game Installation**'s executable, Override HUD, and INI state.
+/// Unified snapshot of a **Game Installation**'s executable, **Override HUD**, and `swkotor.ini` state.
 #[derive(Clone, Debug)]
 pub struct InstallStatus {
     pub exe: ExeReport,
-    pub hud_installed_for: Option<String>,
-    pub screen: Option<ScreenSettings>,
-    pub hud_in_screenshots: Option<bool>,
-    pub ini_backup: Option<PathBuf>,
+    pub hud_status: OverrideHudStatus,
+    pub ini: IniSnapshot,
+    pub exe_backup: Option<PathBuf>,
 }
 
 impl InstallStatus {
     /// Human-readable active-patch summary recorded to **Patch History**.
     pub fn history_summary(&self) -> String {
         let mut on: Vec<&str> = Vec::new();
-        for &id in patch::ALL_PATCH_IDS {
+        for &id in PatchId::ALL {
             if self.exe.state(id).is_applied() {
-                on.push(patch::definition(id).name);
+                on.push(id.meta().name);
             }
         }
-        if self.hud_installed_for.is_some() {
-            on.push("Made-to-fit HUD files");
+        match &self.hud_status {
+            OverrideHudStatus::Installed { .. } => on.push("Made-to-fit HUD files"),
+            OverrideHudStatus::Incomplete { .. } => on.push("Made-to-fit HUD files (incomplete)"),
+            OverrideHudStatus::None | OverrideHudStatus::ForeignConflict { .. } => {}
         }
         if on.is_empty() {
             "nothing on (original game)".to_string()
@@ -97,12 +101,31 @@ pub enum HudOutcome {
     SkippedNoResolution,
 }
 
+/// Structured outcome for the `swkotor.ini` display-settings step of [`GameInstall::apply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenOutcome {
+    NotRequested,
+    Saved(ScreenSettings),
+    AlreadySet(ScreenSettings),
+}
+
+impl ScreenOutcome {
+    /// Human-readable summary shared by CLI and GUI when display settings were requested.
+    pub fn status_message(self) -> Option<String> {
+        match self {
+            Self::Saved(s) => Some(format!("Saved {s} to swkotor.ini.")),
+            Self::AlreadySet(s) => Some(format!("swkotor.ini already matches {s}.")),
+            Self::NotRequested => None,
+        }
+    }
+}
+
 /// Structured outcome returned by [`GameInstall::apply`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyOutcome {
     pub patches_changed: Vec<PatchId>,
     pub hud: HudOutcome,
-    pub screen_saved: Option<ScreenSettings>,
+    pub screen: ScreenOutcome,
     pub history_warning: Option<String>,
 }
 
@@ -140,8 +163,16 @@ impl GameInstall {
                 exe.display()
             ));
         }
-        let ini = root.join("swkotor.ini");
-        Ok(Self { root, exe, ini, history: None })
+        let ini = GameIni::new(&root);
+        let override_store = OverrideStore::new(&root);
+        Ok(Self {
+            root,
+            exe,
+            ini,
+            override_store,
+            history: None,
+            hud_template: Arc::new(OnceLock::new()),
+        })
     }
 
     /// Scans common GOG, Steam, and retail locations for valid **Game Installation**s.
@@ -175,19 +206,32 @@ impl GameInstall {
         &self.exe
     }
 
-    pub fn ini_path(&self) -> &Path {
-        &self.ini
+    fn hud_template(&self) -> Result<Arc<HudTemplate>, String> {
+        self.hud_template
+            .get_or_init(|| HudTemplate::load(&self.root).map(Arc::new))
+            .clone()
     }
 
-    /// Inspects executable patches, Override HUD state, and `swkotor.ini` settings/backup.
+    /// Computes a HUD layout preview for `(width, height)`, loading the **HUD Template**
+    /// lazily on first call and caching both successes and archive errors across clones.
+    pub fn preview_hud(&self, width: u32, height: u32, patched: bool) -> Result<HudPreview, String> {
+        Ok(self.hud_template()?.preview(width, height, patched))
+    }
+
+    /// Inspects executable patches, **Override HUD** state, and **Stock Backup** / `swkotor.ini` state
+    /// using a single `swkotor.ini` read (non-fatal if `swkotor.ini` is unreadable).
     pub fn inspect(&self) -> Result<InstallStatus, String> {
         Ok(InstallStatus {
             exe: patch::inspect(&self.exe)?,
-            hud_installed_for: hud::installed_for(&self.root),
-            screen: ini::read_screen(&self.ini),
-            hud_in_screenshots: ini::hud_in_screenshots(&self.ini),
-            ini_backup: ini::find_existing_backup(&self.ini),
+            hud_status: self.override_store.status(),
+            ini: self.ini.inspect(),
+            exe_backup: patch::find_backup(&self.exe),
         })
+    }
+
+    /// Re-reads only `swkotor.ini` and its **Stock Backup** in a single non-fatal pass.
+    pub fn inspect_ini(&self) -> IniSnapshot {
+        self.ini.inspect()
     }
 
     /// Records the active state from `status` to **Patch History** when history recording is enabled.
@@ -207,14 +251,16 @@ impl GameInstall {
         // --- Pre-flight phase (zero disk writes) ---
         let patch_plan = patch::plan_patches(&self.exe, &ids, true)?;
         let includes_hud_routing = ids.contains(&PatchId::HudRouting);
-        let target_hud_size = req.screen.as_ref().map(|s| (s.width, s.height)).or(req.hud_size);
+        let target_hud_size = req.screen.map(|s| (s.width, s.height)).or(req.hud_size);
 
         let mut skipped_no_resolution = false;
-        let hud_plan = if includes_hud_routing {
+        let hud_plan: Option<HudPlan> = if includes_hud_routing {
             match target_hud_size {
-                Some((w, h)) => Some(hud::plan_install(&self.root, w, h)?),
+                Some((w, h)) => Some(self.override_store.plan_install(w, h, || {
+                    self.hud_template()?.generate(w, h)
+                })?),
                 None => {
-                    if hud::installed_for(&self.root).is_none() {
+                    if !matches!(self.override_store.status(), OverrideHudStatus::Installed { .. }) {
                         skipped_no_resolution = true;
                     }
                     None
@@ -223,11 +269,15 @@ impl GameInstall {
         } else {
             None
         };
+        let ini_plan = req
+            .screen
+            .map(|s| Ok::<_, String>((s, self.ini.plan(IniEdit::Screen(s))?)))
+            .transpose()?;
 
         // --- Commit phase ---
         let patches_changed = patch::commit_patches(&self.exe, patch_plan)?;
         let hud = match hud_plan {
-            Some(plan) => match hud::commit_install(&self.root, &plan)? {
+            Some(plan) => match self.override_store.commit_install(&plan)? {
                 HudCommit::Installed { width, height } => HudOutcome::Installed { width, height },
                 HudCommit::RemovedForBuiltin { width, height, removed_any } => {
                     HudOutcome::RemovedForBuiltin { width, height, removed_any }
@@ -236,15 +286,16 @@ impl GameInstall {
             None if skipped_no_resolution => HudOutcome::SkippedNoResolution,
             None => HudOutcome::Unchanged,
         };
-        let screen_saved = if let Some(s) = &req.screen {
-            ini::save_screen(&self.ini, s)?;
-            Some(s.clone())
-        } else {
-            None
+        let screen = match ini_plan {
+            Some((s, plan)) => match plan.commit()? {
+                IniCommit::Written => ScreenOutcome::Saved(s),
+                IniCommit::Unchanged => ScreenOutcome::AlreadySet(s),
+            },
+            None => ScreenOutcome::NotRequested,
         };
 
         let history_warning = self.record_after_mutation();
-        Ok(ApplyOutcome { patches_changed, hud, screen_saved, history_warning })
+        Ok(ApplyOutcome { patches_changed, hud, screen, history_warning })
     }
 
     /// Restores the selected binary patches back to stock bytes, removes any suite-owned Override
@@ -256,7 +307,7 @@ impl GameInstall {
         let patch_plan = patch::plan_patches(&self.exe, &ids, false)?;
         let patches_restored = patch::commit_patches(&self.exe, patch_plan)?;
         let hud_removed = if ids.contains(&PatchId::HudRouting) {
-            hud::remove_ours(&self.root)?
+            self.override_store.remove_ours()?
         } else {
             false
         };
@@ -270,14 +321,15 @@ impl GameInstall {
     /// Leaves `swkotor.ini` untouched per ADR-0001.
     pub fn undo_all(&self) -> Result<RestoreOutcome, String> {
         let patches_restored = patch::restore_all(&self.exe)?;
-        let hud_removed = hud::remove_ours(&self.root)?;
+        let hud_removed = self.override_store.remove_ours()?;
         let history_warning = self.record_after_mutation();
         Ok(RestoreOutcome { patches_restored, hud_removed, history_warning })
     }
 
-    /// Saves a single key inside `swkotor.ini` (backing up first if needed).
-    pub fn save_ini_key(&self, section: &str, key: &str, value: &str) -> Result<String, String> {
-        ini::save_key(&self.ini, section, key, value)
+    /// Enables `GUIsInScreenShot=1` in `swkotor.ini` (creating a one-time **Stock Backup** if
+    /// needed, or skipping writes when already set).
+    pub fn enable_hud_in_screenshots(&self) -> Result<IniCommit, String> {
+        self.ini.plan(IniEdit::EnableHudInScreenshots)?.commit()
     }
 
     fn record_after_mutation(&self) -> Option<String> {
@@ -304,6 +356,7 @@ fn dedup_ids(ids: &[PatchId]) -> Vec<PatchId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -317,206 +370,21 @@ mod tests {
         dir
     }
 
-    /// Builds a minimal valid GFF V3.2 `GUI ` buffer with root `EXTENT` and optional `CONTROLS`.
-    fn minimal_gui_gff(root_rect: [i32; 4], controls: &[(&str, [i32; 4])]) -> Vec<u8> {
-        const GFF_INT: u32 = 5;
-        const GFF_CEXOSTRING: u32 = 10;
-        const GFF_STRUCT: u32 = 14;
-        const GFF_LIST: u32 = 15;
-
-        let labels: [&str; 7] = ["EXTENT", "LEFT", "TOP", "WIDTH", "HEIGHT", "CONTROLS", "TAG"];
-        let mut structs: Vec<(u32, u32, u32)> = Vec::new();
-        let mut fields: Vec<(u32, u32, u32)> = Vec::new();
-        let mut field_data: Vec<u8> = Vec::new();
-        let mut field_indices: Vec<u32> = Vec::new();
-        let mut list_indices: Vec<u32> = Vec::new();
-
-        let push_extent_struct = |rect: [i32; 4],
-                                  structs: &mut Vec<(u32, u32, u32)>,
-                                  fields: &mut Vec<(u32, u32, u32)>,
-                                  field_indices: &mut Vec<u32>|
-         -> u32 {
-            let si = structs.len() as u32;
-            let idx_byte_off = (field_indices.len() * 4) as u32;
-            for (i, val) in rect.iter().enumerate() {
-                let fi = fields.len() as u32;
-                fields.push((GFF_INT, (i + 1) as u32, *val as u32));
-                field_indices.push(fi);
-            }
-            structs.push((0, idx_byte_off, 4));
-            si
-        };
-
-        // Reserve slot 0 for the root struct.
-        structs.push((0xFFFF_FFFF, 0, 0));
-        let root_ext_si = push_extent_struct(root_rect, &mut structs, &mut fields, &mut field_indices);
-
-        if controls.is_empty() {
-            let fi = fields.len() as u32;
-            fields.push((GFF_STRUCT, 0, root_ext_si));
-            structs[0] = (0xFFFF_FFFF, fi, 1);
-        } else {
-            let mut child_sis = Vec::with_capacity(controls.len());
-            for &(tag, rect) in controls {
-                let child_si = structs.len() as u32;
-                structs.push((0, 0, 0));
-                let ext_si = push_extent_struct(rect, &mut structs, &mut fields, &mut field_indices);
-
-                let str_off = field_data.len() as u32;
-                field_data.extend_from_slice(&(tag.len() as u32).to_le_bytes());
-                field_data.extend_from_slice(tag.as_bytes());
-
-                let idx_byte_off = (field_indices.len() * 4) as u32;
-                let fi_tag = fields.len() as u32;
-                fields.push((GFF_CEXOSTRING, 6, str_off));
-                field_indices.push(fi_tag);
-                let fi_ext = fields.len() as u32;
-                fields.push((GFF_STRUCT, 0, ext_si));
-                field_indices.push(fi_ext);
-                structs[child_si as usize] = (0, idx_byte_off, 2);
-                child_sis.push(child_si);
-            }
-
-            let list_off = (list_indices.len() * 4) as u32;
-            list_indices.push(child_sis.len() as u32);
-            list_indices.extend(child_sis);
-
-            let root_idx_off = (field_indices.len() * 4) as u32;
-            let fi_ext = fields.len() as u32;
-            fields.push((GFF_STRUCT, 0, root_ext_si));
-            field_indices.push(fi_ext);
-            let fi_ctrls = fields.len() as u32;
-            fields.push((GFF_LIST, 5, list_off));
-            field_indices.push(fi_ctrls);
-            structs[0] = (0xFFFF_FFFF, root_idx_off, 2);
-        }
-
-        let struct_off = 56u32;
-        let field_off = struct_off + (structs.len() * 12) as u32;
-        let label_off = field_off + (fields.len() * 12) as u32;
-        let field_data_off = label_off + (labels.len() * 16) as u32;
-        let field_idx_off = field_data_off + field_data.len() as u32;
-        let list_idx_off = field_idx_off + (field_indices.len() * 4) as u32;
-
-        let mut out = Vec::new();
-        out.extend_from_slice(b"GUI V3.2");
-        for v in [
-            struct_off,
-            structs.len() as u32,
-            field_off,
-            fields.len() as u32,
-            label_off,
-            labels.len() as u32,
-            field_data_off,
-            field_data.len() as u32,
-            field_idx_off,
-            (field_indices.len() * 4) as u32,
-            list_idx_off,
-            (list_indices.len() * 4) as u32,
-        ] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for (ty, data, cnt) in structs {
-            out.extend_from_slice(&ty.to_le_bytes());
-            out.extend_from_slice(&data.to_le_bytes());
-            out.extend_from_slice(&cnt.to_le_bytes());
-        }
-        for (ty, lbl, data) in fields {
-            out.extend_from_slice(&ty.to_le_bytes());
-            out.extend_from_slice(&lbl.to_le_bytes());
-            out.extend_from_slice(&data.to_le_bytes());
-        }
-        for lbl in labels {
-            let mut buf = [0u8; 16];
-            buf[..lbl.len()].copy_from_slice(lbl.as_bytes());
-            out.extend_from_slice(&buf);
-        }
-        out.extend_from_slice(&field_data);
-        for i in field_indices {
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        for i in list_indices {
-            out.extend_from_slice(&i.to_le_bytes());
-        }
-        out
-    }
-
-    /// Writes minimal valid `chitin.key` and `data/gui.bif` containing `mipc28x6`, `mipc216x12`, and `tooltip6X4`.
-    fn write_synthetic_gui_archives(game: &Path) {
-        let base = minimal_gui_gff(
-            [0, 0, 800, 600],
-            &[("LBL_PORTRAIT", [10, 10, 80, 80]), ("BTN_ACTION", [700, 520, 80, 60])],
-        );
-        let wide = minimal_gui_gff(
-            [0, 0, 1600, 1200],
-            &[("LBL_PORTRAIT", [10, 10, 80, 80]), ("BTN_ACTION", [1500, 1120, 80, 60])],
-        );
-        let tooltip = minimal_gui_gff([0, 0, 800, 600], &[]);
-        let resources: [(&str, Vec<u8>); 3] = [
-            (hud::HUD_BASE, base),
-            (hud::HUD_WIDE_REFERENCE, wide),
-            (hud::TOOLTIP_BASE, tooltip),
-        ];
-
-        // BIFFV1
-        let var_off = 20u32;
-        let mut data_off = var_off + (resources.len() * 16) as u32;
-        let mut bif = Vec::new();
-        bif.extend_from_slice(b"BIFFV1  ");
-        bif.extend_from_slice(&(resources.len() as u32).to_le_bytes());
-        bif.extend_from_slice(&0u32.to_le_bytes());
-        bif.extend_from_slice(&var_off.to_le_bytes());
-        for (i, (_, blob)) in resources.iter().enumerate() {
-            bif.extend_from_slice(&(i as u32).to_le_bytes());
-            bif.extend_from_slice(&data_off.to_le_bytes());
-            bif.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-            bif.extend_from_slice(&2047u32.to_le_bytes());
-            data_off += blob.len() as u32;
-        }
-        for (_, blob) in &resources {
-            bif.extend_from_slice(blob);
-        }
-        fs::create_dir_all(game.join("data")).unwrap();
-        fs::write(game.join("data/gui.bif"), &bif).unwrap();
-
-        // KEY V1
-        let bif_name = b"data\\gui.bif\0";
-        let file_off = 24u32;
-        let name_off = file_off + 12;
-        let key_off = name_off + bif_name.len() as u32;
-        let mut key = Vec::new();
-        key.extend_from_slice(b"KEY V1  ");
-        key.extend_from_slice(&1u32.to_le_bytes()); // bif_count
-        key.extend_from_slice(&(resources.len() as u32).to_le_bytes()); // key_count
-        key.extend_from_slice(&file_off.to_le_bytes());
-        key.extend_from_slice(&key_off.to_le_bytes());
-        // File entry
-        key.extend_from_slice(&(bif.len() as u32).to_le_bytes());
-        key.extend_from_slice(&name_off.to_le_bytes());
-        key.extend_from_slice(&(bif_name.len() as u16).to_le_bytes());
-        key.extend_from_slice(&1u16.to_le_bytes());
-        key.extend_from_slice(bif_name);
-        // Key entries
-        for (i, (resref, _)) in resources.iter().enumerate() {
-            let mut raw = [0u8; 16];
-            raw[..resref.len()].copy_from_slice(resref.as_bytes());
-            key.extend_from_slice(&raw);
-            key.extend_from_slice(&2047u16.to_le_bytes());
-            key.extend_from_slice(&(i as u32).to_le_bytes());
-        }
-        fs::write(game.join("chitin.key"), &key).unwrap();
-    }
-
-    fn make_synthetic_install(label: &str) -> (PathBuf, PathBuf) {
+    fn make_synthetic_install_without_archives(label: &str) -> (PathBuf, PathBuf) {
         let dir = temp_dir(label);
         patch::tests::fake_stock_exe(&dir);
-        write_synthetic_gui_archives(&dir);
         fs::write(
             dir.join("swkotor.ini"),
             "[Sound Options]\r\nMusic Volume=77\r\n\r\n[Graphics Options]\r\nWidth=800\r\nHeight=600\r\nFullScreen=1\r\n",
         )
         .unwrap();
         let history = dir.join("test-history.txt");
+        (dir, history)
+    }
+
+    fn make_synthetic_install(label: &str) -> (PathBuf, PathBuf) {
+        let (dir, history) = make_synthetic_install_without_archives(label);
+        hud::tests::write_synthetic_gui_archives(&dir);
         (dir, history)
     }
 
@@ -528,7 +396,6 @@ mod tests {
         assert_eq!(from_dir.root(), dir.as_path());
         assert_eq!(from_exe.root(), dir.as_path());
         assert_eq!(from_dir.exe_path(), from_exe.exe_path());
-        assert_eq!(from_dir.ini_path(), dir.join("swkotor.ini"));
         assert!(GameInstall::open(dir.join("missing")).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -540,57 +407,72 @@ mod tests {
         let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
 
         let initial = install.inspect().unwrap();
-        assert!(initial.exe.all_original());
-        assert!(initial.hud_installed_for.is_none());
-        assert!(initial.ini_backup.is_none());
+        assert!(initial.exe.all_stock());
+        assert_eq!(initial.hud_status, OverrideHudStatus::None);
+        assert!(initial.exe_backup.is_none());
+        assert!(!initial.ini.has_backup());
 
         // Apply all patches + 2560x1440 HUD + INI
         let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
-        let req = ApplyRequest::with_screen(patch::ALL_PATCH_IDS, screen.clone());
+        let req = ApplyRequest::with_screen(PatchId::ALL, screen);
         let out = install.apply(&req).unwrap();
-        assert_eq!(out.patches_changed.len(), patch::ALL_PATCH_IDS.len());
+        assert_eq!(out.patches_changed.len(), PatchId::ALL.len());
         assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
-        assert_eq!(out.screen_saved, Some(screen));
+        assert_eq!(out.screen, ScreenOutcome::Saved(screen));
         assert!(out.history_warning.is_none());
 
         let mid = install.inspect().unwrap();
-        assert_eq!(mid.exe.total_applied(), patch::ALL_PATCH_IDS.len());
+        assert_eq!(mid.exe.total_applied(), PatchId::ALL.len());
         assert!(mid.exe.checksum_valid);
-        assert_eq!(mid.hud_installed_for.as_deref(), Some("2560x1440"));
-        assert!(mid.ini_backup.is_some());
+        assert_eq!(mid.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
+        assert_eq!(mid.exe_backup, Some(dir.join("swkotor.exe.suite-backup")));
+        assert!(mid.ini.has_backup());
         assert!(dir.join("Override/mipc28x6.gui").is_file());
         assert!(dir.join("Override/tooltip6X4.gui").is_file());
 
         // Simulate player changing audio volume during gameplay after patching
-        let ini_after = ini::set(&fs::read_to_string(install.ini_path()).unwrap(), "Sound Options", "Music Volume", "42");
-        fs::write(install.ini_path(), &ini_after).unwrap();
+        let ini_path = dir.join("swkotor.ini");
+        let ini_after = fs::read_to_string(&ini_path)
+            .unwrap()
+            .replace("Music Volume=77", "Music Volume=42");
+        fs::write(&ini_path, &ini_after).unwrap();
 
         // Switching to built-in 1024x768 removes generated Override HUD cleanly
         let native = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
-        let out_native = install.apply(&ApplyRequest::with_screen(patch::WIDESCREEN_PATCH_IDS, native)).unwrap();
+        let out_native = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, native)).unwrap();
         assert!(out_native.patches_changed.is_empty());
         assert_eq!(
             out_native.hud,
             HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: true }
         );
+        assert_eq!(out_native.screen, ScreenOutcome::Saved(native));
         assert!(!dir.join("Override/mipc28x6.gui").exists());
+
+        // Re-applying identical built-in screen reports AlreadySet with no unnecessary INI write
+        let out_repeat = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, native)).unwrap();
+        assert_eq!(out_repeat.screen, ScreenOutcome::AlreadySet(native));
 
         // Re-install custom HUD, then run Full Undo
         install
             .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
             .unwrap();
-        assert_eq!(install.inspect().unwrap().hud_installed_for.as_deref(), Some("1920x1080"));
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
 
         let undone = install.undo_all().unwrap();
-        assert_eq!(undone.patches_restored.len(), patch::ALL_PATCH_IDS.len());
+        assert_eq!(undone.patches_restored.len(), PatchId::ALL.len());
         assert!(undone.hud_removed);
         assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
-        // Per ADR-0001, swkotor.ini preserves player edits on Full Undo while backup remains surfaced
-        let final_ini = fs::read_to_string(install.ini_path()).unwrap();
-        assert_eq!(ini::get(&final_ini, "Sound Options", "Music Volume").as_deref(), Some("42"));
-        assert!(install.inspect().unwrap().ini_backup.is_some());
+        // Per ADR-0001, swkotor.ini preserves player edits on Full Undo while backups remain surfaced
+        let final_ini = fs::read_to_string(&ini_path).unwrap();
+        assert!(final_ini.contains("Music Volume=42"));
+        let final_status = install.inspect().unwrap();
+        assert_eq!(final_status.exe_backup, Some(dir.join("swkotor.exe.suite-backup")));
+        assert!(final_status.ini.has_backup());
 
         // History file captured state transitions without touching %APPDATA%
         let hist_text = fs::read_to_string(&history).unwrap();
@@ -611,17 +493,239 @@ mod tests {
         fs::write(dir.join("Override/mipc28x6.gui"), b"FOREIGN_MOD").unwrap();
 
         let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+        let pre = install.inspect().unwrap();
+        assert_eq!(
+            pre.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+        assert_eq!(pre.history_summary(), "nothing on (original game)");
+
         let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
-        let err = install.apply(&ApplyRequest::with_screen(patch::WIDESCREEN_PATCH_IDS, screen)).unwrap_err();
+        let err = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, screen)).unwrap_err();
         assert!(err.contains("another mod"), "unexpected error: {err}");
 
         // Zero disk mutations across all artifacts
         assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
-        assert!(!patch::backup_path(install.exe_path()).exists());
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
-        assert!(!ini::backup_path(install.ini_path()).exists());
+        assert!(install.inspect().unwrap().exe_backup.is_none());
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
         assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"FOREIGN_MOD");
         assert!(!history.exists());
+
+        // Built-in HUD apply still succeeds during pure ForeignConflict and leaves foreign mod untouched
+        let builtin = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
+        let ok = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin)).unwrap();
+        assert_eq!(ok.patches_changed.len(), PatchId::WIDESCREEN.len());
+        assert_eq!(
+            ok.hud,
+            HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: false }
+        );
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"FOREIGN_MOD");
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_mismatched_conflict_aborts_custom_apply_allows_builtin_and_preserves_foreign_on_full_undo() {
+        let (dir, history) = make_synthetic_install("sha256-conflict");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        // Start with Widescreen + 1920x1080 Override HUD installed
+        let initial_screen = ScreenSettings { width: 1920, height: 1080, refresh: 60, fullscreen: true };
+        install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, initial_screen))
+            .unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
+
+        // Player drops a third-party HUD mod over mipc28x6.gui while marker and tooltip6X4.gui stay
+        fs::write(dir.join("Override/mipc28x6.gui"), b"THIRD_PARTY_HUD").unwrap();
+
+        let conflict_status = install.inspect().unwrap();
+        assert_eq!(
+            conflict_status.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: true,
+            }
+        );
+        // Patch History omits HUD entry on ForeignConflict
+        assert!(
+            !conflict_status.history_summary().contains("Made-to-fit HUD files"),
+            "unexpected HUD entry in history_summary: {}",
+            conflict_status.history_summary()
+        );
+
+        // Snapshot exe, ini, and history before custom-resolution apply attempt
+        let exe_before = fs::read(install.exe_path()).unwrap();
+        let ini_before = fs::read(dir.join("swkotor.ini")).unwrap();
+        let history_before = fs::read(&history).unwrap();
+
+        let custom = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let err = install
+            .apply(&ApplyRequest::with_screen(PatchId::ALL, custom))
+            .unwrap_err();
+        assert!(err.contains("mipc28x6.gui"), "error should name conflicting file: {err}");
+        assert!(err.contains("another mod"), "unexpected error: {err}");
+
+        // Zero writes to swkotor.exe, swkotor.ini, history, or Override/ files on pre-flight abort
+        assert_eq!(fs::read(install.exe_path()).unwrap(), exe_before);
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), ini_before);
+        assert_eq!(fs::read(&history).unwrap(), history_before);
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        // Built-in HUD apply during mixed ForeignConflict succeeds, removing only verified suite files + marker
+        let builtin = ScreenSettings { width: 1280, height: 960, refresh: 60, fullscreen: true };
+        let out = install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin))
+            .unwrap();
+        assert_eq!(
+            out.hud,
+            HudOutcome::RemovedForBuiltin { width: 1280, height: 960, removed_any: true }
+        );
+        assert_eq!(out.screen, ScreenOutcome::Saved(builtin));
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+
+        // Now test Full Undo from a mixed ForeignConflict state: restores stock exe & removes verified
+        // suite tooltip + marker while preserving the foreign-modified mipc28x6.gui untouched
+        fs::remove_file(dir.join("Override/mipc28x6.gui")).unwrap();
+        install
+            .apply(&ApplyRequest::with_hud_size(PatchId::ALL, 2560, 1440))
+            .unwrap();
+        fs::write(dir.join("Override/mipc28x6.gui"), b"PLAYER_CUSTOM_HUD").unwrap();
+
+        let undone = install.undo_all().unwrap();
+        assert_eq!(undone.patches_restored.len(), PatchId::ALL.len());
+        assert!(undone.hud_removed);
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"PLAYER_CUSTOM_HUD");
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert!(dir.join("Override").is_dir());
+        let final_st = install.inspect().unwrap();
+        assert!(final_st.exe.all_stock());
+        assert_eq!(
+            final_st.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+        assert_eq!(final_st.history_summary(), "nothing on (original game)");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_override_hud_logs_history_repairs_on_apply_and_cleans_up_on_full_undo() {
+        let (dir, history) = make_synthetic_install("incomplete-hud");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        install
+            .apply(&ApplyRequest::with_hud_size(PatchId::WIDESCREEN, 1920, 1080))
+            .unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
+        assert!(install.inspect().unwrap().history_summary().contains("Made-to-fit HUD files"));
+        assert!(
+            !install
+                .inspect()
+                .unwrap()
+                .history_summary()
+                .contains("Made-to-fit HUD files (incomplete)")
+        );
+
+        // Delete tooltip6X4.gui to produce an Incomplete Override HUD
+        fs::remove_file(dir.join("Override/tooltip6X4.gui")).unwrap();
+        let incomplete = install.inspect().unwrap();
+        assert_eq!(
+            incomplete.hud_status,
+            OverrideHudStatus::Incomplete {
+                width: 1920,
+                height: 1080,
+                missing: vec!["tooltip6X4.gui".to_string()],
+            }
+        );
+        assert!(incomplete.hud_status.has_suite_files());
+        assert!(incomplete.history_summary().contains("Made-to-fit HUD files (incomplete)"));
+
+        // Recording history (e.g. via an unrelated patch toggle) logs the incomplete HUD marker
+        install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+        let hist_text = fs::read_to_string(&history).unwrap();
+        assert!(
+            hist_text.contains("Made-to-fit HUD files (incomplete)"),
+            "history missing incomplete HUD entry:\n{hist_text}"
+        );
+
+        // Re-applying repairs the Incomplete Override HUD cleanly
+        let repaired = install
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 2560, 1440))
+            .unwrap();
+        assert_eq!(repaired.hud, HudOutcome::Installed { width: 2560, height: 1440 });
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 2560, height: 1440 }
+        );
+        assert!(dir.join("Override/mipc28x6.gui").is_file());
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        // Make it Incomplete again and verify Full Undo cleans up remaining suite file + marker
+        fs::remove_file(dir.join("Override/mipc28x6.gui")).unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Incomplete {
+                width: 2560,
+                height: 1440,
+                missing: vec!["mipc28x6.gui".to_string()],
+            }
+        );
+        let undone = install.undo_all().unwrap();
+        assert!(undone.hud_removed);
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert_eq!(install.inspect().unwrap().hud_status, OverrideHudStatus::None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_surfaces_legacy_stock_backup_paths() {
+        let (dir, _) = make_synthetic_install("legacy-backup");
+        let legacy_stock_backup = dir.join("swkotor.exe.pazaak-backup");
+        fs::write(&legacy_stock_backup, b"legacy").unwrap();
+        let ini_stock_backup = dir.join("swkotor.ini.widescreen-backup");
+        fs::write(&ini_stock_backup, b"ini").unwrap();
+
+        let status = GameInstall::open(&dir).unwrap().inspect().unwrap();
+        assert_eq!(status.exe_backup, Some(legacy_stock_backup));
+        assert_eq!(status.ini.backup, Some(ini_stock_backup));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -632,19 +736,19 @@ mod tests {
         let install = GameInstall::open(&dir).unwrap().with_history(history);
 
         // Enabling hud-routing without a resolution reports SkippedNoResolution
-        let out = install.apply(&ApplyRequest::patches(patch::WIDESCREEN_PATCH_IDS)).unwrap();
-        assert_eq!(out.patches_changed.len(), patch::WIDESCREEN_PATCH_IDS.len());
+        let out = install.apply(&ApplyRequest::patches(PatchId::WIDESCREEN)).unwrap();
+        assert_eq!(out.patches_changed.len(), PatchId::WIDESCREEN.len());
         assert_eq!(out.hud, HudOutcome::SkippedNoResolution);
-        assert!(out.screen_saved.is_none());
+        assert_eq!(out.screen, ScreenOutcome::NotRequested);
 
         // Single-patch hud-routing enable with size installs Override HUD without touching swkotor.ini
-        let stock_ini = fs::read(install.ini_path()).unwrap();
+        let stock_ini = fs::read(dir.join("swkotor.ini")).unwrap();
         let out2 = install
             .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
             .unwrap();
         assert!(out2.patches_changed.is_empty());
         assert_eq!(out2.hud, HudOutcome::Installed { width: 1920, height: 1080 });
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
 
         // Restoring just ResolutionGate leaves Override HUD alone
         let r1 = install.restore(&[PatchId::ResolutionGate]).unwrap();
@@ -659,9 +763,12 @@ mod tests {
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
         // Even if swkotor.exe is already stock, restoring widescreen still cleans orphaned suite HUD
-        let plan = hud::plan_install(install.root(), 1920, 1080).unwrap();
-        hud::commit_install(install.root(), &plan).unwrap();
-        let r3 = install.restore(patch::WIDESCREEN_PATCH_IDS).unwrap();
+        let store = OverrideStore::new(install.root());
+        let plan = store
+            .plan_install(1920, 1080, || HudTemplate::load(install.root())?.generate(1920, 1080))
+            .unwrap();
+        store.commit_install(&plan).unwrap();
+        let r3 = install.restore(PatchId::WIDESCREEN).unwrap();
         assert!(r3.hud_removed);
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
@@ -672,26 +779,190 @@ mod tests {
     fn unknown_exe_bytes_abort_before_touching_override_or_ini() {
         let (dir, history) = make_synthetic_install("exe-conflict");
         let exe_path = dir.join("swkotor.exe");
-        let mut bad_exe = fs::read(&exe_path).unwrap();
-        let off = patch::definition(PatchId::ResolutionGate).sites[0].file_offset;
-        bad_exe[off..off + 8].copy_from_slice(&[0x90; 8]);
-        fs::write(&exe_path, &bad_exe).unwrap();
+        patch::tests::corrupt_patch_site(&exe_path, PatchId::ResolutionGate);
+        let bad_exe = fs::read(&exe_path).unwrap();
         let stock_ini = fs::read(dir.join("swkotor.ini")).unwrap();
 
         let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
         let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
         let err = install
-            .apply(&ApplyRequest::with_screen(patch::WIDESCREEN_PATCH_IDS, screen))
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, screen))
             .unwrap_err();
         assert!(err.contains("unexpected bytes"), "unexpected error: {err}");
 
         // Zero disk mutations across exe, Override, INI, and history
         assert_eq!(fs::read(&exe_path).unwrap(), bad_exe);
-        assert!(!patch::backup_path(&exe_path).exists());
+        assert!(install.inspect().unwrap().exe_backup.is_none());
+        assert!(patch::find_backup(&exe_path).is_none());
         assert!(!dir.join("Override").exists());
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
-        assert!(!ini::backup_path(install.ini_path()).exists());
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
         assert!(!history.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_ini_aborts_apply_in_preflight_with_zero_disk_writes_while_inspect_stays_non_fatal() {
+        let (dir, history) = make_synthetic_install("unreadable-ini-preflight");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let ini_path = dir.join("swkotor.ini");
+        fs::remove_file(&ini_path).unwrap();
+        fs::create_dir(&ini_path).unwrap();
+
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        // Inspect succeeds for swkotor.exe and Override/ while surfacing unreadable swkotor.ini.
+        let status = install.inspect().unwrap();
+        assert!(status.exe.all_stock());
+        assert_eq!(status.hud_status, OverrideHudStatus::None);
+        assert!(status.ini.settings.is_err());
+        assert!(install.inspect_ini().settings.is_err());
+
+        // Apply with screen fails in pre-flight before touching swkotor.exe, Override/, or history.
+        let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let err = install
+            .apply(&ApplyRequest::with_screen(PatchId::ALL, screen))
+            .unwrap_err();
+        assert!(err.contains("swkotor.ini"), "unexpected error: {err}");
+
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert!(patch::find_backup(install.exe_path()).is_none());
+        assert!(!dir.join("Override").exists());
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
+        assert!(!history.exists());
+        assert!(ini_path.is_dir());
+
+        // Typed enable_hud_in_screenshots also fails closed while unreadable, then succeeds once fixed.
+        assert!(install.enable_hud_in_screenshots().is_err());
+        fs::remove_dir(&ini_path).unwrap();
+        fs::write(&ini_path, "[Game Options]\r\nMouse Look=0\r\n").unwrap();
+        assert_eq!(install.enable_hud_in_screenshots().unwrap(), IniCommit::Written);
+        assert_eq!(install.enable_hud_in_screenshots().unwrap(), IniCommit::Unchanged);
+        assert_eq!(install.inspect_ini().settings.unwrap().hud_in_screenshots, Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_hud_and_builtin_workflows_perform_zero_archive_io() {
+        let (dir, history) = make_synthetic_install_without_archives("no-archives");
+        assert!(!dir.join("chitin.key").exists());
+        assert!(!dir.join("data/gui.bif").exists());
+
+        let install = GameInstall::open(&dir).unwrap().with_history(history);
+        assert!(install.inspect().unwrap().exe.all_stock());
+
+        // Non-HUD apply (Pazaak + Stability) succeeds without base GUI archives
+        let pazaak = install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+        assert_eq!(pazaak.patches_changed.len(), PatchId::PAZAAK.len());
+        assert_eq!(pazaak.hud, HudOutcome::Unchanged);
+
+        // Built-in HUD apply succeeds without reading base GUI archives
+        let builtin = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
+        let ws = install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin))
+            .unwrap();
+        assert_eq!(ws.patches_changed.len(), PatchId::WIDESCREEN.len());
+        assert_eq!(
+            ws.hud,
+            HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: false }
+        );
+
+        // Restore and Full Undo succeed without archives
+        let restored = install.restore(PatchId::WIDESCREEN).unwrap();
+        assert_eq!(restored.patches_restored.len(), PatchId::WIDESCREEN.len());
+        let undone = install.undo_all().unwrap();
+        assert_eq!(undone.patches_restored.len(), PatchId::PAZAAK.len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hud_template_cache_is_shared_across_clones_and_survives_archive_removal() {
+        let (dir, _) = make_synthetic_install("cache-reuse");
+        let install = GameInstall::open(&dir).unwrap();
+        let cloned = install.clone();
+
+        // Populate cache lazily via preview_hud
+        let preview = install.preview_hud(1920, 1080, true).unwrap();
+        assert_eq!(preview.canvas, (1920, 1080));
+        assert_eq!(preview.kind, hud::PreviewLayoutKind::Generated);
+
+        // Remove archive files completely from disk
+        fs::remove_file(dir.join("chitin.key")).unwrap();
+        fs::remove_file(dir.join("data/gui.bif")).unwrap();
+
+        // Subsequent previews on both original and cloned handle reuse the cached template
+        let preview_wide = install.preview_hud(2560, 1440, true).unwrap();
+        assert_eq!(preview_wide.canvas, (2560, 1440));
+        let preview_builtin = cloned.preview_hud(1600, 1200, false).unwrap();
+        assert_eq!(preview_builtin.canvas, (1600, 1200));
+        assert_eq!(preview_builtin.kind, hud::PreviewLayoutKind::Builtin);
+
+        // Custom-resolution apply on cloned handle reuses the exact same cached template
+        let out = cloned
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 2560, 1440))
+            .unwrap();
+        assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
+        assert!(dir.join("Override/mipc28x6.gui").is_file());
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // Reverse order: populate cache via custom apply first, then remove archives and preview
+        let (dir2, _) = make_synthetic_install("cache-apply-first");
+        let install2 = GameInstall::open(&dir2).unwrap();
+        let cloned2 = install2.clone();
+        let out2 = install2
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+            .unwrap();
+        assert_eq!(out2.hud, HudOutcome::Installed { width: 1920, height: 1080 });
+
+        fs::remove_file(dir2.join("chitin.key")).unwrap();
+        fs::remove_file(dir2.join("data/gui.bif")).unwrap();
+
+        let p2 = cloned2.preview_hud(2560, 1440, true).unwrap();
+        assert_eq!(p2.canvas, (2560, 1440));
+        assert_eq!(p2.kind, hud::PreviewLayoutKind::Generated);
+
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn archive_load_errors_stay_cached_until_fresh_open() {
+        let (dir, _) = make_synthetic_install_without_archives("error-cache");
+        let install = GameInstall::open(&dir).unwrap();
+        let cloned = install.clone();
+
+        // Exe inspection still succeeds when archives are absent
+        assert!(install.inspect().unwrap().exe.all_stock());
+
+        // First preview fails and caches the error
+        let first_err = install.preview_hud(1920, 1080, true).unwrap_err();
+        assert!(first_err.contains("chitin.key"), "unexpected error: {first_err}");
+
+        // Restore valid archives on disk
+        hud::tests::write_synthetic_gui_archives(&dir);
+
+        // Existing handles keep returning the cached error without re-reading disk
+        assert_eq!(install.preview_hud(2560, 1440, true).unwrap_err(), first_err);
+        assert_eq!(cloned.preview_hud(1920, 1080, false).unwrap_err(), first_err);
+        assert_eq!(
+            install
+                .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+                .unwrap_err(),
+            first_err
+        );
+
+        // Re-opening GameInstall clears the cache and loads the newly available archives
+        let reopened = GameInstall::open(&dir).unwrap();
+        let preview = reopened.preview_hud(1920, 1080, true).unwrap();
+        assert_eq!(preview.canvas, (1920, 1080));
+        let out = reopened
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
+            .unwrap();
+        assert_eq!(out.hud, HudOutcome::Installed { width: 1920, height: 1080 });
 
         let _ = fs::remove_dir_all(&dir);
     }

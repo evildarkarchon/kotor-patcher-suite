@@ -1,11 +1,16 @@
 //! Stability, NVIDIA OpenGL Profile, and Experimental Executable Fixes view.
 
-use crate::nvidia;
-use crate::patch::{self, PatchId};
+use crate::nvidia::UndoState;
+use crate::patch::PatchId;
 use crate::prefs;
 use crate::ui::theme;
 use crate::ui::{Note, SuiteApp};
 use eframe::egui::{self, RichText};
+
+enum NvidiaAction {
+    Apply,
+    Restore,
+}
 
 pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
     // --- Card 1: NVIDIA OpenGL Driver Profile ---
@@ -16,11 +21,11 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                 theme::section_header(
                     ui,
                     "NVIDIA Driver Profile (swkotor.exe)",
-                    Some("Per-program OpenGL settings applied via NVAPI DRS — identical to NVIDIA Control Panel Program Settings. Previous values are saved for one-click restore."),
+                    Some("Per-program OpenGL settings applied via NVAPI DRS — identical to NVIDIA Control Panel Program Settings. Previous values are saved to a Driver Undo Snapshot for one-click restore."),
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(Ok(st)) = &app.nvidia {
+                if let Some(Ok(st)) = &app.nvidia_status {
                     if st.is_safe() {
                         theme::pill(ui, "Old-Game Safe", theme::OK);
                     } else {
@@ -30,32 +35,19 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             });
         });
 
-        let mut refresh_nv = false;
-        match &app.nvidia {
+        let mut action: Option<NvidiaAction> = None;
+        match &app.nvidia_status {
             Some(Ok(st)) => {
                 theme::sub_card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    for (label, ok, val, id_hex) in [
-                        (
-                            "Threaded optimization",
-                            st.threaded == Some(2),
-                            nvidia::describe(nvidia::THREADED_OPTIMIZATION, st.threaded),
-                            "0x20C1221E",
-                        ),
-                        (
-                            "Vulkan/OpenGL present method",
-                            st.present == Some(0),
-                            nvidia::describe(nvidia::PRESENT_METHOD, st.present),
-                            "0x20D690F8",
-                        ),
-                    ] {
+                    for setting in &st.settings {
                         ui.horizontal(|ui| {
-                            ui.add_sized([230.0, 22.0], egui::Label::new(RichText::new(label).strong()));
-                            let (glyph, col) = if ok { ("●", theme::OK) } else { ("▲", theme::WARN) };
+                            ui.add_sized([230.0, 22.0], egui::Label::new(RichText::new(setting.label).strong()));
+                            let (glyph, col) = if setting.is_safe { ("●", theme::OK) } else { ("▲", theme::WARN) };
                             ui.label(RichText::new(glyph).size(12.0).color(col));
-                            ui.label(RichText::new(val).size(13.0));
+                            ui.label(RichText::new(&setting.value_description).size(13.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                theme::code_pill(ui, id_hex);
+                                theme::code_pill(ui, setting.hex_id);
                             });
                         });
                     }
@@ -69,30 +61,113 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     }
                 });
 
-                ui.add_space(8.0);
+                struct UndoControls {
+                    corrupt_banner: Option<String>,
+                    can_apply: bool,
+                    can_restore: bool,
+                    apply_hover: Option<&'static str>,
+                    apply_disabled_hover: Option<String>,
+                    restore_hover: Option<&'static str>,
+                    restore_disabled_hover: Option<String>,
+                }
+
                 let is_safe = st.is_safe();
+                let controls = match &st.undo {
+                    UndoState::None => UndoControls {
+                        corrupt_banner: None,
+                        can_apply: !is_safe,
+                        can_restore: false,
+                        apply_hover: Some(
+                            "Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.",
+                        ),
+                        apply_disabled_hover: is_safe.then(|| {
+                            "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                        }),
+                        restore_hover: None,
+                        restore_disabled_hover: Some(
+                            "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
+                                .to_string(),
+                        ),
+                    },
+                    UndoState::Available => UndoControls {
+                        corrupt_banner: None,
+                        can_apply: !is_safe,
+                        can_restore: true,
+                        apply_hover: Some(
+                            "Applies old-game-safe OpenGL settings for swkotor.exe while preserving your existing Driver Undo Snapshot.",
+                        ),
+                        apply_disabled_hover: is_safe.then(|| {
+                            "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                        }),
+                        restore_hover: Some(
+                            "Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.",
+                        ),
+                        restore_disabled_hover: None,
+                    },
+                    UndoState::Corrupt { path, reason } => UndoControls {
+                        corrupt_banner: Some(format!(
+                            "Corrupt Driver Undo Snapshot at {} ({reason}). Inspect or remove this file, then click Refresh or re-open this tab before applying or restoring NVIDIA settings.",
+                            path.display()
+                        )),
+                        can_apply: false,
+                        can_restore: false,
+                        apply_hover: None,
+                        apply_disabled_hover: Some(format!(
+                            "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before applying NVIDIA settings.",
+                            path.display()
+                        )),
+                        restore_hover: None,
+                        restore_disabled_hover: Some(format!(
+                            "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before restoring NVIDIA settings.",
+                            path.display()
+                        )),
+                    },
+                };
+
+                if let Some(banner) = &controls.corrupt_banner {
+                    ui.add_space(6.0);
+                    theme::status_line(ui, false, banner);
+                }
+
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!is_safe, theme::primary_button("Apply Old-Game-Safe NVIDIA Settings", 250.0))
-                        .clicked()
-                    {
-                        app.push_result(nvidia::make_safe());
-                        refresh_nv = true;
+                    let mut apply_resp = ui.add_enabled(
+                        controls.can_apply,
+                        theme::primary_button("Apply Old-Game-Safe NVIDIA Settings", 250.0),
+                    );
+                    if let Some(tip) = controls.apply_hover {
+                        apply_resp = apply_resp.on_hover_text(tip);
                     }
-                    if ui
-                        .add_enabled(prefs::has_nvidia_undo(), theme::secondary_button("Restore Previous Settings", 190.0))
-                        .clicked()
-                    {
-                        app.push_result(nvidia::put_back());
-                        refresh_nv = true;
+                    if let Some(tip) = controls.apply_disabled_hover {
+                        apply_resp = apply_resp.on_disabled_hover_text(tip);
+                    }
+                    if apply_resp.clicked() {
+                        action = Some(NvidiaAction::Apply);
+                    }
+
+                    let mut restore_resp = ui.add_enabled(
+                        controls.can_restore,
+                        theme::secondary_button("Restore Previous Settings", 190.0),
+                    );
+                    if let Some(tip) = controls.restore_hover {
+                        restore_resp = restore_resp.on_hover_text(tip);
+                    }
+                    if let Some(tip) = controls.restore_disabled_hover {
+                        restore_resp = restore_resp.on_disabled_hover_text(tip);
+                    }
+                    if restore_resp.clicked() {
+                        action = Some(NvidiaAction::Restore);
                     }
                 });
             }
             Some(Err(e)) => theme::status_line(ui, false, e),
             None => {}
         }
-        if refresh_nv {
-            app.nvidia = Some(nvidia::read_status());
+
+        match action {
+            Some(NvidiaAction::Apply) => app.apply_nvidia_safe(),
+            Some(NvidiaAction::Restore) => app.restore_nvidia(),
+            None => {}
         }
     });
 
@@ -111,8 +186,8 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         let mut play_with_changed = false;
 
         if let Some(Ok(r)) = &app.report {
-            for &id in patch::STABILITY_PATCH_IDS {
-                let def = patch::definition(id);
+            for &id in PatchId::STABILITY {
+                let meta = id.meta();
                 let st = r.state(id);
                 let mut on = st.is_applied();
 
@@ -121,12 +196,12 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     ui.horizontal(|ui| {
                         let resp = ui.add_enabled(
                             st.is_modifiable(),
-                            egui::Checkbox::new(&mut on, RichText::new(def.name).size(14.0).strong()),
+                            egui::Checkbox::new(&mut on, RichText::new(meta.name).size(14.0).strong()),
                         );
                         if resp.changed() {
                             pending_toggle = Some((id, on));
                         }
-                        if def.experimental {
+                        if meta.experimental {
                             theme::pill(ui, "Experimental", theme::WARN);
                         } else {
                             theme::pill(ui, "Recommended", theme::OK);
@@ -136,19 +211,19 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         });
                     });
                     ui.add_space(3.0);
-                    ui.label(RichText::new(def.explanation).size(12.5).color(theme::MUTED));
+                    ui.label(RichText::new(meta.explanation).size(12.5).color(theme::MUTED));
                     ui.add_space(5.0);
                     ui.horizontal(|ui| {
-                        let mut with_suite = app.play_with.iter().any(|s| s == def.slug);
+                        let mut with_suite = app.play_with.iter().any(|s| s == meta.slug);
                         if ui.checkbox(&mut with_suite, "Include in Apply Suite").changed() {
-                            app.play_with.retain(|s| s != def.slug);
+                            app.play_with.retain(|s| s != meta.slug);
                             if with_suite {
-                                app.play_with.push(def.slug.to_string());
+                                app.play_with.push(meta.slug.to_string());
                             }
                             play_with_changed = true;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            theme::code_pill(ui, &def.addresses());
+                            theme::code_pill(ui, meta.addresses);
                         });
                     });
                 });

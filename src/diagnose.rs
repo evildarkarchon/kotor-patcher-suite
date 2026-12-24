@@ -1,5 +1,6 @@
 //! Input, overlay, screenshot, and Windows Event Log crash diagnostics for `swkotor.exe`.
 
+use crate::ini::{IniSnapshot, LookAboutKeys};
 use crate::prefs::{DateTime, PatchHistory};
 use std::path::Path;
 
@@ -16,10 +17,11 @@ pub enum AccessibilityKey {
     StickyKeys,
 }
 
-/// Read-only boundary for external operating-system diagnostic queries.
+/// Read-only seam for external operating-system diagnostic queries.
 ///
-/// Local filesystem operations (`swkotor.ini` reads, **Game Installation** write-access probes)
-/// and standalone shell launches (`open_keyboard_settings`) stay outside this seam.
+/// Local **Game Installation** write-access probes and standalone shell launches
+/// (`open_keyboard_settings`) stay outside this seam; `swkotor.ini` settings cross into
+/// [`DiagnosticsSnapshot::capture`] as an already-inspected [`IniSnapshot`].
 pub trait HostEnv {
     /// Returns executable names of currently running host processes.
     fn process_names(&self) -> Vec<String>;
@@ -135,9 +137,8 @@ impl HostEnv for MockHost {
 /// **Game Installation** inputs used when capturing a [`DiagnosticsSnapshot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GameDiagnosticsInput<'a> {
-    pub ini_path: &'a Path,
+    pub ini: &'a IniSnapshot,
     pub large_address_aware: bool,
-    pub hud_in_screenshots: Option<bool>,
     pub any_patch_applied: bool,
 }
 
@@ -145,25 +146,20 @@ pub struct GameDiagnosticsInput<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagnosticsSnapshot {
     pub interfering_overlays: Vec<String>,
-    pub hud_in_screenshots: Option<bool>,
     pub input_checks: Vec<Item>,
     pub screenshot_checks: Vec<Item>,
 }
 
 impl DiagnosticsSnapshot {
-    /// Captures a unified snapshot using at most one process scan and at most one `swkotor.ini` read.
+    /// Captures a unified snapshot using at most one process scan and zero `swkotor.ini`
+    /// filesystem reads.
     pub fn capture(install: Option<&GameDiagnosticsInput<'_>>, host: &dyn HostEnv) -> Self {
         let interfering_overlays = detect_interfering_overlays(&host.process_names());
-        let ini_text = install.and_then(|game| std::fs::read_to_string(game.ini_path).ok());
-        let hud_in_screenshots = install.and_then(|game| match ini_text.as_deref() {
-            Some(text) => crate::ini::parse_hud_in_screenshots(text),
-            None => game.hud_in_screenshots,
-        });
         let mut input_checks = Vec::new();
         let mut screenshot_checks = Vec::new();
 
         match install {
-            Some(_) => push_ini_input_checks(&mut input_checks, ini_text.as_deref()),
+            Some(game) => push_ini_input_checks(&mut input_checks, game.ini),
             None => input_checks.push(Item {
                 ok: false,
                 text: "Select a valid Game Installation to check swkotor.ini mouse-look and keymapping settings.".into(),
@@ -207,14 +203,14 @@ impl DiagnosticsSnapshot {
             "can steal focus during capture",
         ));
         match install {
-            Some(game) => push_install_screenshot_checks(&mut screenshot_checks, game, hud_in_screenshots),
+            Some(game) => push_install_screenshot_checks(&mut screenshot_checks, game),
             None => screenshot_checks.push(Item {
                 ok: false,
                 text: "Select a valid Game Installation to check Large Address Aware and GUIsInScreenShot settings.".into(),
             }),
         }
 
-        Self { interfering_overlays, hud_in_screenshots, input_checks, screenshot_checks }
+        Self { interfering_overlays, input_checks, screenshot_checks }
     }
 }
 
@@ -260,41 +256,42 @@ fn interfering_overlay_item(overlays: &[String], impact: &str) -> Item {
     }
 }
 
-fn push_ini_input_checks(items: &mut Vec<Item>, ini_text: Option<&str>) {
-    let get = |section: &str, key: &str| ini_text.and_then(|t| crate::ini::get(t, section, key));
+fn push_ini_input_checks(items: &mut Vec<Item>, ini: &IniSnapshot) {
+    let settings = match &ini.settings {
+        Ok(s) => s,
+        Err(reason) => {
+            items.push(Item {
+                ok: false,
+                text: format!(
+                    "Could not read swkotor.ini ({reason}); Mouse Look and look-about hold keys could not be checked."
+                ),
+            });
+            return;
+        }
+    };
 
-    let mouse_look = get("Game Options", "Mouse Look").and_then(|v| v.parse::<i32>().ok());
-    items.push(match mouse_look {
-        Some(0) => Item { ok: true, text: "Mouse Look is off in swkotor.ini.".into() },
-        Some(_) => Item {
+    items.push(match settings.mouse_look {
+        Some(false) => Item { ok: true, text: "Mouse Look is off in swkotor.ini.".into() },
+        Some(true) => Item {
             ok: false,
             text: "Mouse Look is ON in swkotor.ini (mouse rotates camera and movement keys strafe).".into(),
         },
         None => Item { ok: true, text: "Mouse Look is unset (defaults to off).".into() },
     });
 
-    let left = get("Keymapping", "Action219");
-    let right = get("Keymapping", "Action220");
-    let default_keys = matches!((left.as_deref(), right.as_deref()), (None | Some("28"), None | Some("29")));
-    items.push(if default_keys {
-        Item { ok: true, text: "Look-about hold keys are default (Left / Right Ctrl).".into() }
-    } else {
-        Item {
+    items.push(match &settings.look_about_keys {
+        LookAboutKeys::Default => Item {
+            ok: true,
+            text: "Look-about hold keys are default (Left / Right Ctrl).".into(),
+        },
+        remapped @ LookAboutKeys::Remapped { .. } => Item {
             ok: false,
-            text: format!(
-                "Look-about hold keys remapped (Action219={}, Action220={}).",
-                left.as_deref().unwrap_or("default"),
-                right.as_deref().unwrap_or("default"),
-            ),
-        }
+            text: format!("Look-about hold keys remapped ({remapped})."),
+        },
     });
 }
 
-fn push_install_screenshot_checks(
-    items: &mut Vec<Item>,
-    game: &GameDiagnosticsInput<'_>,
-    hud_in_screenshots: Option<bool>,
-) {
+fn push_install_screenshot_checks(items: &mut Vec<Item>, game: &GameDiagnosticsInput<'_>) {
     items.push(if game.large_address_aware {
         Item { ok: true, text: "Large Address Aware enabled (game can use up to 4 GB).".into() }
     } else {
@@ -303,11 +300,17 @@ fn push_install_screenshot_checks(
             text: "Game is limited to 2 GB; high-res screenshots allocate large unchecked buffers.".into(),
         }
     });
-    items.push(match hud_in_screenshots {
-        Some(true) => Item { ok: true, text: "GUIsInScreenShot=1 (uses safer direct framebuffer capture).".into() },
-        _ => Item {
+    items.push(match &game.ini.settings {
+        Ok(s) if s.hud_in_screenshots == Some(true) => {
+            Item { ok: true, text: "GUIsInScreenShot=1 (uses safer direct framebuffer capture).".into() }
+        }
+        Ok(_) => Item {
             ok: false,
             text: "GUIsInScreenShot is off: no-HUD capture re-renders the scene and can crash on menus/loading.".into(),
+        },
+        Err(reason) => Item {
+            ok: false,
+            text: format!("Could not read swkotor.ini ({reason}); GUIsInScreenShot could not be checked."),
         },
     });
     if game.any_patch_applied {
@@ -1245,52 +1248,80 @@ mod tests {
     }
 
     #[test]
-    fn capture_parses_mouse_look_and_keymapping_from_ini() {
-        let dir = temp_dir("ini");
-        let ini_path = dir.join("swkotor.ini");
+    fn capture_reports_mouse_look_keymapping_and_unreadable_ini_in_memory() {
+        use crate::ini::IniSettings;
         let host = MockHost::default();
-        let input = GameDiagnosticsInput {
-            ini_path: &ini_path,
+
+        // Missing / unset INI -> Mouse Look unset (defaults to off) and default look-about hold keys.
+        let unset = IniSnapshot::default();
+        let unset_input = GameDiagnosticsInput {
+            ini: &unset,
             large_address_aware: true,
-            hud_in_screenshots: Some(true),
             any_patch_applied: false,
         };
-
-        // Missing INI -> Mouse Look unset (defaults to off) and default look-about hold keys.
-        let unset_snap = DiagnosticsSnapshot::capture(Some(&input), &host);
+        let unset_snap = DiagnosticsSnapshot::capture(Some(&unset_input), &host);
         assert!(unset_snap.input_checks.iter().any(|i| i.ok && i.text.contains("Mouse Look is unset")));
         assert!(unset_snap.input_checks.iter().any(|i| i.ok && i.text.contains("Look-about hold keys are default")));
 
-        // Mouse Look off + explicit default keys (28 / 29).
-        fs::write(&ini_path, "[Game Options]\nMouse Look=0\n\n[Keymapping]\nAction219=28\nAction220=29\n").unwrap();
-        let off_snap = DiagnosticsSnapshot::capture(Some(&input), &host);
+        // Mouse Look off + default keys.
+        let off = IniSnapshot::readable(IniSettings {
+            mouse_look: Some(false),
+            look_about_keys: LookAboutKeys::Default,
+            ..Default::default()
+        });
+        let off_input = GameDiagnosticsInput { ini: &off, large_address_aware: true, any_patch_applied: false };
+        let off_snap = DiagnosticsSnapshot::capture(Some(&off_input), &host);
         assert!(off_snap.input_checks.iter().any(|i| i.ok && i.text.contains("Mouse Look is off in swkotor.ini")));
         assert!(off_snap.input_checks.iter().any(|i| i.ok && i.text.contains("Look-about hold keys are default")));
 
         // Mouse Look ON + both keys remapped.
-        fs::write(&ini_path, "[Game Options]\nMouse Look=1\n\n[Keymapping]\nAction219=42\nAction220=54\n").unwrap();
-        let on_snap = DiagnosticsSnapshot::capture(Some(&input), &host);
+        let on = IniSnapshot::readable(IniSettings {
+            mouse_look: Some(true),
+            look_about_keys: LookAboutKeys::Remapped { left: Some("42".into()), right: Some("54".into()) },
+            ..Default::default()
+        });
+        let on_input = GameDiagnosticsInput { ini: &on, large_address_aware: true, any_patch_applied: false };
+        let on_snap = DiagnosticsSnapshot::capture(Some(&on_input), &host);
         assert!(on_snap.input_checks.iter().any(|i| !i.ok && i.text.contains("Mouse Look is ON in swkotor.ini")));
         assert!(on_snap.input_checks.iter().any(|i| !i.ok && i.text.contains("Action219=42, Action220=54")));
 
-        // Only one key remapped, the other omitted -> reports "default" for missing key.
-        fs::write(&ini_path, "[Game Options]\nMouse Look=0\n\n[Keymapping]\nAction219=42\n").unwrap();
-        let partial_snap = DiagnosticsSnapshot::capture(Some(&input), &host);
+        // Only one key remapped -> reports "default" for missing key.
+        let partial = IniSnapshot::readable(IniSettings {
+            mouse_look: Some(false),
+            look_about_keys: LookAboutKeys::Remapped { left: Some("42".into()), right: None },
+            ..Default::default()
+        });
+        let partial_input = GameDiagnosticsInput { ini: &partial, large_address_aware: true, any_patch_applied: false };
+        let partial_snap = DiagnosticsSnapshot::capture(Some(&partial_input), &host);
         assert!(partial_snap.input_checks.iter().any(|i| !i.ok && i.text.contains("Action219=42, Action220=default")));
 
-        let _ = fs::remove_dir_all(&dir);
+        // Unreadable swkotor.ini -> explicit warning in BOTH input_checks and screenshot_checks.
+        let unreadable = IniSnapshot::unreadable("permission denied");
+        let unreadable_input = GameDiagnosticsInput {
+            ini: &unreadable,
+            large_address_aware: true,
+            any_patch_applied: false,
+        };
+        let unreadable_snap = DiagnosticsSnapshot::capture(Some(&unreadable_input), &host);
+        assert!(unreadable_snap.input_checks.iter().any(|i| {
+            !i.ok && i.text.contains("Could not read swkotor.ini") && i.text.contains("permission denied")
+        }));
+        assert!(!unreadable_snap.input_checks.iter().any(|i| i.text.contains("Mouse Look is unset")));
+        assert!(unreadable_snap.screenshot_checks.iter().any(|i| {
+            !i.ok && i.text.contains("Could not read swkotor.ini") && i.text.contains("permission denied")
+        }));
+        assert!(!unreadable_snap.screenshot_checks.iter().any(|i| i.text.contains("GUIsInScreenShot is off")));
     }
 
     #[test]
     fn capture_reports_install_screenshot_and_memory_checks() {
-        let dir = temp_dir("screenshot");
-        let ini_path = dir.join("swkotor.ini");
+        use crate::ini::IniSettings;
         let host = MockHost::default();
 
+        let hud_on = IniSnapshot::readable(IniSettings { hud_in_screenshots: Some(true), ..Default::default() });
         let patched = GameDiagnosticsInput {
-            ini_path: &ini_path,
+            ini: &hud_on,
             large_address_aware: true,
-            hud_in_screenshots: Some(true),
             any_patch_applied: true,
         };
         let patched_snap = DiagnosticsSnapshot::capture(Some(&patched), &host);
@@ -1299,10 +1330,10 @@ mod tests {
         assert!(patched_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
         assert!(patched_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("do not alter screenshot code")));
 
+        let hud_off = IniSnapshot::readable(IniSettings { hud_in_screenshots: Some(false), ..Default::default() });
         let stock_off = GameDiagnosticsInput {
-            ini_path: &ini_path,
+            ini: &hud_off,
             large_address_aware: false,
-            hud_in_screenshots: Some(false),
             any_patch_applied: false,
         };
         let stock_snap = DiagnosticsSnapshot::capture(Some(&stock_off), &host);
@@ -1311,65 +1342,15 @@ mod tests {
         assert!(stock_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
         assert!(!stock_snap.screenshot_checks.iter().any(|i| i.text.contains("do not alter screenshot code")));
 
-        let unset_hud = GameDiagnosticsInput {
-            ini_path: &ini_path,
+        let hud_unset = IniSnapshot::default();
+        let unset_input = GameDiagnosticsInput {
+            ini: &hud_unset,
             large_address_aware: true,
-            hud_in_screenshots: None,
             any_patch_applied: false,
         };
-        let unset_snap = DiagnosticsSnapshot::capture(Some(&unset_hud), &host);
+        let unset_snap = DiagnosticsSnapshot::capture(Some(&unset_input), &host);
         assert_eq!(host.process_names_call_count(), 3);
         assert!(unset_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn capture_picks_up_external_gui_in_screenshot_edits_and_falls_back_when_missing() {
-        let dir = temp_dir("external-gui-screenshot");
-        let ini_path = dir.join("swkotor.ini");
-        let host = MockHost::default();
-
-        // External edit enables GUIsInScreenShot=1 despite stale cached input Some(false).
-        fs::write(&ini_path, "[Game Options]\nGUIsInScreenShot=1\n").unwrap();
-        let stale_off = GameDiagnosticsInput {
-            ini_path: &ini_path,
-            large_address_aware: true,
-            hud_in_screenshots: Some(false),
-            any_patch_applied: false,
-        };
-        let enabled_snap = DiagnosticsSnapshot::capture(Some(&stale_off), &host);
-        assert_eq!(enabled_snap.hud_in_screenshots, Some(true));
-        assert!(enabled_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
-
-        // External edit disables GUIsInScreenShot=0 despite stale cached input Some(true).
-        fs::write(&ini_path, "[Game Options]\nGUIsInScreenShot=0\n").unwrap();
-        let stale_on = GameDiagnosticsInput {
-            ini_path: &ini_path,
-            large_address_aware: true,
-            hud_in_screenshots: Some(true),
-            any_patch_applied: false,
-        };
-        let disabled_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
-        assert_eq!(disabled_snap.hud_in_screenshots, Some(false));
-        assert!(disabled_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
-
-        // External edit removes GUIsInScreenShot from an existing swkotor.ini despite stale Some(true).
-        fs::write(&ini_path, "[Game Options]\nMouse Look=0\n").unwrap();
-        let removed_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
-        assert_eq!(removed_snap.hud_in_screenshots, None);
-        assert!(removed_snap.screenshot_checks.iter().any(|i| !i.ok && i.text.contains("GUIsInScreenShot is off")));
-
-        // Missing/unreadable swkotor.ini preserves fallback to GameDiagnosticsInput.hud_in_screenshots.
-        fs::remove_file(&ini_path).unwrap();
-        let fallback_snap = DiagnosticsSnapshot::capture(Some(&stale_on), &host);
-        assert_eq!(fallback_snap.hud_in_screenshots, Some(true));
-        assert!(fallback_snap.screenshot_checks.iter().any(|i| i.ok && i.text.contains("GUIsInScreenShot=1")));
-
-        // No Game Installation yields None.
-        assert_eq!(DiagnosticsSnapshot::capture(None, &host).hud_in_screenshots, None);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

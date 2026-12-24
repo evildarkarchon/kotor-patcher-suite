@@ -13,12 +13,12 @@ mod ini;
 mod install;
 mod nvidia;
 mod patch;
-mod pe;
 mod prefs;
 mod ui;
-mod x86;
 
-use crate::install::{ApplyRequest, GameInstall, HudOutcome};
+use crate::hud::OverrideHudStatus;
+use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
+use crate::patch::PatchId;
 use std::path::PathBuf;
 
 /// Frames drawn before capturing in `--screenshot` mode.
@@ -79,26 +79,7 @@ fn maybe_run_cli(args: &[String]) -> Option<i32> {
             print_help();
             Some(0)
         }
-        "--nvidia-status" => {
-            match nvidia::read_status() {
-                Ok(st) => {
-                    println!("profile for swkotor.exe: {}", st.has_profile);
-                    println!(
-                        "threaded optimization: {}",
-                        nvidia::describe(nvidia::THREADED_OPTIMIZATION, st.threaded)
-                    );
-                    println!(
-                        "present method: {}",
-                        nvidia::describe(nvidia::PRESENT_METHOD, st.present)
-                    );
-                    Some(0)
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    Some(1)
-                }
-            }
-        }
+        "--nvidia-status" => Some(cli_nvidia_status()),
         "status" => Some(cli_status(&args[1..])),
         "apply" => Some(cli_apply(&args[1..])),
         "restore" => Some(cli_restore(&args[1..])),
@@ -163,40 +144,93 @@ fn cli_status(args: &[String]) -> i32 {
     println!(
         "  PE checksum: {}   Backup: {}",
         if report.checksum_valid { "valid" } else { "mismatch" },
-        report
-            .backup_path
+        status
+            .exe_backup
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .unwrap_or("none")
     );
-    if let Some(size) = &status.hud_installed_for {
-        println!("  Override HUD: installed for {size}");
+    if let Some(line) = format_cli_override_hud_status(&status.hud_status) {
+        println!("  {line}");
     }
-    if let Some(screen) = &status.screen {
-        println!(
-            "  swkotor.ini: {}x{} @ {} Hz ({}){}",
-            screen.width,
-            screen.height,
-            screen.refresh,
-            if screen.fullscreen { "full screen" } else { "windowed" },
-            status
-                .ini_backup
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|b| format!("   INI backup: {b}"))
-                .unwrap_or_default()
-        );
-    } else if let Some(b) = status.ini_backup.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
-        println!("  INI backup: {b}");
+    if let Some(line) = format_cli_ini_status(&status.ini) {
+        println!("  {line}");
     }
-    for &id in patch::ALL_PATCH_IDS {
-        let def = patch::definition(id);
+    for &id in PatchId::ALL {
+        let meta = id.meta();
         let st = report.state(id);
-        println!("  {:22} [{:16}] {:10} {}", def.slug, def.category.label(), st.label(), def.name);
+        println!("  {:22} [{:16}] {:10} {}", meta.slug, meta.category.label(), st.label(), meta.name);
     }
     0
+}
+
+fn format_cli_ini_status(ini: &ini::IniSnapshot) -> Option<String> {
+    let backup = ini.backup_file_name();
+    match &ini.settings {
+        Ok(settings) => match (settings.screen, backup) {
+            (Some(screen), Some(b)) => Some(format!("swkotor.ini: {screen}   Stock Backup: {b}")),
+            (Some(screen), None) => Some(format!("swkotor.ini: {screen}")),
+            (None, Some(b)) => Some(format!("Stock Backup: {b}")),
+            (None, None) => None,
+        },
+        Err(reason) => match backup {
+            Some(b) => Some(format!("swkotor.ini: unreadable ({reason})   Stock Backup: {b}")),
+            None => Some(format!("swkotor.ini: unreadable ({reason})")),
+        },
+    }
+}
+
+fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> {
+    match status {
+        OverrideHudStatus::None => None,
+        OverrideHudStatus::Installed { width, height } => {
+            Some(format!("Override HUD: installed for {width}x{height}"))
+        }
+        OverrideHudStatus::Incomplete { width, height, missing } => Some(format!(
+            "Override HUD: incomplete for {width}x{height} (missing or outdated: {})",
+            missing.join(", ")
+        )),
+        OverrideHudStatus::ForeignConflict { files, .. } => Some(format!(
+            "Override HUD: foreign mod conflict ({})",
+            files.join(", ")
+        )),
+    }
+}
+
+fn cli_nvidia_status() -> i32 {
+    match nvidia::NvidiaProfile::default_system().status() {
+        Ok(status) => {
+            for line in format_cli_nvidia_status(&status) {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn format_cli_nvidia_status(status: &nvidia::NvidiaStatus) -> Vec<String> {
+    let mut lines = Vec::with_capacity(status.settings.len() + 2);
+    lines.push(format!(
+        "NVIDIA Driver Profile (swkotor.exe): {}",
+        if status.has_profile { "present" } else { "absent" }
+    ));
+    for setting in &status.settings {
+        lines.push(format!("  {} ({}): {}", setting.label, setting.hex_id, setting.value_description));
+    }
+    let undo_line = match &status.undo {
+        nvidia::UndoState::None => "Driver Undo Snapshot: none".to_string(),
+        nvidia::UndoState::Available => "Driver Undo Snapshot: available".to_string(),
+        nvidia::UndoState::Corrupt { path, reason } => {
+            format!("Driver Undo Snapshot: corrupt ({}: {reason})", path.display())
+        }
+    };
+    lines.push(undo_line);
+    lines
 }
 
 fn cli_apply(args: &[String]) -> i32 {
@@ -217,8 +251,8 @@ fn cli_apply(args: &[String]) -> i32 {
         },
         None => {
             // Default apply: Widescreen + Pazaak (safe non-experimental core patches)
-            let mut v = patch::WIDESCREEN_PATCH_IDS.to_vec();
-            v.extend_from_slice(patch::PAZAAK_PATCH_IDS);
+            let mut v = PatchId::WIDESCREEN.to_vec();
+            v.extend_from_slice(PatchId::PAZAAK);
             v
         }
     };
@@ -235,11 +269,14 @@ fn cli_apply(args: &[String]) -> i32 {
     };
     match install.apply(&req) {
         Ok(out) => {
-            if out.patches_changed.is_empty() && out.hud == HudOutcome::Unchanged && out.screen_saved.is_none() {
+            if out.patches_changed.is_empty()
+                && out.hud == HudOutcome::Unchanged
+                && !matches!(out.screen, ScreenOutcome::Saved(_))
+            {
                 println!("Nothing to do; selected patches are already applied.");
             } else {
                 for id in &out.patches_changed {
-                    println!("Applied {}", patch::definition(*id).slug);
+                    println!("Applied {}", id.meta().slug);
                 }
                 match out.hud {
                     HudOutcome::Installed { width, height } => {
@@ -256,15 +293,9 @@ fn cli_apply(args: &[String]) -> i32 {
                     }
                     HudOutcome::Unchanged => {}
                 }
-                if let Some(s) = &out.screen_saved {
-                    println!(
-                        "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
-                        s.width,
-                        s.height,
-                        s.refresh,
-                        if s.fullscreen { "full screen" } else { "windowed" }
-                    );
-                }
+            }
+            if let Some(msg) = out.screen.status_message() {
+                println!("{msg}");
             }
             if let Some(w) = out.history_warning {
                 eprintln!("warning: couldn't record patch history: {w}");
@@ -302,7 +333,7 @@ fn cli_restore(args: &[String]) -> i32 {
                 println!("Nothing to do; selected patches are already at stock.");
             } else {
                 for id in &out.patches_restored {
-                    println!("Restored {}", patch::definition(*id).slug);
+                    println!("Restored {}", id.meta().slug);
                 }
                 if out.hud_removed {
                     println!("Removed generated Override HUD files.");
@@ -401,5 +432,165 @@ mod tests {
 
         let bad: Vec<String> = ["--windowed"].into_iter().map(String::from).collect();
         assert!(parse_cli_screen(&bad).is_err());
+    }
+
+    #[test]
+    fn formats_cli_ini_status_variants() {
+        assert_eq!(format_cli_ini_status(&ini::IniSnapshot::default()), None);
+
+        let screen = ini::ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let readable = ini::IniSnapshot::readable(ini::IniSettings {
+            screen: Some(screen),
+            ..Default::default()
+        });
+        assert_eq!(
+            format_cli_ini_status(&readable).as_deref(),
+            Some("swkotor.ini: 2560x1440 at 60 Hz (full screen)")
+        );
+        assert_eq!(
+            format_cli_ini_status(&readable.with_backup("game/swkotor.ini.suite-backup")).as_deref(),
+            Some("swkotor.ini: 2560x1440 at 60 Hz (full screen)   Stock Backup: swkotor.ini.suite-backup")
+        );
+
+        let backup_only = ini::IniSnapshot::default().with_backup("game/swkotor.ini.widescreen-backup");
+        assert_eq!(
+            format_cli_ini_status(&backup_only).as_deref(),
+            Some("Stock Backup: swkotor.ini.widescreen-backup")
+        );
+
+        let unreadable = ini::IniSnapshot::unreadable("access denied");
+        assert_eq!(
+            format_cli_ini_status(&unreadable).as_deref(),
+            Some("swkotor.ini: unreadable (access denied)")
+        );
+        assert_eq!(
+            format_cli_ini_status(&unreadable.with_backup("game/swkotor.ini.suite-backup")).as_deref(),
+            Some("swkotor.ini: unreadable (access denied)   Stock Backup: swkotor.ini.suite-backup")
+        );
+    }
+
+    #[test]
+    fn formats_cli_override_hud_status_variants() {
+        assert_eq!(format_cli_override_hud_status(&OverrideHudStatus::None), None);
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::Installed { width: 2560, height: 1440 }).as_deref(),
+            Some("Override HUD: installed for 2560x1440")
+        );
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::Incomplete {
+                width: 1920,
+                height: 1080,
+                missing: vec!["tooltip6X4.gui".to_string()],
+            })
+            .as_deref(),
+            Some("Override HUD: incomplete for 1920x1080 (missing or outdated: tooltip6X4.gui)")
+        );
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string(), "tooltip6X4.gui".to_string()],
+                has_suite_files: false,
+            })
+            .as_deref(),
+            Some("Override HUD: foreign mod conflict (mipc28x6.gui, tooltip6X4.gui)")
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_absent_profile_and_no_undo_snapshot() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: false,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "Not set (driver default: auto)".into(),
+                    is_safe: false,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Not set (driver default: auto)".into(),
+                    is_safe: false,
+                },
+            ],
+            undo: nvidia::UndoState::None,
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): absent",
+                "  Threaded optimization (0x20C1221E): Not set (driver default: auto)",
+                "  Vulkan/OpenGL present method (0x20D690F8): Not set (driver default: auto)",
+                "Driver Undo Snapshot: none",
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_present_profile_and_available_undo_snapshot() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: true,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "Off (safe)".into(),
+                    is_safe: true,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Prefer native (safe)".into(),
+                    is_safe: true,
+                },
+            ],
+            undo: nvidia::UndoState::Available,
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): present",
+                "  Threaded optimization (0x20C1221E): Off (safe)",
+                "  Vulkan/OpenGL present method (0x20D690F8): Prefer native (safe)",
+                "Driver Undo Snapshot: available",
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_corrupt_undo_snapshot_with_path_and_reason() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: true,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "On".into(),
+                    is_safe: false,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Auto".into(),
+                    is_safe: false,
+                },
+            ],
+            undo: nvidia::UndoState::Corrupt {
+                path: PathBuf::from("config/kotor-patcher-suite/nvidia-undo.txt"),
+                reason: "line 1: expected 'HEX_ID=value'".into(),
+            },
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): present",
+                "  Threaded optimization (0x20C1221E): On",
+                "  Vulkan/OpenGL present method (0x20D690F8): Auto",
+                "Driver Undo Snapshot: corrupt (config/kotor-patcher-suite/nvidia-undo.txt: line 1: expected 'HEX_ID=value')",
+            ]
+        );
     }
 }

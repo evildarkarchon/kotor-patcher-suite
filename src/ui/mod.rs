@@ -9,11 +9,11 @@ mod widescreen;
 use crate::diagnose;
 use crate::display::{self, Mode};
 use crate::folder_picker;
-use crate::hud;
-use crate::ini::ScreenSettings;
+use crate::hud::{self, OverrideHudStatus};
+use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, RestoreOutcome};
 use crate::nvidia;
-use crate::patch::{self, ExeReport, PatchId};
+use crate::patch::{ExeReport, PatchId, PatchState};
 use crate::prefs;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::{Path, PathBuf};
@@ -63,6 +63,12 @@ pub(crate) enum PreviewMode {
     After,
 }
 
+pub(crate) struct ActiveHudPreview {
+    pub key: ((u32, u32), PreviewMode),
+    pub result: Result<hud::HudPreview, String>,
+    pub caption: String,
+}
+
 #[derive(Clone)]
 pub(crate) struct Note {
     pub ok: bool,
@@ -75,9 +81,8 @@ pub struct SuiteApp {
     pub(crate) detected_dirs: Vec<String>,
     pub(crate) install: Option<GameInstall>,
     pub(crate) report: Option<Result<ExeReport, String>>,
-    pub(crate) screen_in_ini: Option<ScreenSettings>,
-    pub(crate) hud_in_screenshots: Option<bool>,
-    pub(crate) ini_backup: Option<PathBuf>,
+    pub(crate) ini: Option<IniSnapshot>,
+    pub(crate) exe_backup: Option<PathBuf>,
     pub(crate) modes: Vec<Mode>,
     pub(crate) desktop: Option<(u32, u32, u32)>,
     pub(crate) selected: (u32, u32),
@@ -85,12 +90,12 @@ pub struct SuiteApp {
     pub(crate) fullscreen: bool,
     pub(crate) only_wide: bool,
     pub(crate) preview: PreviewMode,
-    pub(crate) base_rects: Option<Result<Vec<(String, [i32; 4])>, String>>,
-    pub(crate) fitted: Option<((u32, u32), Result<Vec<(String, [i32; 4])>, String>)>,
-    pub(crate) hud_installed_for: Option<String>,
+    pub(crate) hud_preview: Option<ActiveHudPreview>,
+    pub(crate) hud_status: OverrideHudStatus,
     pub(crate) play_with: Vec<String>,
     pub(crate) include_pazaak_in_suite: bool,
-    pub(crate) nvidia: Option<Result<nvidia::Status, String>>,
+    pub(crate) nvidia_profile: nvidia::NvidiaProfile,
+    pub(crate) nvidia_status: Option<Result<nvidia::NvidiaStatus, String>>,
     pub(crate) diagnostics: diagnose::DiagnosticsSnapshot,
     pub(crate) crash_reports: Option<Result<Vec<diagnose::CrashReport>, String>>,
     pub(crate) activity_notes: Vec<Note>,
@@ -128,9 +133,8 @@ impl SuiteApp {
             detected_dirs,
             install: None,
             report: None,
-            screen_in_ini: None,
-            hud_in_screenshots: None,
-            ini_backup: None,
+            ini: None,
+            exe_backup: None,
             modes,
             desktop,
             selected: (1920, 1080),
@@ -138,12 +142,12 @@ impl SuiteApp {
             fullscreen: true,
             only_wide: has_wide,
             preview: PreviewMode::After,
-            base_rects: None,
-            fitted: None,
-            hud_installed_for: None,
+            hud_preview: None,
+            hud_status: OverrideHudStatus::None,
             play_with: prefs::load_play_with(),
             include_pazaak_in_suite: true,
-            nvidia: Some(nvidia::read_status()),
+            nvidia_profile: nvidia::NvidiaProfile::default_system(),
+            nvidia_status: None,
             diagnostics: diagnose::DiagnosticsSnapshot::default(),
             crash_reports: None,
             activity_notes: Vec::new(),
@@ -153,11 +157,15 @@ impl SuiteApp {
             requested: false,
         };
         app.refresh_game();
+        app.refresh_nvidia();
         app.pick_default_size();
         app
     }
 
+    /// Full **Game Installation** re-open: opens a fresh `GameInstall` handle (discarding any
+    /// cached **HUD Template** and active preview), inspects status, and refreshes diagnostics.
     pub(crate) fn refresh_game(&mut self) {
+        self.hud_preview = None;
         let opened = GameInstall::open(self.game_dir.trim()).map(|inst| {
             if self.screenshot.is_none() {
                 inst.with_default_history()
@@ -170,54 +178,70 @@ impl SuiteApp {
             Err(e) => {
                 self.install = None;
                 self.report = Some(Err(e));
-                self.screen_in_ini = None;
-                self.hud_in_screenshots = None;
-                self.ini_backup = None;
-                self.base_rects = None;
-                self.fitted = None;
-                self.hud_installed_for = None;
-                self.refresh_diagnostics();
+                self.ini = None;
+                self.exe_backup = None;
+                self.hud_status = OverrideHudStatus::None;
+                self.capture_diagnostics();
                 return;
             }
         };
         if self.screenshot.is_none() {
             prefs::save_last_game_dir(&inst.root().to_string_lossy());
         }
+        self.install = Some(inst);
+        self.refresh_status_inner(true);
+    }
+
+    /// Post-mutation status refresh: re-runs `inspect()` on the existing `GameInstall` handle so
+    /// the cached **HUD Template** and active preview survive patch toggles, applies, and undos.
+    pub(crate) fn refresh_status(&mut self) {
+        self.refresh_status_inner(false);
+    }
+
+    fn refresh_status_inner(&mut self, record_history: bool) {
+        let Some(inst) = self.install.as_ref() else {
+            self.capture_diagnostics();
+            return;
+        };
         match inst.inspect() {
             Ok(status) => {
-                let _ = inst.record_history(&status);
-                self.hud_installed_for = status.hud_installed_for;
-                self.screen_in_ini = status.screen;
-                self.hud_in_screenshots = status.hud_in_screenshots;
-                self.ini_backup = status.ini_backup;
+                if record_history {
+                    let _ = inst.record_history(&status);
+                }
+                self.hud_status = status.hud_status;
+                self.ini = Some(status.ini);
+                self.exe_backup = status.exe_backup;
                 self.report = Some(Ok(status.exe));
             }
             Err(e) => {
-                self.hud_installed_for = None;
-                self.screen_in_ini = None;
-                self.hud_in_screenshots = None;
-                self.ini_backup = None;
+                self.hud_status = OverrideHudStatus::None;
+                self.ini = None;
+                self.exe_backup = None;
                 self.report = Some(Err(e));
             }
         }
-        self.base_rects = Some(hud::base_rects(inst.root()));
-        self.fitted = None;
-        self.install = Some(inst);
-        self.refresh_diagnostics();
+        self.capture_diagnostics();
     }
 
+    /// Re-reads `swkotor.ini` (when a valid **Game Installation** is open) and re-captures host
+    /// diagnostics for the Diagnostics tab and "Re-run Checks" button.
     pub(crate) fn refresh_diagnostics(&mut self) {
-        let game = match (&self.install, &self.report) {
-            (Some(inst), Some(Ok(r))) => Some(diagnose::GameDiagnosticsInput {
-                ini_path: inst.ini_path(),
+        if let Some(inst) = self.install.as_ref() {
+            self.ini = Some(inst.inspect_ini());
+        }
+        self.capture_diagnostics();
+    }
+
+    fn capture_diagnostics(&mut self) {
+        let game = match (&self.report, &self.ini) {
+            (Some(Ok(r)), Some(ini)) => Some(diagnose::GameDiagnosticsInput {
+                ini,
                 large_address_aware: r.state(PatchId::LargeAddressAware).is_applied(),
-                hud_in_screenshots: self.hud_in_screenshots,
                 any_patch_applied: r.total_applied() > 0,
             }),
             _ => None,
         };
         self.diagnostics = diagnose::DiagnosticsSnapshot::capture(game.as_ref(), &diagnose::SystemHost);
-        self.hud_in_screenshots = self.diagnostics.hud_in_screenshots;
     }
 
     pub(crate) fn inspect_crashes(&mut self) {
@@ -225,18 +249,60 @@ impl SuiteApp {
         self.crash_reports = Some(diagnose::inspect_crashes(5, history.as_ref(), &diagnose::SystemHost));
     }
 
-    fn pick_default_size(&mut self) {
-        if let Some(s) = self.screen_in_ini.clone() {
-            if self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height)) {
-                self.selected = (s.width, s.height);
-                self.refresh = s.refresh;
-                self.fullscreen = s.fullscreen;
-                if !display::aspect_name(s.width, s.height).contains(':') || (s.width as f32 / s.height as f32) <= 1.4 {
-                    self.only_wide = false;
+    /// Re-reads the machine-wide `swkotor.exe` **NVIDIA Driver Profile** and
+    /// **Driver Undo Snapshot** into the cached UI snapshot.
+    pub(crate) fn refresh_nvidia(&mut self) {
+        self.nvidia_status = Some(self.nvidia_profile.status());
+    }
+
+    pub(crate) fn apply_nvidia_safe(&mut self) {
+        let res = self.nvidia_profile.apply_safe().map(|out| {
+            let msg = if out.changed {
+                "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
+            } else {
+                "NVIDIA Driver Profile for swkotor.exe already has safe settings applied."
+            };
+            (msg, out.undo_warning)
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    pub(crate) fn restore_nvidia(&mut self) {
+        let res = self.nvidia_profile.restore().map(|out| {
+            (
+                "Restored previous NVIDIA Driver Profile settings for swkotor.exe.",
+                out.undo_warning,
+            )
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    fn record_nvidia_outcome(&mut self, res: Result<(&'static str, Option<String>), String>) {
+        self.activity_notes.clear();
+        match res {
+            Ok((msg, undo_warning)) => {
+                self.activity_notes.push(Note { ok: true, text: msg.into() });
+                if let Some(w) = undo_warning {
+                    self.activity_notes.push(Note { ok: false, text: format!("Warning: {w}") });
                 }
-                self.fix_refresh();
-                return;
             }
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_nvidia();
+    }
+
+    fn pick_default_size(&mut self) {
+        if let Some(s) = self.ini.as_ref().and_then(IniSnapshot::screen)
+            && self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height))
+        {
+            self.selected = (s.width, s.height);
+            self.refresh = s.refresh;
+            self.fullscreen = s.fullscreen;
+            if !display::aspect_name(s.width, s.height).contains(':') || (s.width as f32 / s.height as f32) <= 1.4 {
+                self.only_wide = false;
+            }
+            self.fix_refresh();
+            return;
         }
         if let Some((w, h, _)) = self.desktop {
             self.selected = (w, h);
@@ -273,17 +339,38 @@ impl SuiteApp {
         self.modes.iter().find(|m| (m.width, m.height) == size)
     }
 
-    pub(crate) fn fitted_rects(&mut self) -> Option<&Result<Vec<(String, [i32; 4])>, String>> {
-        let root = self.install.as_ref()?.root().to_path_buf();
-        if !matches!(self.report, Some(Ok(_))) {
-            return None;
-        }
-        if self.fitted.as_ref().map(|f| f.0) != Some(self.selected) {
+    pub(crate) fn active_hud_preview(&mut self) -> Option<&ActiveHudPreview> {
+        let inst = self.install.as_ref()?;
+        let key = (self.selected, self.preview);
+        if self.hud_preview.as_ref().is_none_or(|active| active.key != key) {
             let (w, h) = self.selected;
-            let r = hud::generate(&root, w, h).map(|g| g.rects);
-            self.fitted = Some((self.selected, r));
+            let patched = self.preview == PreviewMode::After;
+            let result = inst.preview_hud(w, h, patched);
+            let caption = match &result {
+                Ok(hud_preview) => match hud_preview.kind {
+                    hud::PreviewLayoutKind::OriginalFallback { requested: (rw, rh) } => {
+                        format!("Original game rejects {rw}×{rh} and falls back to 800×600")
+                    }
+                    hud::PreviewLayoutKind::Builtin => {
+                        let (cw, ch) = hud_preview.canvas;
+                        match self.preview {
+                            PreviewMode::Before => format!("Original game at {cw}×{ch} — Built-in HUD"),
+                            PreviewMode::After => format!("{cw}×{ch} — Built-in HUD"),
+                        }
+                    }
+                    hud::PreviewLayoutKind::Generated => {
+                        let (cw, ch) = hud_preview.canvas;
+                        format!(
+                            "{cw}×{ch} ({}) — edge-anchored Override HUD (hover any element to inspect coordinates)",
+                            display::aspect_name(cw, ch)
+                        )
+                    }
+                },
+                Err(_) => "Fix base game archives and click Refresh to retry.".to_string(),
+            };
+            self.hud_preview = Some(ActiveHudPreview { key, result, caption });
         }
-        self.fitted.as_ref().map(|f| &f.1)
+        self.hud_preview.as_ref()
     }
 
     pub(crate) fn push_result(&mut self, res: Result<String, String>) {
@@ -296,7 +383,7 @@ impl SuiteApp {
             self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
             return;
         };
-        let def = patch::definition(id);
+        let meta = id.meta();
         if enable {
             let (w, h) = self.selected;
             let req = if id == PatchId::HudRouting {
@@ -307,9 +394,9 @@ impl SuiteApp {
             match inst.apply(&req) {
                 Ok(out) => {
                     let msg = if out.patches_changed.is_empty() {
-                        format!("{}: already applied.", def.name)
+                        format!("{}: already applied.", meta.name)
                     } else {
-                        format!("{}: applied.", def.name)
+                        format!("{}: applied.", meta.name)
                     };
                     self.activity_notes.push(Note { ok: true, text: msg });
                     self.push_hud_outcome_note(out.hud);
@@ -323,15 +410,15 @@ impl SuiteApp {
             match inst.restore(&[id]) {
                 Ok(out) => {
                     let msg = if out.patches_restored.is_empty() {
-                        format!("{}: already stock.", def.name)
+                        format!("{}: already stock.", meta.name)
                     } else {
-                        format!("{}: restored to stock.", def.name)
+                        format!("{}: restored to stock.", meta.name)
                     };
                     self.activity_notes.push(Note { ok: true, text: msg });
                     if out.hud_removed {
                         self.activity_notes.push(Note {
                             ok: true,
-                            text: "Removed generated HUD files from Override/.".into(),
+                            text: "Removed suite-owned Override HUD files from Override/.".into(),
                         });
                     }
                     if let Some(w) = out.history_warning {
@@ -341,7 +428,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     /// Applies Widescreen patches, generates HUD, writes `swkotor.ini`, and optionally applies
@@ -354,13 +441,13 @@ impl SuiteApp {
         };
         let (w, h) = self.selected;
 
-        let mut batch: Vec<PatchId> = patch::WIDESCREEN_PATCH_IDS.to_vec();
+        let mut batch: Vec<PatchId> = PatchId::WIDESCREEN.to_vec();
         if include_suite_extras {
             if self.include_pazaak_in_suite {
-                batch.extend_from_slice(patch::PAZAAK_PATCH_IDS);
+                batch.extend_from_slice(PatchId::PAZAAK);
             }
-            for &id in patch::STABILITY_PATCH_IDS {
-                let slug = patch::definition(id).slug;
+            for &id in PatchId::STABILITY {
+                let slug = id.meta().slug;
                 if self.play_with.iter().any(|s| s == slug) && !batch.contains(&id) {
                     batch.push(id);
                 }
@@ -373,7 +460,7 @@ impl SuiteApp {
             Ok(out) => self.push_apply_outcome_notes(out),
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn restore_widescreen_only(&mut self) {
@@ -382,7 +469,7 @@ impl SuiteApp {
             self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
             return;
         };
-        match inst.restore(patch::WIDESCREEN_PATCH_IDS) {
+        match inst.restore(PatchId::WIDESCREEN) {
             Ok(out) => self.push_restore_outcome_notes(
                 out,
                 "Widescreen patches were already at stock.",
@@ -390,7 +477,7 @@ impl SuiteApp {
             ),
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn apply_pazaak_all(&mut self, enable: bool) {
@@ -400,7 +487,7 @@ impl SuiteApp {
             return;
         };
         if enable {
-            match inst.apply(&ApplyRequest::patches(patch::PAZAAK_PATCH_IDS)) {
+            match inst.apply(&ApplyRequest::patches(PatchId::PAZAAK)) {
                 Ok(out) => {
                     let msg = if out.patches_changed.is_empty() {
                         "Pazaak patches are already applied."
@@ -415,7 +502,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         } else {
-            match inst.restore(patch::PAZAAK_PATCH_IDS) {
+            match inst.restore(PatchId::PAZAAK) {
                 Ok(out) => self.push_restore_outcome_notes(
                     out,
                     "Pazaak patches are already at stock.",
@@ -424,7 +511,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn undo_everything(&mut self) {
@@ -444,7 +531,7 @@ impl SuiteApp {
                 if out.hud_removed {
                     self.activity_notes.push(Note {
                         ok: true,
-                        text: "Removed generated HUD/tooltip files from Override/.".into(),
+                        text: "Removed suite-owned Override HUD files from Override/.".into(),
                     });
                 }
                 if let Some(w) = out.history_warning {
@@ -453,7 +540,7 @@ impl SuiteApp {
             }
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn enable_hud_in_screenshots(&mut self) {
@@ -461,9 +548,12 @@ impl SuiteApp {
             self.push_result(Err("Select a valid Game Installation first.".into()));
             return;
         };
-        let r = inst.save_ini_key("Game Options", "GUIsInScreenShot", "1");
+        let r = inst.enable_hud_in_screenshots().map(|commit| match commit {
+            IniCommit::Written => "Saved GUIsInScreenShot=1 in swkotor.ini.".to_string(),
+            IniCommit::Unchanged => "GUIsInScreenShot=1 is already set in swkotor.ini.".to_string(),
+        });
         self.push_result(r);
-        self.refresh_game();
+        self.refresh_status();
     }
 
     pub(crate) fn test_install_write_access(&mut self) {
@@ -489,7 +579,7 @@ impl SuiteApp {
             let names: Vec<&str> = out
                 .patches_changed
                 .iter()
-                .map(|id| patch::definition(*id).short_name)
+                .map(|id| id.meta().short_name)
                 .collect();
             self.activity_notes.push(Note {
                 ok: true,
@@ -497,17 +587,8 @@ impl SuiteApp {
             });
         }
         self.push_hud_outcome_note(out.hud);
-        if let Some(s) = out.screen_saved {
-            self.activity_notes.push(Note {
-                ok: true,
-                text: format!(
-                    "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
-                    s.width,
-                    s.height,
-                    s.refresh,
-                    if s.fullscreen { "full screen" } else { "windowed" }
-                ),
-            });
+        if let Some(msg) = out.screen.status_message() {
+            self.activity_notes.push(Note { ok: true, text: msg });
         }
         if let Some(w) = out.history_warning {
             self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
@@ -518,15 +599,15 @@ impl SuiteApp {
         match hud {
             HudOutcome::Installed { width, height } => self.activity_notes.push(Note {
                 ok: true,
-                text: format!("Generated {width}x{height} edge-anchored HUD and tooltip files in Override/."),
+                text: format!("Installed {width}x{height} edge-anchored Override HUD in Override/."),
             }),
             HudOutcome::RemovedForBuiltin { width, height, .. } => self.activity_notes.push(Note {
                 ok: true,
-                text: format!("{width}x{height} uses the game's built-in HUD, so no Override files are needed."),
+                text: format!("{width}x{height} uses a Built-in HUD, so no Override HUD files are needed."),
             }),
             HudOutcome::SkippedNoResolution => self.activity_notes.push(Note {
                 ok: true,
-                text: "No Override HUD generated (no target resolution provided).".into(),
+                text: "No Override HUD installed (no target resolution provided).".into(),
             }),
             HudOutcome::Unchanged => {}
         }
@@ -538,7 +619,7 @@ impl SuiteApp {
         if out.hud_removed {
             self.activity_notes.push(Note {
                 ok: true,
-                text: "Removed generated HUD/tooltip files from Override/.".into(),
+                text: "Removed suite-owned Override HUD files from Override/.".into(),
             });
         }
         if let Some(w) = out.history_warning {
@@ -648,16 +729,24 @@ impl SuiteApp {
                     ui.label(RichText::new("KotOR Patcher Suite").size(20.0).strong().color(theme::GOLD));
                     ui.add_space(6.0);
                     match &self.report {
-                        Some(Ok(r)) if r.is_known_original() => theme::pill(ui, "GOG v1.03 Stock", theme::OK),
-                        Some(Ok(r)) if r.any_legacy() => theme::pill(ui, "Legacy Patch Detected", theme::CYAN),
+                        Some(Ok(r)) if r.is_known_original() => {
+                            theme::pill(ui, "GOG v1.03 Stock", theme::OK);
+                        }
+                        Some(Ok(r)) if r.states.iter().any(|(_, s)| *s == PatchState::Legacy) => {
+                            theme::pill(ui, "Legacy Patch Detected", theme::CYAN);
+                        }
                         Some(Ok(r)) if r.total_applied() > 0 => {
                             theme::pill(ui, &format!("GOG v1.03 · {} Active", r.total_applied()), theme::GOLD);
                         }
                         Some(Ok(r)) if r.all_widescreen_recognised() && r.all_pazaak_recognised() => {
                             theme::pill(ui, "v1.03 Recognised", theme::OK);
                         }
-                        Some(Ok(_)) => theme::pill(ui, "Unrecognised Exe", theme::DANGER),
-                        Some(Err(_)) | None => theme::pill(ui, "No Game Selected", theme::WARN),
+                        Some(Ok(_)) => {
+                            theme::pill(ui, "Unrecognised Exe", theme::DANGER);
+                        }
+                        Some(Err(_)) | None => {
+                            theme::pill(ui, "No Game Selected", theme::WARN);
+                        }
                     }
                 });
                 ui.label(
@@ -668,9 +757,13 @@ impl SuiteApp {
             });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Refresh").on_hover_text("Re-read swkotor.exe, Override/, and swkotor.ini").clicked() {
+                if ui
+                    .button("Refresh")
+                    .on_hover_text("Re-read swkotor.exe, base GUI archives, Override/, swkotor.ini, and NVIDIA Driver Profile")
+                    .clicked()
+                {
                     self.refresh_game();
-                    self.nvidia = Some(nvidia::read_status());
+                    self.refresh_nvidia();
                 }
                 if ui
                     .button("Browse…")
@@ -721,26 +814,36 @@ impl SuiteApp {
 
         let (ws_badge, pz_badge, st_badge, diag_badge) = match &self.report {
             Some(Ok(r)) => {
-                let ws_c = r.applied_count(patch::WIDESCREEN_PATCH_IDS);
-                let pz_c = r.applied_count(patch::PAZAAK_PATCH_IDS);
-                let st_c = r.applied_count(patch::STABILITY_PATCH_IDS);
+                let ws_c = r.applied_count(PatchId::WIDESCREEN);
+                let pz_c = r.applied_count(PatchId::PAZAAK);
+                let st_c = r.applied_count(PatchId::STABILITY);
                 let total = r.total_applied();
-                let ws_txt = self
-                    .hud_installed_for
-                    .clone()
-                    .unwrap_or_else(|| format!("{ws_c}/{}", patch::WIDESCREEN_PATCH_IDS.len()));
+                let (ws_txt, ws_col) = match &self.hud_status {
+                    OverrideHudStatus::Installed { width, height } => (
+                        format!("{width}x{height}"),
+                        if ws_c == PatchId::WIDESCREEN.len() { theme::OK } else { theme::CYAN },
+                    ),
+                    OverrideHudStatus::Incomplete { width, height, .. } => {
+                        (format!("{width}x{height}!"), theme::WARN)
+                    }
+                    OverrideHudStatus::ForeignConflict { .. } => ("Conflict".to_string(), theme::DANGER),
+                    OverrideHudStatus::None => (
+                        format!("{ws_c}/{}", PatchId::WIDESCREEN.len()),
+                        if ws_c == PatchId::WIDESCREEN.len() { theme::OK } else { theme::MUTED },
+                    ),
+                };
                 (
-                    (ws_txt, if ws_c == patch::WIDESCREEN_PATCH_IDS.len() { theme::OK } else { theme::MUTED }),
+                    (ws_txt, ws_col),
                     (
-                        format!("{pz_c}/{}", patch::PAZAAK_PATCH_IDS.len()),
-                        if pz_c == patch::PAZAAK_PATCH_IDS.len() { theme::OK } else if pz_c > 0 { theme::CYAN } else { theme::MUTED },
+                        format!("{pz_c}/{}", PatchId::PAZAAK.len()),
+                        if pz_c == PatchId::PAZAAK.len() { theme::OK } else if pz_c > 0 { theme::CYAN } else { theme::MUTED },
                     ),
                     (
-                        format!("{st_c}/{}", patch::STABILITY_PATCH_IDS.len()),
+                        format!("{st_c}/{}", PatchId::STABILITY.len()),
                         if st_c > 0 { theme::CYAN } else { theme::MUTED },
                     ),
                     (
-                        format!("{total}/{}", patch::ALL_PATCH_IDS.len()),
+                        format!("{total}/{}", PatchId::ALL.len()),
                         if total > 0 { theme::GOLD } else { theme::MUTED },
                     ),
                 )
@@ -793,8 +896,12 @@ impl SuiteApp {
                 .response
                 .interact(egui::Sense::click());
             if resp.clicked() {
+                let entering_stability = self.active_tab != Tab::Stability && tab == Tab::Stability;
                 let entering_diagnostics = self.active_tab != Tab::Diagnostics && tab == Tab::Diagnostics;
                 self.active_tab = tab;
+                if entering_stability {
+                    self.refresh_nvidia();
+                }
                 if entering_diagnostics {
                     self.refresh_diagnostics();
                 }
@@ -809,17 +916,20 @@ impl SuiteApp {
                     ui.label(RichText::new("SUITE QUICK ACTIONS").size(11.0).strong().color(theme::MUTED));
                     ui.add_space(4.0);
                     let can_apply_ws = matches!(&self.report, Some(Ok(r)) if r.all_widescreen_recognised());
-                    let can_undo = matches!(&self.report, Some(Ok(r)) if r.total_applied() > 0 || self.hud_installed_for.is_some());
+                    let can_undo = matches!(
+                        &self.report,
+                        Some(Ok(r)) if r.total_applied() > 0 || self.hud_status.has_suite_files()
+                    );
 
                     match &self.report {
                         Some(Ok(r)) => {
-                            let backup_txt = if r.backup_path.is_some() {
+                            let backup_txt = if self.exe_backup.is_some() {
                                 "Exe backup: protected"
                             } else {
                                 "Exe backup: created on first patch"
                             };
                             ui.label(RichText::new(backup_txt).size(11.5).color(theme::MUTED));
-                            if self.ini_backup.is_some() {
+                            if self.ini.as_ref().is_some_and(IniSnapshot::has_backup) {
                                 ui.label(
                                     RichText::new("INI backup: preserved (kept on Undo)")
                                         .size(11.5)
@@ -852,7 +962,7 @@ impl SuiteApp {
                             can_apply_ws,
                             theme::primary_button(&format!("Apply Suite ({w}×{h})"), ui.available_width()),
                         )
-                        .on_hover_text("Applies Widescreen, HUD, swkotor.ini, plus Pazaak and opted-in stability fixes.")
+                        .on_hover_text("Applies Widescreen patches, Override HUD (or removes it for Built-in HUD sizes), swkotor.ini, plus Pazaak and opted-in stability patches.")
                         .clicked()
                     {
                         self.apply_widescreen_workflow(true);
@@ -860,7 +970,7 @@ impl SuiteApp {
                     ui.add_space(4.0);
                     if ui
                         .add_enabled(can_undo, theme::danger_button("Undo Everything", ui.available_width()))
-                        .on_hover_text("Restores all binary patches back to stock swkotor.exe and removes generated HUD files.")
+                        .on_hover_text("Restores all binary patches back to stock swkotor.exe and removes suite-owned Override HUD files.")
                         .clicked()
                     {
                         self.undo_everything();

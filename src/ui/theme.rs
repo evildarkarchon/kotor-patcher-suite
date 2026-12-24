@@ -85,7 +85,7 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
 }
 
 /// Renders a small rounded pill badge (e.g. `Applied`, `Stock`, `GOG v1.03`, `Experimental`).
-pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.16))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
@@ -93,19 +93,35 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).strong().color(color));
-        });
+        })
+        .response
 }
 
-/// Renders a compact monospace tag (e.g. virtual address `0x5f0c60`).
-pub fn code_pill(ui: &mut egui::Ui, text: &str) {
+fn code_pill_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_DEEP)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::symmetric(6, 2))
-        .show(ui, |ui| {
+}
+
+/// Renders a compact monospace tag (e.g. virtual address `0x5f0c60`).
+pub fn code_pill(ui: &mut egui::Ui, text: &str) {
+    code_pill_frame().show(ui, |ui| {
+        ui.label(RichText::new(text).size(11.0).monospace().color(MUTED));
+    });
+}
+
+/// Renders a compact monospace tag from a static prefix and value without heap concatenation.
+pub fn code_pill_prefixed(ui: &mut egui::Ui, prefix: &str, text: &str) {
+    code_pill_frame().show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.label(RichText::new(prefix).size(11.0).monospace().color(MUTED));
             ui.label(RichText::new(text).size(11.0).monospace().color(MUTED));
         });
+    });
 }
 
 /// Renders a primary gold action button.
@@ -147,10 +163,10 @@ pub fn status_line(ui: &mut egui::Ui, ok: bool, text: &str) {
 /// Semantic color for a `PatchState`.
 pub fn state_color(state: crate::patch::PatchState) -> Color32 {
     match state {
-        crate::patch::PatchState::Patched => OK,
-        crate::patch::PatchState::Original => MUTED,
+        crate::patch::PatchState::Applied => OK,
+        crate::patch::PatchState::Stock => MUTED,
         crate::patch::PatchState::Legacy => CYAN,
         crate::patch::PatchState::Partial => WARN,
-        crate::patch::PatchState::Unknown => DANGER,
+        crate::patch::PatchState::Conflict => DANGER,
     }
 }
