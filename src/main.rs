@@ -16,6 +16,7 @@ mod patch;
 mod prefs;
 mod ui;
 
+use crate::hud::OverrideHudStatus;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome};
 use crate::patch::PatchId;
 use std::path::PathBuf;
@@ -169,8 +170,8 @@ fn cli_status(args: &[String]) -> i32 {
             .and_then(|n| n.to_str())
             .unwrap_or("none")
     );
-    if let Some(size) = &status.hud_installed_for {
-        println!("  Override HUD: installed for {size}");
+    if let Some(line) = format_cli_override_hud_status(&status.hud_status) {
+        println!("  {line}");
     }
     if let Some(screen) = &status.screen {
         println!(
@@ -196,6 +197,23 @@ fn cli_status(args: &[String]) -> i32 {
         println!("  {:22} [{:16}] {:10} {}", meta.slug, meta.category.label(), st.label(), meta.name);
     }
     0
+}
+
+fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> {
+    match status {
+        OverrideHudStatus::None => None,
+        OverrideHudStatus::Installed { width, height } => {
+            Some(format!("Override HUD: installed for {width}x{height}"))
+        }
+        OverrideHudStatus::Incomplete { width, height, missing } => Some(format!(
+            "Override HUD: incomplete for {width}x{height} (missing: {})",
+            missing.join(", ")
+        )),
+        OverrideHudStatus::ForeignConflict { files, .. } => Some(format!(
+            "Override HUD: foreign mod conflict ({})",
+            files.join(", ")
+        )),
+    }
 }
 
 fn cli_apply(args: &[String]) -> i32 {
@@ -400,5 +418,31 @@ mod tests {
 
         let bad: Vec<String> = ["--windowed"].into_iter().map(String::from).collect();
         assert!(parse_cli_screen(&bad).is_err());
+    }
+
+    #[test]
+    fn formats_cli_override_hud_status_variants() {
+        assert_eq!(format_cli_override_hud_status(&OverrideHudStatus::None), None);
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::Installed { width: 2560, height: 1440 }).as_deref(),
+            Some("Override HUD: installed for 2560x1440")
+        );
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::Incomplete {
+                width: 1920,
+                height: 1080,
+                missing: vec!["tooltip6X4.gui".to_string()],
+            })
+            .as_deref(),
+            Some("Override HUD: incomplete for 1920x1080 (missing: tooltip6X4.gui)")
+        );
+        assert_eq!(
+            format_cli_override_hud_status(&OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string(), "tooltip6X4.gui".to_string()],
+                has_suite_files: false,
+            })
+            .as_deref(),
+            Some("Override HUD: foreign mod conflict (mipc28x6.gui, tooltip6X4.gui)")
+        );
     }
 }

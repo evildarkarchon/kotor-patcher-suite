@@ -5,7 +5,7 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
-use crate::hud::{self, HudCommit, HudPreview, HudTemplate};
+use crate::hud::{HudCommit, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
 use crate::ini::{self, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::PatchHistory;
@@ -28,15 +28,16 @@ pub struct GameInstall {
     root: PathBuf,
     exe: PathBuf,
     ini: PathBuf,
+    override_store: OverrideStore,
     history: Option<PatchHistory>,
     hud_template: Arc<OnceLock<Result<Arc<HudTemplate>, String>>>,
 }
 
-/// Unified snapshot of a **Game Installation**'s executable, Override HUD, and INI state.
+/// Unified snapshot of a **Game Installation**'s executable, **Override HUD**, and INI state.
 #[derive(Clone, Debug)]
 pub struct InstallStatus {
     pub exe: ExeReport,
-    pub hud_installed_for: Option<String>,
+    pub hud_status: OverrideHudStatus,
     pub screen: Option<ScreenSettings>,
     pub hud_in_screenshots: Option<bool>,
     pub exe_backup: Option<PathBuf>,
@@ -52,8 +53,10 @@ impl InstallStatus {
                 on.push(id.meta().name);
             }
         }
-        if self.hud_installed_for.is_some() {
-            on.push("Made-to-fit HUD files");
+        match &self.hud_status {
+            OverrideHudStatus::Installed { .. } => on.push("Made-to-fit HUD files"),
+            OverrideHudStatus::Incomplete { .. } => on.push("Made-to-fit HUD files (incomplete)"),
+            OverrideHudStatus::None | OverrideHudStatus::ForeignConflict { .. } => {}
         }
         if on.is_empty() {
             "nothing on (original game)".to_string()
@@ -144,10 +147,12 @@ impl GameInstall {
             ));
         }
         let ini = root.join("swkotor.ini");
+        let override_store = OverrideStore::new(&root);
         Ok(Self {
             root,
             exe,
             ini,
+            override_store,
             history: None,
             hud_template: Arc::new(OnceLock::new()),
         })
@@ -200,11 +205,11 @@ impl GameInstall {
         Ok(self.hud_template()?.preview(width, height, patched))
     }
 
-    /// Inspects executable patches, Override HUD state, and **Stock Backup** / `swkotor.ini` state.
+    /// Inspects executable patches, **Override HUD** state, and **Stock Backup** / `swkotor.ini` state.
     pub fn inspect(&self) -> Result<InstallStatus, String> {
         Ok(InstallStatus {
             exe: patch::inspect(&self.exe)?,
-            hud_installed_for: hud::installed_for(&self.root),
+            hud_status: self.override_store.status(),
             screen: ini::read_screen(&self.ini),
             hud_in_screenshots: ini::hud_in_screenshots(&self.ini),
             exe_backup: patch::find_backup(&self.exe),
@@ -234,11 +239,11 @@ impl GameInstall {
         let mut skipped_no_resolution = false;
         let hud_plan = if includes_hud_routing {
             match target_hud_size {
-                Some((w, h)) => Some(hud::plan_install(&self.root, w, h, || {
+                Some((w, h)) => Some(self.override_store.plan_install(w, h, || {
                     self.hud_template()?.generate(w, h)
                 })?),
                 None => {
-                    if hud::installed_for(&self.root).is_none() {
+                    if !matches!(self.override_store.status(), OverrideHudStatus::Installed { .. }) {
                         skipped_no_resolution = true;
                     }
                     None
@@ -251,7 +256,7 @@ impl GameInstall {
         // --- Commit phase ---
         let patches_changed = patch::commit_patches(&self.exe, patch_plan)?;
         let hud = match hud_plan {
-            Some(plan) => match hud::commit_install(&self.root, &plan)? {
+            Some(plan) => match self.override_store.commit_install(&plan)? {
                 HudCommit::Installed { width, height } => HudOutcome::Installed { width, height },
                 HudCommit::RemovedForBuiltin { width, height, removed_any } => {
                     HudOutcome::RemovedForBuiltin { width, height, removed_any }
@@ -280,7 +285,7 @@ impl GameInstall {
         let patch_plan = patch::plan_patches(&self.exe, &ids, false)?;
         let patches_restored = patch::commit_patches(&self.exe, patch_plan)?;
         let hud_removed = if ids.contains(&PatchId::HudRouting) {
-            hud::remove_ours(&self.root)?
+            self.override_store.remove_ours()?
         } else {
             false
         };
@@ -294,7 +299,7 @@ impl GameInstall {
     /// Leaves `swkotor.ini` untouched per ADR-0001.
     pub fn undo_all(&self) -> Result<RestoreOutcome, String> {
         let patches_restored = patch::restore_all(&self.exe)?;
-        let hud_removed = hud::remove_ours(&self.root)?;
+        let hud_removed = self.override_store.remove_ours()?;
         let history_warning = self.record_after_mutation();
         Ok(RestoreOutcome { patches_restored, hud_removed, history_warning })
     }
@@ -328,6 +333,7 @@ fn dedup_ids(ids: &[PatchId]) -> Vec<PatchId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -380,7 +386,7 @@ mod tests {
 
         let initial = install.inspect().unwrap();
         assert!(initial.exe.all_stock());
-        assert!(initial.hud_installed_for.is_none());
+        assert_eq!(initial.hud_status, OverrideHudStatus::None);
         assert!(initial.exe_backup.is_none());
         assert!(initial.ini_backup.is_none());
 
@@ -396,7 +402,7 @@ mod tests {
         let mid = install.inspect().unwrap();
         assert_eq!(mid.exe.total_applied(), PatchId::ALL.len());
         assert!(mid.exe.checksum_valid);
-        assert_eq!(mid.hud_installed_for.as_deref(), Some("2560x1440"));
+        assert_eq!(mid.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
         assert_eq!(mid.exe_backup, Some(dir.join("swkotor.exe.suite-backup")));
         assert!(mid.ini_backup.is_some());
         assert!(dir.join("Override/mipc28x6.gui").is_file());
@@ -420,7 +426,10 @@ mod tests {
         install
             .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
             .unwrap();
-        assert_eq!(install.inspect().unwrap().hud_installed_for.as_deref(), Some("1920x1080"));
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
 
         let undone = install.undo_all().unwrap();
         assert_eq!(undone.patches_restored.len(), PatchId::ALL.len());
@@ -454,6 +463,16 @@ mod tests {
         fs::write(dir.join("Override/mipc28x6.gui"), b"FOREIGN_MOD").unwrap();
 
         let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+        let pre = install.inspect().unwrap();
+        assert_eq!(
+            pre.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+        assert_eq!(pre.history_summary(), "nothing on (original game)");
+
         let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
         let err = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, screen)).unwrap_err();
         assert!(err.contains("another mod"), "unexpected error: {err}");
@@ -465,6 +484,203 @@ mod tests {
         assert!(!ini::backup_path(install.ini_path()).exists());
         assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"FOREIGN_MOD");
         assert!(!history.exists());
+
+        // Built-in HUD apply still succeeds during pure ForeignConflict and leaves foreign mod untouched
+        let builtin = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
+        let ok = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin)).unwrap();
+        assert_eq!(ok.patches_changed.len(), PatchId::WIDESCREEN.len());
+        assert_eq!(
+            ok.hud,
+            HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: false }
+        );
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"FOREIGN_MOD");
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_mismatched_conflict_aborts_custom_apply_allows_builtin_and_preserves_foreign_on_full_undo() {
+        let (dir, history) = make_synthetic_install("sha256-conflict");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        // Start with Widescreen + 1920x1080 Override HUD installed
+        let initial_screen = ScreenSettings { width: 1920, height: 1080, refresh: 60, fullscreen: true };
+        install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, initial_screen))
+            .unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
+
+        // Player drops a third-party HUD mod over mipc28x6.gui while marker and tooltip6X4.gui stay
+        fs::write(dir.join("Override/mipc28x6.gui"), b"THIRD_PARTY_HUD").unwrap();
+
+        let conflict_status = install.inspect().unwrap();
+        assert_eq!(
+            conflict_status.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: true,
+            }
+        );
+        // Patch History omits HUD entry on ForeignConflict
+        assert!(
+            !conflict_status.history_summary().contains("Made-to-fit HUD files"),
+            "unexpected HUD entry in history_summary: {}",
+            conflict_status.history_summary()
+        );
+
+        // Snapshot exe, ini, and history before custom-resolution apply attempt
+        let exe_before = fs::read(install.exe_path()).unwrap();
+        let ini_before = fs::read(install.ini_path()).unwrap();
+        let history_before = fs::read(&history).unwrap();
+
+        let custom = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let err = install
+            .apply(&ApplyRequest::with_screen(PatchId::ALL, custom))
+            .unwrap_err();
+        assert!(err.contains("mipc28x6.gui"), "error should name conflicting file: {err}");
+        assert!(err.contains("another mod"), "unexpected error: {err}");
+
+        // Zero writes to swkotor.exe, swkotor.ini, history, or Override/ files on pre-flight abort
+        assert_eq!(fs::read(install.exe_path()).unwrap(), exe_before);
+        assert_eq!(fs::read(install.ini_path()).unwrap(), ini_before);
+        assert_eq!(fs::read(&history).unwrap(), history_before);
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        // Built-in HUD apply during mixed ForeignConflict succeeds, removing only verified suite files + marker
+        let builtin = ScreenSettings { width: 1280, height: 960, refresh: 60, fullscreen: true };
+        let out = install
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin.clone()))
+            .unwrap();
+        assert_eq!(
+            out.hud,
+            HudOutcome::RemovedForBuiltin { width: 1280, height: 960, removed_any: true }
+        );
+        assert_eq!(out.screen_saved, Some(builtin));
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+
+        // Now test Full Undo from a mixed ForeignConflict state: restores stock exe & removes verified
+        // suite tooltip + marker while preserving the foreign-modified mipc28x6.gui untouched
+        fs::remove_file(dir.join("Override/mipc28x6.gui")).unwrap();
+        install
+            .apply(&ApplyRequest::with_hud_size(PatchId::ALL, 2560, 1440))
+            .unwrap();
+        fs::write(dir.join("Override/mipc28x6.gui"), b"PLAYER_CUSTOM_HUD").unwrap();
+
+        let undone = install.undo_all().unwrap();
+        assert_eq!(undone.patches_restored.len(), PatchId::ALL.len());
+        assert!(undone.hud_removed);
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"PLAYER_CUSTOM_HUD");
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert!(dir.join("Override").is_dir());
+        let final_st = install.inspect().unwrap();
+        assert!(final_st.exe.all_stock());
+        assert_eq!(
+            final_st.hud_status,
+            OverrideHudStatus::ForeignConflict {
+                files: vec!["mipc28x6.gui".to_string()],
+                has_suite_files: false,
+            }
+        );
+        assert_eq!(final_st.history_summary(), "nothing on (original game)");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_override_hud_logs_history_repairs_on_apply_and_cleans_up_on_full_undo() {
+        let (dir, history) = make_synthetic_install("incomplete-hud");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        install
+            .apply(&ApplyRequest::with_hud_size(PatchId::WIDESCREEN, 1920, 1080))
+            .unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 1920, height: 1080 }
+        );
+        assert!(install.inspect().unwrap().history_summary().contains("Made-to-fit HUD files"));
+        assert!(
+            !install
+                .inspect()
+                .unwrap()
+                .history_summary()
+                .contains("Made-to-fit HUD files (incomplete)")
+        );
+
+        // Delete tooltip6X4.gui to produce an Incomplete Override HUD
+        fs::remove_file(dir.join("Override/tooltip6X4.gui")).unwrap();
+        let incomplete = install.inspect().unwrap();
+        assert_eq!(
+            incomplete.hud_status,
+            OverrideHudStatus::Incomplete {
+                width: 1920,
+                height: 1080,
+                missing: vec!["tooltip6X4.gui".to_string()],
+            }
+        );
+        assert!(incomplete.hud_status.has_suite_files());
+        assert!(incomplete.history_summary().contains("Made-to-fit HUD files (incomplete)"));
+
+        // Recording history (e.g. via an unrelated patch toggle) logs the incomplete HUD marker
+        install.apply(&ApplyRequest::patches(PatchId::PAZAAK)).unwrap();
+        let hist_text = fs::read_to_string(&history).unwrap();
+        assert!(
+            hist_text.contains("Made-to-fit HUD files (incomplete)"),
+            "history missing incomplete HUD entry:\n{hist_text}"
+        );
+
+        // Re-applying repairs the Incomplete Override HUD cleanly
+        let repaired = install
+            .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 2560, 1440))
+            .unwrap();
+        assert_eq!(repaired.hud, HudOutcome::Installed { width: 2560, height: 1440 });
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Installed { width: 2560, height: 1440 }
+        );
+        assert!(dir.join("Override/mipc28x6.gui").is_file());
+        assert!(dir.join("Override/tooltip6X4.gui").is_file());
+
+        // Make it Incomplete again and verify Full Undo cleans up remaining suite file + marker
+        fs::remove_file(dir.join("Override/mipc28x6.gui")).unwrap();
+        assert_eq!(
+            install.inspect().unwrap().hud_status,
+            OverrideHudStatus::Incomplete {
+                width: 2560,
+                height: 1440,
+                missing: vec!["mipc28x6.gui".to_string()],
+            }
+        );
+        let undone = install.undo_all().unwrap();
+        assert!(undone.hud_removed);
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert!(!dir.join("Override/tooltip6X4.gui").exists());
+        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
+        assert_eq!(install.inspect().unwrap().hud_status, OverrideHudStatus::None);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -517,11 +733,11 @@ mod tests {
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
         // Even if swkotor.exe is already stock, restoring widescreen still cleans orphaned suite HUD
-        let plan = hud::plan_install(install.root(), 1920, 1080, || {
-            HudTemplate::load(install.root())?.generate(1920, 1080)
-        })
-        .unwrap();
-        hud::commit_install(install.root(), &plan).unwrap();
+        let store = OverrideStore::new(install.root());
+        let plan = store
+            .plan_install(1920, 1080, || HudTemplate::load(install.root())?.generate(1920, 1080))
+            .unwrap();
+        store.commit_install(&plan).unwrap();
         let r3 = install.restore(PatchId::WIDESCREEN).unwrap();
         assert!(r3.hud_removed);
         assert!(!dir.join("Override/mipc28x6.gui").exists());

@@ -1,7 +1,7 @@
 //! Widescreen & Edge-Anchored HUD view.
 
 use crate::display::{self, Mode};
-use crate::hud::{self, ControlKind, PreviewControl};
+use crate::hud::{self, ControlKind, OverrideHudStatus, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
 use crate::ui::{PreviewMode, SuiteApp};
@@ -118,9 +118,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         let tip = if is_desktop {
                             "Matches your current desktop resolution"
                         } else if is_native {
-                            "Built-in KotOR resolution (uses native game HUD)"
+                            "Built-in HUD resolution (uses KotOR's Built-in HUD without Override HUD files)"
                         } else {
-                            "Custom resolution (uses edge-anchored generated HUD)"
+                            "Custom resolution (installs an edge-anchored Override HUD)"
                         };
                         if ui.add(btn).on_hover_text(tip).clicked() {
                             app.selected = size;
@@ -149,7 +149,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             });
         } else {
             ui.label(
-                RichText::new("[Native] Current desktop  ·  Muted chips are built-in KotOR sizes  ·  60 Hz + V-Sync is the most stable frame cap.")
+                RichText::new("[Native] Current desktop  ·  Muted chips use a Built-in HUD  ·  60 Hz + V-Sync is the most stable frame cap.")
                     .size(11.5)
                     .color(theme::MUTED),
             );
@@ -185,14 +185,57 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Widescreen & HUD Binary Patches").size(15.0).strong().color(theme::GOLD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hud_txt = match &app.hud_installed_for {
-                    Some(sz) => format!("Override HUD: {sz}"),
-                    None => "Override HUD: none".into(),
-                };
-                let hud_col = if app.hud_installed_for.is_some() { theme::OK } else { theme::MUTED };
-                theme::pill(ui, &hud_txt, hud_col);
+                match &app.hud_status {
+                    OverrideHudStatus::None => {
+                        theme::pill(ui, "Override HUD: none", theme::MUTED)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text("No Override HUD files installed in Override/.");
+                    }
+                    OverrideHudStatus::Installed { width, height } => {
+                        theme::pill(ui, &format!("Override HUD: {width}x{height}"), theme::OK)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text("Suite-owned Override HUD files in Override/ are verified.");
+                    }
+                    OverrideHudStatus::Incomplete { width, height, missing } => {
+                        theme::pill(ui, &format!("Override HUD: {width}x{height} (incomplete)"), theme::WARN)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text(format!(
+                                "Missing or outdated Override HUD file(s): {}.\nApply to repair, or use Undo Everything to clean up remaining suite files.",
+                                missing.join(", ")
+                            ));
+                    }
+                    OverrideHudStatus::ForeignConflict { files, has_suite_files } => {
+                        let extra = if *has_suite_files {
+                            "\nUndo Everything removes only verified suite files and preserves foreign files."
+                        } else {
+                            ""
+                        };
+                        theme::pill(ui, "Override HUD: foreign mod conflict", theme::DANGER)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text(format!(
+                                "Conflicting file(s) in Override/: {}.\nMove or back up these files before applying a custom-resolution Override HUD.{extra}",
+                                files.join(", ")
+                            ));
+                    }
+                }
             });
         });
+        if let OverrideHudStatus::ForeignConflict { files, has_suite_files } = &app.hud_status {
+            ui.add_space(4.0);
+            let detail = if *has_suite_files {
+                "Built-in HUD sizes and Undo Everything stay safe — foreign files are never overwritten or deleted."
+            } else {
+                "Move or back up the conflicting file(s) before applying a custom resolution; Built-in HUD sizes can still be applied."
+            };
+            theme::status_line(
+                ui,
+                false,
+                &format!(
+                    "Foreign HUD mod conflict in Override/ ({}). {detail}",
+                    files.join(", ")
+                ),
+            );
+        }
         ui.add_space(4.0);
 
         let mut pending_toggle: Option<(PatchId, bool)> = None;
@@ -236,7 +279,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(can_apply, theme::primary_button(&format!("Apply Widescreen ({w}×{h})"), 220.0))
-                .on_hover_text("Patches swkotor.exe widescreen sites, generates edge-anchored HUD files in Override/, and updates swkotor.ini.")
+                .on_hover_text("Patches swkotor.exe widescreen sites, installs an Override HUD for custom sizes (or removes it for Built-in HUD sizes), and updates swkotor.ini.")
                 .clicked()
             {
                 app.apply_widescreen_workflow(false);
