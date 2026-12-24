@@ -96,7 +96,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                             let size = (m.width, m.height);
                             let is_selected = view.selected_size == size;
                             let is_desktop = view.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
-                            let is_native = hud::has_builtin_hud(m.width, m.height);
+                            let is_builtin_hud = hud::has_builtin_hud(m.width, m.height);
 
                             let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
                             if is_desktop {
@@ -105,7 +105,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
 
                             let text_col = if is_selected {
                                 theme::BG_DEEP
-                            } else if is_native {
+                            } else if is_builtin_hud {
                                 theme::MUTED
                             } else {
                                 theme::TEXT
@@ -131,7 +131,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                                 .corner_radius(CornerRadius::same(6));
                             let tip = if is_desktop {
                                 "Matches your current desktop resolution"
-                            } else if is_native {
+                            } else if is_builtin_hud {
                                 "Built-in HUD resolution (uses KotOR's Built-in HUD without Override HUD files)"
                             } else {
                                 "Custom resolution (installs an edge-anchored Override HUD)"

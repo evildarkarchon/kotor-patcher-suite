@@ -14,8 +14,12 @@ impl Mode {
     }
 
     pub fn is_widescreen(&self) -> bool {
-        (self.width as f32 / self.height as f32) > 1.4
+        is_widescreen(self.width, self.height)
     }
+}
+
+pub fn is_widescreen(width: u32, height: u32) -> bool {
+    height > 0 && (width as f32 / height as f32) > 1.4
 }
 
 pub fn aspect_name(w: u32, h: u32) -> String {
@@ -195,5 +199,21 @@ mod tests {
         let m = group(vec![(1920, 1080, 60), (1920, 1080, 144), (800, 600, 60), (320, 200, 60)]);
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].refresh_rates, vec![144, 60]);
+    }
+
+    #[test]
+    fn classifies_widescreen_dimensions() {
+        assert!(is_widescreen(1920, 1080));
+        assert!(is_widescreen(1440, 900));
+        assert!(!is_widescreen(1024, 768));
+        assert!(!is_widescreen(1280, 1024));
+        assert!(!is_widescreen(1920, 0));
+
+        let wide = Mode { width: 2560, height: 1440, refresh_rates: vec![60] };
+        let standard = Mode { width: 1024, height: 768, refresh_rates: vec![60] };
+        let zero_height = Mode { width: 1920, height: 0, refresh_rates: vec![60] };
+        assert!(wide.is_widescreen());
+        assert!(!standard.is_widescreen());
+        assert!(!zero_height.is_widescreen());
     }
 }

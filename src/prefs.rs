@@ -1,6 +1,6 @@
 //! Per-user persistent state in `%APPDATA%\kotor-patcher-suite\`:
 //! - `last-game-dir.txt`: remembered **Game Installation** path
-//! - `play-with.txt`: optional/experimental patch slugs included in Apply Suite
+//! - `play-with.txt`: optional/experimental patch slugs included in **Apply Suite**
 //! - `history.txt`: canonical UTC **Patch History** for **Crash Report** correlation
 //!
 //! Also exposes crate-internal `app_dir` / `legacy_dir` helpers for `crate::nvidia`, which
@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const LAST_GAME_DIR_FILE: &str = "last-game-dir.txt";
-const PLAY_WITH_FILE: &str = "play-with.txt";
+const SUITE_STABILITY_FILE: &str = "play-with.txt";
 const HISTORY_FILE: &str = "history.txt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +92,7 @@ impl UserPrefs {
         let PrefsStore::Directory { dir: root, .. } = &self.store else {
             return Vec::new();
         };
-        let Ok(raw) = fs::read_to_string(root.join(PLAY_WITH_FILE)) else {
+        let Ok(raw) = fs::read_to_string(root.join(SUITE_STABILITY_FILE)) else {
             return Vec::new();
         };
         let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -125,7 +125,7 @@ impl UserPrefs {
             .filter(|id| patches.contains(id))
             .map(|id| id.meta().slug)
             .collect();
-        write_settings_file(&root.join(PLAY_WITH_FILE), PLAY_WITH_FILE, &slugs.join("\n"))
+        write_settings_file(&root.join(SUITE_STABILITY_FILE), SUITE_STABILITY_FILE, &slugs.join("\n"))
     }
 
     /// Returns a scoped **Patch History** store (with legacy history attached when configured),
@@ -167,10 +167,6 @@ pub(crate) fn legacy_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").into_os_string()))?;
     Some(PathBuf::from(base).join("kotor-widescreen"))
-}
-
-fn path_in_app(name: &str) -> Option<PathBuf> {
-    app_dir().map(|d| d.join(name))
 }
 
 /// Second-precision calendar date and time.
@@ -386,11 +382,7 @@ impl PatchHistory {
     /// Opens the per-user **Patch History** store (`kotor-patcher-suite/history.txt` with
     /// legacy `kotor-widescreen/history.txt` lookup support).
     pub fn default_user() -> Option<Self> {
-        let mut store = Self::at(path_in_app("history.txt")?);
-        if let Some(legacy) = legacy_dir().map(|d| d.join("history.txt")) {
-            store = store.with_legacy(legacy);
-        }
-        Some(store)
+        UserPrefs::default_user().patch_history()
     }
 
     /// Opens a **Patch History** store backed by an explicit file path (e.g. for tests).
@@ -863,6 +855,7 @@ mod tests {
                     assert_eq!(prefs.load_suite_stability_patches(), vec![PatchId::LargeAddressAware]);
 
                     let history = prefs.patch_history().expect("configured default_user has PatchHistory");
+                    assert_eq!(PatchHistory::default_user().as_ref(), Some(&history));
                     let t = DateTime::parse_utc("2026-11-25T12:00:00Z").unwrap();
                     history.record_at(t, "Suite active").unwrap();
                     let loaded = history.load(Some);
@@ -882,6 +875,7 @@ mod tests {
                         "saving stability patches must fail when no settings folder is available"
                     );
                     assert!(prefs.patch_history().is_none());
+                    assert_eq!(PatchHistory::default_user(), None);
                 }
                 other => panic!("unexpected child test mode: {other}"),
             }

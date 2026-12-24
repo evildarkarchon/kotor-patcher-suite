@@ -335,7 +335,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             self.selected = (s.width, s.height);
             self.refresh = s.refresh;
             self.fullscreen_intent = s.fullscreen;
-            if !is_widescreen_size(s.width, s.height) {
+            if !display::is_widescreen(s.width, s.height) {
                 self.only_wide = false;
             }
             self.fix_refresh();
@@ -345,7 +345,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         if let Some((w, h, _)) = self.desktop {
             self.selected = (w, h);
             self.refresh = display::SAFE_HZ;
-            if !is_widescreen_size(w, h) {
+            if !display::is_widescreen(w, h) {
                 self.only_wide = false;
             }
         } else if let Some(m) = self.modes.iter().find(|m| m.is_widescreen()) {
@@ -707,7 +707,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     /// updates in-memory state only on success. Rejects non-stability [`PatchId`] values.
     pub fn set_stability_in_suite(&mut self, id: PatchId, include: bool) {
         if !PatchId::STABILITY.contains(&id) {
-            self.record_external_result(Err(format!(
+            self.set_single_result(Err(format!(
                 "{} is not a Stability Patch and cannot be configured for Apply Suite.",
                 id.meta().name
             )));
@@ -731,9 +731,9 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                         .collect();
                     format!("Apply Suite will also enable: {}.", slugs.join(", "))
                 };
-                self.record_external_result(Ok(msg));
+                self.set_single_result(Ok(msg));
             }
-            Err(err) => self.record_external_result(Err(err)),
+            Err(err) => self.set_single_result(Err(err)),
         }
     }
 
@@ -754,9 +754,9 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     }
 
     /// Applies Widescreen **Patch**es, synchronizes the **Override HUD** (or removes it for a
-    /// **Built-in HUD** size), updates `swkotor.ini`, and when `include_suite_extras` is set also
-    /// applies Pazaak (when enabled) and opted-in Stability **Patch**es.
-    fn apply_widescreen_workflow(&mut self, include_suite_extras: bool) {
+    /// **Built-in HUD** size), updates `swkotor.ini`, and when `include_apply_suite_patches` is
+    /// set also applies Pazaak (when enabled) and opted-in Stability **Patch**es.
+    fn apply_widescreen_workflow(&mut self, include_apply_suite_patches: bool) {
         self.activity_notes.clear();
         let Some(inst) = self.opened_install().cloned() else {
             self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
@@ -765,7 +765,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         let (w, h) = self.selected;
 
         let mut batch: Vec<PatchId> = PatchId::WIDESCREEN.to_vec();
-        if include_suite_extras {
+        if include_apply_suite_patches {
             if self.include_pazaak_in_suite {
                 batch.extend_from_slice(PatchId::PAZAAK);
             }
@@ -856,16 +856,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                     )
                 };
                 self.activity_notes.push(Note { ok: true, text: exe_msg });
-                if out.hud_removed {
-                    self.activity_notes.push(Note {
-                        ok: true,
-                        text: "Removed suite-owned Override HUD files from Override/.".into(),
-                    });
-                }
-                if let Some(w) = out.history_warning {
-                    self.activity_notes
-                        .push(Note { ok: false, text: format!("Patch History warning: {w}") });
-                }
+                self.push_restore_outcome_tail(out.hud_removed, out.history_warning);
             }
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
         }
@@ -913,16 +904,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                         format!("{}: restored to stock.", meta.name)
                     };
                     self.activity_notes.push(Note { ok: true, text: msg });
-                    if out.hud_removed {
-                        self.activity_notes.push(Note {
-                            ok: true,
-                            text: "Removed suite-owned Override HUD files from Override/.".into(),
-                        });
-                    }
-                    if let Some(w) = out.history_warning {
-                        self.activity_notes
-                            .push(Note { ok: false, text: format!("Patch History warning: {w}") });
-                    }
+                    self.push_restore_outcome_tail(out.hud_removed, out.history_warning);
                 }
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
@@ -968,20 +950,20 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
 
     pub fn enable_hud_in_screenshots(&mut self) {
         let Some(inst) = self.valid_install().cloned() else {
-            self.record_external_result(Err(NO_INSTALL_ERROR.into()));
+            self.set_single_result(Err(NO_INSTALL_ERROR.into()));
             return;
         };
         let r = inst.enable_hud_in_screenshots().map(|commit| match commit {
             IniCommit::Written => "Saved GUIsInScreenShot=1 in swkotor.ini.".to_string(),
             IniCommit::Unchanged => "GUIsInScreenShot=1 is already set in swkotor.ini.".to_string(),
         });
-        self.record_external_result(r);
+        self.set_single_result(r);
         self.refresh_diagnostics();
     }
 
     pub fn test_install_write_access(&mut self) {
         let Some(inst) = self.valid_install() else {
-            self.record_external_result(Err(NO_INSTALL_ERROR.into()));
+            self.set_single_result(Err(NO_INSTALL_ERROR.into()));
             return;
         };
         let res = diagnose::folder_writable(inst.root())
@@ -989,7 +971,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             .map_err(|e| {
                 format!("Cannot write files in Game Installation ({e}); check Windows Controlled Folder Access.")
             });
-        self.record_external_result(res);
+        self.set_single_result(res);
     }
 
     pub fn inspect_crashes(&mut self) {
@@ -1000,6 +982,10 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     /// Replaces the activity banner with the outcome of an external OS shell action (e.g.
     /// launching Windows Keyboard Settings from the thin `ui` shell).
     pub fn record_external_result(&mut self, res: Result<String, String>) {
+        self.set_single_result(res);
+    }
+
+    fn set_single_result(&mut self, res: Result<String, String>) {
         let note = match res {
             Ok(text) => Note { ok: true, text },
             Err(text) => Note { ok: false, text },
@@ -1060,13 +1046,17 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     ) {
         let msg = if out.patches_restored.is_empty() { already_stock } else { restored_msg };
         self.activity_notes.push(Note { ok: true, text: msg.into() });
-        if out.hud_removed {
+        self.push_restore_outcome_tail(out.hud_removed, out.history_warning);
+    }
+
+    fn push_restore_outcome_tail(&mut self, hud_removed: bool, history_warning: Option<String>) {
+        if hud_removed {
             self.activity_notes.push(Note {
                 ok: true,
                 text: "Removed suite-owned Override HUD files from Override/.".into(),
             });
         }
-        if let Some(w) = out.history_warning {
+        if let Some(w) = history_warning {
             self.activity_notes
                 .push(Note { ok: false, text: format!("Patch History warning: {w}") });
         }
@@ -1261,10 +1251,6 @@ fn override_hud_display(status: &OverrideHudStatus) -> OverrideHudDisplay {
             }
         }
     }
-}
-
-fn is_widescreen_size(width: u32, height: u32) -> bool {
-    height > 0 && (width as f32 / height as f32) > 1.4
 }
 
 fn same_install_root(a: &Path, b: &Path) -> bool {
@@ -1537,7 +1523,7 @@ mod tests {
 
     #[test]
     fn open_game_dir_and_refresh_all_distinguish_same_root_from_changed_root_and_preserve_or_reload_hud_template() {
-        let dir = temp_dir("refresh-and-hud-cache");
+        let dir = temp_dir("refresh-and-hud-template");
         let game_a = make_game_dir(&dir.join("game-a"));
         let game_b = make_game_dir(&dir.join("game-b"));
         fs::write(
@@ -1647,7 +1633,7 @@ mod tests {
             MockHost::default(),
             NvidiaProfile::new(adapter.clone(), None),
         );
-        // Warm HUD template cache, then delete chitin.key to verify tab switch does not discard it.
+        // Warm cached HUD Template, then delete chitin.key to verify tab switch does not discard it.
         assert!(state.active_hud_preview().unwrap().result.is_ok());
         fs::remove_file(game.join("chitin.key")).unwrap();
 
@@ -1887,7 +1873,7 @@ mod tests {
         state.set_refresh(60);
         state.set_fullscreen(true);
 
-        // Warm HUD Template cache, then remove chitin.key after Apply Suite to verify Full Undo
+        // Warm cached HUD Template, then remove chitin.key after Apply Suite to verify Full Undo
         // preserves the cached HUD Template via refresh_status.
         assert!(state.active_hud_preview().unwrap().result.is_ok());
 
@@ -1911,7 +1897,7 @@ mod tests {
         fs::write(&ini_path, edited_ini).unwrap();
         fs::remove_file(game.join("chitin.key")).unwrap();
 
-        // Full Undo restores exact stock exe & removes Override HUD while preserving swkotor.ini & HUD cache.
+        // Full Undo restores exact stock exe & removes Override HUD while preserving swkotor.ini & HUD Template.
         state.full_undo();
         assert_eq!(fs::read(game.join("swkotor.exe")).unwrap(), stock_exe);
         assert!(!game.join("Override/mipc28x6.gui").exists());
@@ -2831,7 +2817,7 @@ mod tests {
             }
         );
 
-        // Warm HUD Template cache, then remove chitin.key and overwrite swkotor.exe on disk:
+        // Warm cached HUD Template, then remove chitin.key and overwrite swkotor.exe on disk:
         // enabling GUIsInScreenShot=1 only edits swkotor.ini, so its refresh must reload swkotor.ini
         // and diagnostics without re-reading swkotor.exe or discarding the cached HUD Template.
         assert!(state.active_hud_preview().unwrap().result.is_ok());
@@ -2896,7 +2882,7 @@ mod tests {
                 .any(|item| !item.ok && item.text.contains("Could not read swkotor.ini"))
         );
 
-        // 4. test_install_write_access probes a writable folder cleanly with no leftover files.
+        // 4. test_install_write_access probes a writable Game Installation cleanly with no leftover files.
         let entries_before = fs::read_dir(&game).unwrap().count();
         state.test_install_write_access();
         assert_eq!(
@@ -3392,7 +3378,7 @@ mod tests {
         }
 
         // 5. Delete chitin.key: repeated call & post-mutation refresh_status / patch toggle still serve
-        //    cached HUD, whereas open_game_dir reloads from disk and observes the missing archive error.
+        //    cached HUD preview, whereas open_game_dir reloads from disk and observes the missing archive error.
         fs::remove_file(game.join("chitin.key")).unwrap();
         assert!(state.active_hud_preview().expect("cached ok").result.is_ok());
         state.toggle_single_patch(PatchId::LargeAddressAware, true);
