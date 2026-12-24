@@ -36,6 +36,10 @@ _Avoid_: custom HUD, generated GUI, HUD files
 The timestamped log of active **Patch**es and **Override HUD** state recorded whenever a **Game Installation** changes, used to correlate Windows crash events with what was active at crash time.
 _Avoid_: state log, audit trail, prefs history
 
+**Apply Suite**:
+The combined desktop workflow that applies all Widescreen **Patch**es, updates the **Override HUD** (or removes it for a **Built-in HUD** size) and `swkotor.ini` display settings, and optionally includes Pazaak **Patch**es and user-opted-in Stability **Patch**es in a single **Game Installation** update.
+_Avoid_: play with, suite extras, suite batch
+
 **Full Undo**:
 Restoring every suite-applied **Patch** back to stock bytes and removing any suite-owned **Override HUD** from a **Game Installation**, while leaving the player's `swkotor.ini` edits intact unless explicitly restored from its **Stock Backup**.
 _Avoid_: reset, wipe, revert all
