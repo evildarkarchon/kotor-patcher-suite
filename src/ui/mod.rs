@@ -10,7 +10,7 @@ use crate::diagnose;
 use crate::display::{self, Mode};
 use crate::folder_picker;
 use crate::hud::{self, OverrideHudStatus};
-use crate::ini::ScreenSettings;
+use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, RestoreOutcome};
 use crate::nvidia;
 use crate::patch::{ExeReport, PatchId, PatchState};
@@ -81,10 +81,8 @@ pub struct SuiteApp {
     pub(crate) detected_dirs: Vec<String>,
     pub(crate) install: Option<GameInstall>,
     pub(crate) report: Option<Result<ExeReport, String>>,
-    pub(crate) screen_in_ini: Option<ScreenSettings>,
-    pub(crate) hud_in_screenshots: Option<bool>,
+    pub(crate) ini: Option<IniSnapshot>,
     pub(crate) exe_backup: Option<PathBuf>,
-    pub(crate) ini_backup: Option<PathBuf>,
     pub(crate) modes: Vec<Mode>,
     pub(crate) desktop: Option<(u32, u32, u32)>,
     pub(crate) selected: (u32, u32),
@@ -135,10 +133,8 @@ impl SuiteApp {
             detected_dirs,
             install: None,
             report: None,
-            screen_in_ini: None,
-            hud_in_screenshots: None,
+            ini: None,
             exe_backup: None,
-            ini_backup: None,
             modes,
             desktop,
             selected: (1920, 1080),
@@ -182,12 +178,10 @@ impl SuiteApp {
             Err(e) => {
                 self.install = None;
                 self.report = Some(Err(e));
-                self.screen_in_ini = None;
-                self.hud_in_screenshots = None;
+                self.ini = None;
                 self.exe_backup = None;
-                self.ini_backup = None;
                 self.hud_status = OverrideHudStatus::None;
-                self.refresh_diagnostics();
+                self.capture_diagnostics();
                 return;
             }
         };
@@ -206,7 +200,7 @@ impl SuiteApp {
 
     fn refresh_status_inner(&mut self, record_history: bool) {
         let Some(inst) = self.install.as_ref() else {
-            self.refresh_diagnostics();
+            self.capture_diagnostics();
             return;
         };
         match inst.inspect() {
@@ -215,36 +209,39 @@ impl SuiteApp {
                     let _ = inst.record_history(&status);
                 }
                 self.hud_status = status.hud_status;
-                self.screen_in_ini = status.screen;
-                self.hud_in_screenshots = status.hud_in_screenshots;
+                self.ini = Some(status.ini);
                 self.exe_backup = status.exe_backup;
-                self.ini_backup = status.ini_backup;
                 self.report = Some(Ok(status.exe));
             }
             Err(e) => {
                 self.hud_status = OverrideHudStatus::None;
-                self.screen_in_ini = None;
-                self.hud_in_screenshots = None;
+                self.ini = None;
                 self.exe_backup = None;
-                self.ini_backup = None;
                 self.report = Some(Err(e));
             }
         }
-        self.refresh_diagnostics();
+        self.capture_diagnostics();
     }
 
+    /// Re-reads `swkotor.ini` (when a valid **Game Installation** is open) and re-captures host
+    /// diagnostics for the Diagnostics tab and "Re-run Checks" button.
     pub(crate) fn refresh_diagnostics(&mut self) {
-        let game = match (&self.install, &self.report) {
-            (Some(inst), Some(Ok(r))) => Some(diagnose::GameDiagnosticsInput {
-                ini_path: inst.ini_path(),
+        if let Some(inst) = self.install.as_ref() {
+            self.ini = Some(inst.inspect_ini());
+        }
+        self.capture_diagnostics();
+    }
+
+    fn capture_diagnostics(&mut self) {
+        let game = match (&self.report, &self.ini) {
+            (Some(Ok(r)), Some(ini)) => Some(diagnose::GameDiagnosticsInput {
+                ini,
                 large_address_aware: r.state(PatchId::LargeAddressAware).is_applied(),
-                hud_in_screenshots: self.hud_in_screenshots,
                 any_patch_applied: r.total_applied() > 0,
             }),
             _ => None,
         };
         self.diagnostics = diagnose::DiagnosticsSnapshot::capture(game.as_ref(), &diagnose::SystemHost);
-        self.hud_in_screenshots = self.diagnostics.hud_in_screenshots;
     }
 
     pub(crate) fn inspect_crashes(&mut self) {
@@ -295,17 +292,17 @@ impl SuiteApp {
     }
 
     fn pick_default_size(&mut self) {
-        if let Some(s) = self.screen_in_ini.clone() {
-            if self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height)) {
-                self.selected = (s.width, s.height);
-                self.refresh = s.refresh;
-                self.fullscreen = s.fullscreen;
-                if !display::aspect_name(s.width, s.height).contains(':') || (s.width as f32 / s.height as f32) <= 1.4 {
-                    self.only_wide = false;
-                }
-                self.fix_refresh();
-                return;
+        if let Some(s) = self.ini.as_ref().and_then(IniSnapshot::screen)
+            && self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height))
+        {
+            self.selected = (s.width, s.height);
+            self.refresh = s.refresh;
+            self.fullscreen = s.fullscreen;
+            if !display::aspect_name(s.width, s.height).contains(':') || (s.width as f32 / s.height as f32) <= 1.4 {
+                self.only_wide = false;
             }
+            self.fix_refresh();
+            return;
         }
         if let Some((w, h, _)) = self.desktop {
             self.selected = (w, h);
@@ -551,7 +548,10 @@ impl SuiteApp {
             self.push_result(Err("Select a valid Game Installation first.".into()));
             return;
         };
-        let r = inst.save_ini_key("Game Options", "GUIsInScreenShot", "1");
+        let r = inst.enable_hud_in_screenshots().map(|commit| match commit {
+            IniCommit::Written => "Saved GUIsInScreenShot=1 in swkotor.ini.".to_string(),
+            IniCommit::Unchanged => "GUIsInScreenShot=1 is already set in swkotor.ini.".to_string(),
+        });
         self.push_result(r);
         self.refresh_status();
     }
@@ -587,17 +587,8 @@ impl SuiteApp {
             });
         }
         self.push_hud_outcome_note(out.hud);
-        if let Some(s) = out.screen_saved {
-            self.activity_notes.push(Note {
-                ok: true,
-                text: format!(
-                    "Saved {}x{} at {} Hz ({}) to swkotor.ini.",
-                    s.width,
-                    s.height,
-                    s.refresh,
-                    if s.fullscreen { "full screen" } else { "windowed" }
-                ),
-            });
+        if let Some(msg) = out.screen.status_message() {
+            self.activity_notes.push(Note { ok: true, text: msg });
         }
         if let Some(w) = out.history_warning {
             self.activity_notes.push(Note { ok: false, text: format!("History warning: {w}") });
@@ -938,7 +929,7 @@ impl SuiteApp {
                                 "Exe backup: created on first patch"
                             };
                             ui.label(RichText::new(backup_txt).size(11.5).color(theme::MUTED));
-                            if self.ini_backup.is_some() {
+                            if self.ini.as_ref().is_some_and(IniSnapshot::has_backup) {
                                 ui.label(
                                     RichText::new("INI backup: preserved (kept on Undo)")
                                         .size(11.5)

@@ -6,7 +6,7 @@
 //! history recording have a single home.
 
 use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
-use crate::ini::{self, ScreenSettings};
+use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::PatchHistory;
 use std::path::{Path, PathBuf};
@@ -27,21 +27,19 @@ const LIKELY_FOLDERS: &[&str] = &[
 pub struct GameInstall {
     root: PathBuf,
     exe: PathBuf,
-    ini: PathBuf,
+    ini: GameIni,
     override_store: OverrideStore,
     history: Option<PatchHistory>,
     hud_template: Arc<OnceLock<Result<Arc<HudTemplate>, String>>>,
 }
 
-/// Unified snapshot of a **Game Installation**'s executable, **Override HUD**, and INI state.
+/// Unified snapshot of a **Game Installation**'s executable, **Override HUD**, and `swkotor.ini` state.
 #[derive(Clone, Debug)]
 pub struct InstallStatus {
     pub exe: ExeReport,
     pub hud_status: OverrideHudStatus,
-    pub screen: Option<ScreenSettings>,
-    pub hud_in_screenshots: Option<bool>,
+    pub ini: IniSnapshot,
     pub exe_backup: Option<PathBuf>,
-    pub ini_backup: Option<PathBuf>,
 }
 
 impl InstallStatus {
@@ -103,12 +101,31 @@ pub enum HudOutcome {
     SkippedNoResolution,
 }
 
+/// Structured outcome for the `swkotor.ini` display-settings step of [`GameInstall::apply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenOutcome {
+    NotRequested,
+    Saved(ScreenSettings),
+    AlreadySet(ScreenSettings),
+}
+
+impl ScreenOutcome {
+    /// Human-readable summary shared by CLI and GUI when display settings were requested.
+    pub fn status_message(self) -> Option<String> {
+        match self {
+            Self::Saved(s) => Some(format!("Saved {s} to swkotor.ini.")),
+            Self::AlreadySet(s) => Some(format!("swkotor.ini already matches {s}.")),
+            Self::NotRequested => None,
+        }
+    }
+}
+
 /// Structured outcome returned by [`GameInstall::apply`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApplyOutcome {
     pub patches_changed: Vec<PatchId>,
     pub hud: HudOutcome,
-    pub screen_saved: Option<ScreenSettings>,
+    pub screen: ScreenOutcome,
     pub history_warning: Option<String>,
 }
 
@@ -146,7 +163,7 @@ impl GameInstall {
                 exe.display()
             ));
         }
-        let ini = root.join("swkotor.ini");
+        let ini = GameIni::new(&root);
         let override_store = OverrideStore::new(&root);
         Ok(Self {
             root,
@@ -189,10 +206,6 @@ impl GameInstall {
         &self.exe
     }
 
-    pub fn ini_path(&self) -> &Path {
-        &self.ini
-    }
-
     fn hud_template(&self) -> Result<Arc<HudTemplate>, String> {
         self.hud_template
             .get_or_init(|| HudTemplate::load(&self.root).map(Arc::new))
@@ -205,16 +218,20 @@ impl GameInstall {
         Ok(self.hud_template()?.preview(width, height, patched))
     }
 
-    /// Inspects executable patches, **Override HUD** state, and **Stock Backup** / `swkotor.ini` state.
+    /// Inspects executable patches, **Override HUD** state, and **Stock Backup** / `swkotor.ini` state
+    /// using a single `swkotor.ini` read (non-fatal if `swkotor.ini` is unreadable).
     pub fn inspect(&self) -> Result<InstallStatus, String> {
         Ok(InstallStatus {
             exe: patch::inspect(&self.exe)?,
             hud_status: self.override_store.status(),
-            screen: ini::read_screen(&self.ini),
-            hud_in_screenshots: ini::hud_in_screenshots(&self.ini),
+            ini: self.ini.inspect(),
             exe_backup: patch::find_backup(&self.exe),
-            ini_backup: ini::find_existing_backup(&self.ini),
         })
+    }
+
+    /// Re-reads only `swkotor.ini` and its **Stock Backup** in a single non-fatal pass.
+    pub fn inspect_ini(&self) -> IniSnapshot {
+        self.ini.inspect()
     }
 
     /// Records the active state from `status` to **Patch History** when history recording is enabled.
@@ -234,7 +251,7 @@ impl GameInstall {
         // --- Pre-flight phase (zero disk writes) ---
         let patch_plan = patch::plan_patches(&self.exe, &ids, true)?;
         let includes_hud_routing = ids.contains(&PatchId::HudRouting);
-        let target_hud_size = req.screen.as_ref().map(|s| (s.width, s.height)).or(req.hud_size);
+        let target_hud_size = req.screen.map(|s| (s.width, s.height)).or(req.hud_size);
 
         let mut skipped_no_resolution = false;
         let hud_plan: Option<HudPlan> = if includes_hud_routing {
@@ -252,6 +269,10 @@ impl GameInstall {
         } else {
             None
         };
+        let ini_plan = req
+            .screen
+            .map(|s| Ok::<_, String>((s, self.ini.plan(IniEdit::Screen(s))?)))
+            .transpose()?;
 
         // --- Commit phase ---
         let patches_changed = patch::commit_patches(&self.exe, patch_plan)?;
@@ -265,15 +286,16 @@ impl GameInstall {
             None if skipped_no_resolution => HudOutcome::SkippedNoResolution,
             None => HudOutcome::Unchanged,
         };
-        let screen_saved = if let Some(s) = &req.screen {
-            ini::save_screen(&self.ini, s)?;
-            Some(s.clone())
-        } else {
-            None
+        let screen = match ini_plan {
+            Some((s, plan)) => match plan.commit()? {
+                IniCommit::Written => ScreenOutcome::Saved(s),
+                IniCommit::Unchanged => ScreenOutcome::AlreadySet(s),
+            },
+            None => ScreenOutcome::NotRequested,
         };
 
         let history_warning = self.record_after_mutation();
-        Ok(ApplyOutcome { patches_changed, hud, screen_saved, history_warning })
+        Ok(ApplyOutcome { patches_changed, hud, screen, history_warning })
     }
 
     /// Restores the selected binary patches back to stock bytes, removes any suite-owned Override
@@ -304,9 +326,10 @@ impl GameInstall {
         Ok(RestoreOutcome { patches_restored, hud_removed, history_warning })
     }
 
-    /// Saves a single key inside `swkotor.ini` (backing up first if needed).
-    pub fn save_ini_key(&self, section: &str, key: &str, value: &str) -> Result<String, String> {
-        ini::save_key(&self.ini, section, key, value)
+    /// Enables `GUIsInScreenShot=1` in `swkotor.ini` (creating a one-time **Stock Backup** if
+    /// needed, or skipping writes when already set).
+    pub fn enable_hud_in_screenshots(&self) -> Result<IniCommit, String> {
+        self.ini.plan(IniEdit::EnableHudInScreenshots)?.commit()
     }
 
     fn record_after_mutation(&self) -> Option<String> {
@@ -373,7 +396,6 @@ mod tests {
         assert_eq!(from_dir.root(), dir.as_path());
         assert_eq!(from_exe.root(), dir.as_path());
         assert_eq!(from_dir.exe_path(), from_exe.exe_path());
-        assert_eq!(from_dir.ini_path(), dir.join("swkotor.ini"));
         assert!(GameInstall::open(dir.join("missing")).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -388,15 +410,15 @@ mod tests {
         assert!(initial.exe.all_stock());
         assert_eq!(initial.hud_status, OverrideHudStatus::None);
         assert!(initial.exe_backup.is_none());
-        assert!(initial.ini_backup.is_none());
+        assert!(!initial.ini.has_backup());
 
         // Apply all patches + 2560x1440 HUD + INI
         let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
-        let req = ApplyRequest::with_screen(PatchId::ALL, screen.clone());
+        let req = ApplyRequest::with_screen(PatchId::ALL, screen);
         let out = install.apply(&req).unwrap();
         assert_eq!(out.patches_changed.len(), PatchId::ALL.len());
         assert_eq!(out.hud, HudOutcome::Installed { width: 2560, height: 1440 });
-        assert_eq!(out.screen_saved, Some(screen));
+        assert_eq!(out.screen, ScreenOutcome::Saved(screen));
         assert!(out.history_warning.is_none());
 
         let mid = install.inspect().unwrap();
@@ -404,13 +426,16 @@ mod tests {
         assert!(mid.exe.checksum_valid);
         assert_eq!(mid.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
         assert_eq!(mid.exe_backup, Some(dir.join("swkotor.exe.suite-backup")));
-        assert!(mid.ini_backup.is_some());
+        assert!(mid.ini.has_backup());
         assert!(dir.join("Override/mipc28x6.gui").is_file());
         assert!(dir.join("Override/tooltip6X4.gui").is_file());
 
         // Simulate player changing audio volume during gameplay after patching
-        let ini_after = ini::set(&fs::read_to_string(install.ini_path()).unwrap(), "Sound Options", "Music Volume", "42");
-        fs::write(install.ini_path(), &ini_after).unwrap();
+        let ini_path = dir.join("swkotor.ini");
+        let ini_after = fs::read_to_string(&ini_path)
+            .unwrap()
+            .replace("Music Volume=77", "Music Volume=42");
+        fs::write(&ini_path, &ini_after).unwrap();
 
         // Switching to built-in 1024x768 removes generated Override HUD cleanly
         let native = ScreenSettings { width: 1024, height: 768, refresh: 60, fullscreen: true };
@@ -420,7 +445,12 @@ mod tests {
             out_native.hud,
             HudOutcome::RemovedForBuiltin { width: 1024, height: 768, removed_any: true }
         );
+        assert_eq!(out_native.screen, ScreenOutcome::Saved(native));
         assert!(!dir.join("Override/mipc28x6.gui").exists());
+
+        // Re-applying identical built-in screen reports AlreadySet with no unnecessary INI write
+        let out_repeat = install.apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, native)).unwrap();
+        assert_eq!(out_repeat.screen, ScreenOutcome::AlreadySet(native));
 
         // Re-install custom HUD, then run Full Undo
         install
@@ -438,11 +468,11 @@ mod tests {
         assert!(!dir.join("Override/mipc28x6.gui").exists());
 
         // Per ADR-0001, swkotor.ini preserves player edits on Full Undo while backups remain surfaced
-        let final_ini = fs::read_to_string(install.ini_path()).unwrap();
-        assert_eq!(ini::get(&final_ini, "Sound Options", "Music Volume").as_deref(), Some("42"));
+        let final_ini = fs::read_to_string(&ini_path).unwrap();
+        assert!(final_ini.contains("Music Volume=42"));
         let final_status = install.inspect().unwrap();
         assert_eq!(final_status.exe_backup, Some(dir.join("swkotor.exe.suite-backup")));
-        assert!(final_status.ini_backup.is_some());
+        assert!(final_status.ini.has_backup());
 
         // History file captured state transitions without touching %APPDATA%
         let hist_text = fs::read_to_string(&history).unwrap();
@@ -480,8 +510,8 @@ mod tests {
         // Zero disk mutations across all artifacts
         assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
         assert!(install.inspect().unwrap().exe_backup.is_none());
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
-        assert!(!ini::backup_path(install.ini_path()).exists());
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
         assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"FOREIGN_MOD");
         assert!(!history.exists());
 
@@ -541,7 +571,7 @@ mod tests {
 
         // Snapshot exe, ini, and history before custom-resolution apply attempt
         let exe_before = fs::read(install.exe_path()).unwrap();
-        let ini_before = fs::read(install.ini_path()).unwrap();
+        let ini_before = fs::read(dir.join("swkotor.ini")).unwrap();
         let history_before = fs::read(&history).unwrap();
 
         let custom = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
@@ -553,7 +583,7 @@ mod tests {
 
         // Zero writes to swkotor.exe, swkotor.ini, history, or Override/ files on pre-flight abort
         assert_eq!(fs::read(install.exe_path()).unwrap(), exe_before);
-        assert_eq!(fs::read(install.ini_path()).unwrap(), ini_before);
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), ini_before);
         assert_eq!(fs::read(&history).unwrap(), history_before);
         assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
         assert!(dir.join("Override/tooltip6X4.gui").is_file());
@@ -561,13 +591,13 @@ mod tests {
         // Built-in HUD apply during mixed ForeignConflict succeeds, removing only verified suite files + marker
         let builtin = ScreenSettings { width: 1280, height: 960, refresh: 60, fullscreen: true };
         let out = install
-            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin.clone()))
+            .apply(&ApplyRequest::with_screen(PatchId::WIDESCREEN, builtin))
             .unwrap();
         assert_eq!(
             out.hud,
             HudOutcome::RemovedForBuiltin { width: 1280, height: 960, removed_any: true }
         );
-        assert_eq!(out.screen_saved, Some(builtin));
+        assert_eq!(out.screen, ScreenOutcome::Saved(builtin));
         assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), b"THIRD_PARTY_HUD");
         assert!(!dir.join("Override/tooltip6X4.gui").exists());
         assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
@@ -690,12 +720,12 @@ mod tests {
         let (dir, _) = make_synthetic_install("legacy-backup");
         let legacy_stock_backup = dir.join("swkotor.exe.pazaak-backup");
         fs::write(&legacy_stock_backup, b"legacy").unwrap();
-        let ini_stock_backup = ini::backup_path(&dir.join("swkotor.ini"));
+        let ini_stock_backup = dir.join("swkotor.ini.widescreen-backup");
         fs::write(&ini_stock_backup, b"ini").unwrap();
 
         let status = GameInstall::open(&dir).unwrap().inspect().unwrap();
         assert_eq!(status.exe_backup, Some(legacy_stock_backup));
-        assert_eq!(status.ini_backup, Some(ini_stock_backup));
+        assert_eq!(status.ini.backup, Some(ini_stock_backup));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -709,16 +739,16 @@ mod tests {
         let out = install.apply(&ApplyRequest::patches(PatchId::WIDESCREEN)).unwrap();
         assert_eq!(out.patches_changed.len(), PatchId::WIDESCREEN.len());
         assert_eq!(out.hud, HudOutcome::SkippedNoResolution);
-        assert!(out.screen_saved.is_none());
+        assert_eq!(out.screen, ScreenOutcome::NotRequested);
 
         // Single-patch hud-routing enable with size installs Override HUD without touching swkotor.ini
-        let stock_ini = fs::read(install.ini_path()).unwrap();
+        let stock_ini = fs::read(dir.join("swkotor.ini")).unwrap();
         let out2 = install
             .apply(&ApplyRequest::with_hud_size(vec![PatchId::HudRouting], 1920, 1080))
             .unwrap();
         assert!(out2.patches_changed.is_empty());
         assert_eq!(out2.hud, HudOutcome::Installed { width: 1920, height: 1080 });
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
 
         // Restoring just ResolutionGate leaves Override HUD alone
         let r1 = install.restore(&[PatchId::ResolutionGate]).unwrap();
@@ -765,9 +795,51 @@ mod tests {
         assert!(install.inspect().unwrap().exe_backup.is_none());
         assert!(patch::find_backup(&exe_path).is_none());
         assert!(!dir.join("Override").exists());
-        assert_eq!(fs::read(install.ini_path()).unwrap(), stock_ini);
-        assert!(!ini::backup_path(install.ini_path()).exists());
+        assert_eq!(fs::read(dir.join("swkotor.ini")).unwrap(), stock_ini);
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
         assert!(!history.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_ini_aborts_apply_in_preflight_with_zero_disk_writes_while_inspect_stays_non_fatal() {
+        let (dir, history) = make_synthetic_install("unreadable-ini-preflight");
+        let stock_exe = fs::read(dir.join("swkotor.exe")).unwrap();
+        let ini_path = dir.join("swkotor.ini");
+        fs::remove_file(&ini_path).unwrap();
+        fs::create_dir(&ini_path).unwrap();
+
+        let install = GameInstall::open(&dir).unwrap().with_history(history.clone());
+
+        // Inspect succeeds for swkotor.exe and Override/ while surfacing unreadable swkotor.ini.
+        let status = install.inspect().unwrap();
+        assert!(status.exe.all_stock());
+        assert_eq!(status.hud_status, OverrideHudStatus::None);
+        assert!(status.ini.settings.is_err());
+        assert!(install.inspect_ini().settings.is_err());
+
+        // Apply with screen fails in pre-flight before touching swkotor.exe, Override/, or history.
+        let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let err = install
+            .apply(&ApplyRequest::with_screen(PatchId::ALL, screen))
+            .unwrap_err();
+        assert!(err.contains("swkotor.ini"), "unexpected error: {err}");
+
+        assert_eq!(fs::read(install.exe_path()).unwrap(), stock_exe);
+        assert!(patch::find_backup(install.exe_path()).is_none());
+        assert!(!dir.join("Override").exists());
+        assert!(!dir.join("swkotor.ini.suite-backup").exists());
+        assert!(!history.exists());
+        assert!(ini_path.is_dir());
+
+        // Typed enable_hud_in_screenshots also fails closed while unreadable, then succeeds once fixed.
+        assert!(install.enable_hud_in_screenshots().is_err());
+        fs::remove_dir(&ini_path).unwrap();
+        fs::write(&ini_path, "[Game Options]\r\nMouse Look=0\r\n").unwrap();
+        assert_eq!(install.enable_hud_in_screenshots().unwrap(), IniCommit::Written);
+        assert_eq!(install.enable_hud_in_screenshots().unwrap(), IniCommit::Unchanged);
+        assert_eq!(install.inspect_ini().settings.unwrap().hud_in_screenshots, Some(true));
 
         let _ = fs::remove_dir_all(&dir);
     }
