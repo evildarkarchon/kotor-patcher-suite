@@ -13,7 +13,7 @@ use crate::hud;
 use crate::ini::ScreenSettings;
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, RestoreOutcome};
 use crate::nvidia;
-use crate::patch::{self, ExeReport, PatchId};
+use crate::patch::{ExeReport, PatchId, PatchState};
 use crate::prefs;
 use eframe::egui::{self, CornerRadius, Margin, RichText, Stroke};
 use std::path::{Path, PathBuf};
@@ -77,6 +77,7 @@ pub struct SuiteApp {
     pub(crate) report: Option<Result<ExeReport, String>>,
     pub(crate) screen_in_ini: Option<ScreenSettings>,
     pub(crate) hud_in_screenshots: Option<bool>,
+    pub(crate) exe_backup: Option<PathBuf>,
     pub(crate) ini_backup: Option<PathBuf>,
     pub(crate) modes: Vec<Mode>,
     pub(crate) desktop: Option<(u32, u32, u32)>,
@@ -130,6 +131,7 @@ impl SuiteApp {
             report: None,
             screen_in_ini: None,
             hud_in_screenshots: None,
+            exe_backup: None,
             ini_backup: None,
             modes,
             desktop,
@@ -172,6 +174,7 @@ impl SuiteApp {
                 self.report = Some(Err(e));
                 self.screen_in_ini = None;
                 self.hud_in_screenshots = None;
+                self.exe_backup = None;
                 self.ini_backup = None;
                 self.base_rects = None;
                 self.fitted = None;
@@ -189,6 +192,7 @@ impl SuiteApp {
                 self.hud_installed_for = status.hud_installed_for;
                 self.screen_in_ini = status.screen;
                 self.hud_in_screenshots = status.hud_in_screenshots;
+                self.exe_backup = status.exe_backup;
                 self.ini_backup = status.ini_backup;
                 self.report = Some(Ok(status.exe));
             }
@@ -196,6 +200,7 @@ impl SuiteApp {
                 self.hud_installed_for = None;
                 self.screen_in_ini = None;
                 self.hud_in_screenshots = None;
+                self.exe_backup = None;
                 self.ini_backup = None;
                 self.report = Some(Err(e));
             }
@@ -296,7 +301,7 @@ impl SuiteApp {
             self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
             return;
         };
-        let def = patch::definition(id);
+        let meta = id.meta();
         if enable {
             let (w, h) = self.selected;
             let req = if id == PatchId::HudRouting {
@@ -307,9 +312,9 @@ impl SuiteApp {
             match inst.apply(&req) {
                 Ok(out) => {
                     let msg = if out.patches_changed.is_empty() {
-                        format!("{}: already applied.", def.name)
+                        format!("{}: already applied.", meta.name)
                     } else {
-                        format!("{}: applied.", def.name)
+                        format!("{}: applied.", meta.name)
                     };
                     self.activity_notes.push(Note { ok: true, text: msg });
                     self.push_hud_outcome_note(out.hud);
@@ -323,9 +328,9 @@ impl SuiteApp {
             match inst.restore(&[id]) {
                 Ok(out) => {
                     let msg = if out.patches_restored.is_empty() {
-                        format!("{}: already stock.", def.name)
+                        format!("{}: already stock.", meta.name)
                     } else {
-                        format!("{}: restored to stock.", def.name)
+                        format!("{}: restored to stock.", meta.name)
                     };
                     self.activity_notes.push(Note { ok: true, text: msg });
                     if out.hud_removed {
@@ -354,13 +359,13 @@ impl SuiteApp {
         };
         let (w, h) = self.selected;
 
-        let mut batch: Vec<PatchId> = patch::WIDESCREEN_PATCH_IDS.to_vec();
+        let mut batch: Vec<PatchId> = PatchId::WIDESCREEN.to_vec();
         if include_suite_extras {
             if self.include_pazaak_in_suite {
-                batch.extend_from_slice(patch::PAZAAK_PATCH_IDS);
+                batch.extend_from_slice(PatchId::PAZAAK);
             }
-            for &id in patch::STABILITY_PATCH_IDS {
-                let slug = patch::definition(id).slug;
+            for &id in PatchId::STABILITY {
+                let slug = id.meta().slug;
                 if self.play_with.iter().any(|s| s == slug) && !batch.contains(&id) {
                     batch.push(id);
                 }
@@ -382,7 +387,7 @@ impl SuiteApp {
             self.activity_notes.push(Note { ok: false, text: "Select a valid KotOR folder first.".into() });
             return;
         };
-        match inst.restore(patch::WIDESCREEN_PATCH_IDS) {
+        match inst.restore(PatchId::WIDESCREEN) {
             Ok(out) => self.push_restore_outcome_notes(
                 out,
                 "Widescreen patches were already at stock.",
@@ -400,7 +405,7 @@ impl SuiteApp {
             return;
         };
         if enable {
-            match inst.apply(&ApplyRequest::patches(patch::PAZAAK_PATCH_IDS)) {
+            match inst.apply(&ApplyRequest::patches(PatchId::PAZAAK)) {
                 Ok(out) => {
                     let msg = if out.patches_changed.is_empty() {
                         "Pazaak patches are already applied."
@@ -415,7 +420,7 @@ impl SuiteApp {
                 Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
             }
         } else {
-            match inst.restore(patch::PAZAAK_PATCH_IDS) {
+            match inst.restore(PatchId::PAZAAK) {
                 Ok(out) => self.push_restore_outcome_notes(
                     out,
                     "Pazaak patches are already at stock.",
@@ -489,7 +494,7 @@ impl SuiteApp {
             let names: Vec<&str> = out
                 .patches_changed
                 .iter()
-                .map(|id| patch::definition(*id).short_name)
+                .map(|id| id.meta().short_name)
                 .collect();
             self.activity_notes.push(Note {
                 ok: true,
@@ -649,7 +654,9 @@ impl SuiteApp {
                     ui.add_space(6.0);
                     match &self.report {
                         Some(Ok(r)) if r.is_known_original() => theme::pill(ui, "GOG v1.03 Stock", theme::OK),
-                        Some(Ok(r)) if r.any_legacy() => theme::pill(ui, "Legacy Patch Detected", theme::CYAN),
+                        Some(Ok(r)) if r.states.iter().any(|(_, s)| *s == PatchState::Legacy) => {
+                            theme::pill(ui, "Legacy Patch Detected", theme::CYAN);
+                        }
                         Some(Ok(r)) if r.total_applied() > 0 => {
                             theme::pill(ui, &format!("GOG v1.03 · {} Active", r.total_applied()), theme::GOLD);
                         }
@@ -721,26 +728,26 @@ impl SuiteApp {
 
         let (ws_badge, pz_badge, st_badge, diag_badge) = match &self.report {
             Some(Ok(r)) => {
-                let ws_c = r.applied_count(patch::WIDESCREEN_PATCH_IDS);
-                let pz_c = r.applied_count(patch::PAZAAK_PATCH_IDS);
-                let st_c = r.applied_count(patch::STABILITY_PATCH_IDS);
+                let ws_c = r.applied_count(PatchId::WIDESCREEN);
+                let pz_c = r.applied_count(PatchId::PAZAAK);
+                let st_c = r.applied_count(PatchId::STABILITY);
                 let total = r.total_applied();
                 let ws_txt = self
                     .hud_installed_for
                     .clone()
-                    .unwrap_or_else(|| format!("{ws_c}/{}", patch::WIDESCREEN_PATCH_IDS.len()));
+                    .unwrap_or_else(|| format!("{ws_c}/{}", PatchId::WIDESCREEN.len()));
                 (
-                    (ws_txt, if ws_c == patch::WIDESCREEN_PATCH_IDS.len() { theme::OK } else { theme::MUTED }),
+                    (ws_txt, if ws_c == PatchId::WIDESCREEN.len() { theme::OK } else { theme::MUTED }),
                     (
-                        format!("{pz_c}/{}", patch::PAZAAK_PATCH_IDS.len()),
-                        if pz_c == patch::PAZAAK_PATCH_IDS.len() { theme::OK } else if pz_c > 0 { theme::CYAN } else { theme::MUTED },
+                        format!("{pz_c}/{}", PatchId::PAZAAK.len()),
+                        if pz_c == PatchId::PAZAAK.len() { theme::OK } else if pz_c > 0 { theme::CYAN } else { theme::MUTED },
                     ),
                     (
-                        format!("{st_c}/{}", patch::STABILITY_PATCH_IDS.len()),
+                        format!("{st_c}/{}", PatchId::STABILITY.len()),
                         if st_c > 0 { theme::CYAN } else { theme::MUTED },
                     ),
                     (
-                        format!("{total}/{}", patch::ALL_PATCH_IDS.len()),
+                        format!("{total}/{}", PatchId::ALL.len()),
                         if total > 0 { theme::GOLD } else { theme::MUTED },
                     ),
                 )
@@ -813,7 +820,7 @@ impl SuiteApp {
 
                     match &self.report {
                         Some(Ok(r)) => {
-                            let backup_txt = if r.backup_path.is_some() {
+                            let backup_txt = if self.exe_backup.is_some() {
                                 "Exe backup: protected"
                             } else {
                                 "Exe backup: created on first patch"

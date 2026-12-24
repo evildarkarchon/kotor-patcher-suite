@@ -1,7 +1,7 @@
 //! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
 
 use crate::diagnose;
-use crate::patch::{self, PatchId};
+use crate::patch::PatchId;
 use crate::ui::theme;
 use crate::ui::SuiteApp;
 use eframe::egui::{self, RichText};
@@ -37,19 +37,19 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new("Virtual Addresses").strong().color(theme::GOLD));
                     ui.end_row();
 
-                    for &id in patch::ALL_PATCH_IDS {
-                        let def = patch::definition(id);
+                    for &id in PatchId::ALL {
+                        let meta = id.meta();
                         let st = r.state(id);
                         let mut on = st.is_applied();
                         let resp = ui.add_enabled(st.is_modifiable(), egui::Checkbox::without_text(&mut on));
                         if resp.changed() {
                             pending_toggle = Some((id, on));
                         }
-                        ui.label(RichText::new(def.category.label()).size(12.0).color(theme::MUTED));
-                        ui.label(RichText::new(def.name).size(12.5))
-                            .on_hover_text(def.explanation);
+                        ui.label(RichText::new(meta.category.label()).size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new(meta.name).size(12.5))
+                            .on_hover_text(meta.explanation);
                         theme::pill(ui, st.label(), theme::state_color(st));
-                        theme::code_pill(ui, &def.addresses());
+                        theme::code_pill(ui, meta.addresses);
                         ui.end_row();
                     }
                 });
