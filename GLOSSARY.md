@@ -20,6 +20,14 @@ _Avoid_: legacy layout, legacy script, old patch
 The one-time untouched copy of `swkotor.exe` or `swkotor.ini` saved in a **Game Installation** before the suite's first edit, including compatible backups left by standalone `kotor-widescreen` or `pazaak_patcher.py`.
 _Avoid_: exe backup, INI backup, safety copy
 
+**Built-in HUD**:
+One of KotOR's five stock archive HUD layouts (`800×600`, `1024×768`, `1280×960`, `1280×1024`, and `1600×1200`), used natively by the game without an **Override HUD**.
+_Avoid_: native HUD, original HUD, default HUD
+
+**HUD Template**:
+The edge-anchoring layout model extracted from a **Game Installation**'s base archive GUI files (`mipc28x6.gui`, `mipc216x12.gui`, `tooltip6X4.gui`, and optional **Built-in HUD** layouts) to preview layouts and generate an **Override HUD** for any resolution.
+_Avoid_: base rects, HUD cache, layout extractor
+
 **Override HUD**:
 Resolution-fitted GUI files (`mipc28x6.gui` and `tooltip6X4.gui`) generated from a **Game Installation**'s base archives into its `Override/` directory and tracked by a suite marker so foreign mods are never overwritten.
 _Avoid_: custom HUD, generated GUI, HUD files

@@ -1,11 +1,12 @@
 //! Widescreen & Edge-Anchored HUD view.
 
 use crate::display::{self, Mode};
-use crate::hud;
+use crate::hud::{self, ControlKind, OverrideHudStatus, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
 use crate::ui::{PreviewMode, SuiteApp};
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+use std::borrow::Cow;
 
 pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
     // --- Card 1: Display Configuration ---
@@ -81,7 +82,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         let size = (m.width, m.height);
                         let is_selected = app.selected == size;
                         let is_desktop = app.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
-                        let is_native = display::allowed_by_original_game(m.width, m.height);
+                        let is_native = hud::has_builtin_hud(m.width, m.height);
 
                         let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
                         if is_desktop {
@@ -117,9 +118,9 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                         let tip = if is_desktop {
                             "Matches your current desktop resolution"
                         } else if is_native {
-                            "Built-in KotOR resolution (uses native game HUD)"
+                            "Built-in HUD resolution (uses KotOR's Built-in HUD without Override HUD files)"
                         } else {
-                            "Custom resolution (uses edge-anchored generated HUD)"
+                            "Custom resolution (installs an edge-anchored Override HUD)"
                         };
                         if ui.add(btn).on_hover_text(tip).clicked() {
                             app.selected = size;
@@ -148,7 +149,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
             });
         } else {
             ui.label(
-                RichText::new("[Native] Current desktop  ·  Muted chips are built-in KotOR sizes  ·  60 Hz + V-Sync is the most stable frame cap.")
+                RichText::new("[Native] Current desktop  ·  Muted chips use a Built-in HUD  ·  60 Hz + V-Sync is the most stable frame cap.")
                     .size(11.5)
                     .color(theme::MUTED),
             );
@@ -184,14 +185,57 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Widescreen & HUD Binary Patches").size(15.0).strong().color(theme::GOLD));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hud_txt = match &app.hud_installed_for {
-                    Some(sz) => format!("Override HUD: {sz}"),
-                    None => "Override HUD: none".into(),
-                };
-                let hud_col = if app.hud_installed_for.is_some() { theme::OK } else { theme::MUTED };
-                theme::pill(ui, &hud_txt, hud_col);
+                match &app.hud_status {
+                    OverrideHudStatus::None => {
+                        theme::pill(ui, "Override HUD: none", theme::MUTED)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text("No Override HUD files installed in Override/.");
+                    }
+                    OverrideHudStatus::Installed { width, height } => {
+                        theme::pill(ui, &format!("Override HUD: {width}x{height}"), theme::OK)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text("Suite-owned Override HUD files in Override/ are verified.");
+                    }
+                    OverrideHudStatus::Incomplete { width, height, missing } => {
+                        theme::pill(ui, &format!("Override HUD: {width}x{height} (incomplete)"), theme::WARN)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text(format!(
+                                "Missing or outdated Override HUD file(s): {}.\nApply to repair, or use Undo Everything to clean up remaining suite files.",
+                                missing.join(", ")
+                            ));
+                    }
+                    OverrideHudStatus::ForeignConflict { files, has_suite_files } => {
+                        let extra = if *has_suite_files {
+                            "\nUndo Everything removes only verified suite files and preserves foreign files."
+                        } else {
+                            ""
+                        };
+                        theme::pill(ui, "Override HUD: foreign mod conflict", theme::DANGER)
+                            .interact(egui::Sense::hover())
+                            .on_hover_text(format!(
+                                "Conflicting file(s) in Override/: {}.\nMove or back up these files before applying a custom-resolution Override HUD.{extra}",
+                                files.join(", ")
+                            ));
+                    }
+                }
             });
         });
+        if let OverrideHudStatus::ForeignConflict { files, has_suite_files } = &app.hud_status {
+            ui.add_space(4.0);
+            let detail = if *has_suite_files {
+                "Built-in HUD sizes and Undo Everything stay safe — foreign files are never overwritten or deleted."
+            } else {
+                "Move or back up the conflicting file(s) before applying a custom resolution; Built-in HUD sizes can still be applied."
+            };
+            theme::status_line(
+                ui,
+                false,
+                &format!(
+                    "Foreign HUD mod conflict in Override/ ({}). {detail}",
+                    files.join(", ")
+                ),
+            );
+        }
         ui.add_space(4.0);
 
         let mut pending_toggle: Option<(PatchId, bool)> = None;
@@ -235,7 +279,7 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(can_apply, theme::primary_button(&format!("Apply Widescreen ({w}×{h})"), 220.0))
-                .on_hover_text("Patches swkotor.exe widescreen sites, generates edge-anchored HUD files in Override/, and updates swkotor.ini.")
+                .on_hover_text("Patches swkotor.exe widescreen sites, installs an Override HUD for custom sizes (or removes it for Built-in HUD sizes), and updates swkotor.ini.")
                 .clicked()
             {
                 app.apply_widescreen_workflow(false);
@@ -251,30 +295,12 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
 }
 
 fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
-    let (w, h) = app.selected;
-    let preview = app.preview;
-    let rects: Result<Vec<(String, [i32; 4])>, String> = match preview {
-        PreviewMode::Before => app
-            .base_rects
-            .clone()
-            .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into())),
-        PreviewMode::After => {
-            if hud::has_builtin_hud(w, h) {
-                app.base_rects
-                    .clone()
-                    .map(|r| r.map(|v| scale_rects(v, w, h)))
-                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
-            } else {
-                app.fitted_rects()
-                    .cloned()
-                    .unwrap_or_else(|| Err("Select a KotOR folder to preview its HUD layout.".into()))
-            }
-        }
-    };
+    let selected = app.selected;
+    let active = app.active_hud_preview();
 
-    let shown = match preview {
-        PreviewMode::Before if !display::allowed_by_original_game(w, h) => (800, 600),
-        _ => (w, h),
+    let shown = match active.map(|a| &a.result) {
+        Some(Ok(hud_preview)) => hud_preview.canvas,
+        _ => selected,
     };
 
     let aspect = shown.0 as f32 / shown.1 as f32;
@@ -323,23 +349,19 @@ fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
     );
 
     let pointer = resp.hover_pos();
-    let mut hovered_info: Option<String> = None;
+    let mut hovered: Option<&PreviewControl> = None;
 
-    match rects {
-        Ok(list) => {
-            for (tag, r) in &list {
-                if tag.contains("ARROW_MARGIN") || tag.contains("CMBTMSG") || tag.contains("CMBTMODE") || tag == "LBL_MAP" {
-                    continue;
-                }
-                let rr = to(*r);
+    match active.map(|a| &a.result) {
+        Some(Ok(hud_preview)) => {
+            for ctrl in &hud_preview.controls {
+                let rr = to(ctrl.rect);
                 let is_hovered = pointer.is_some_and(|pos| rr.contains(pos));
                 if is_hovered {
-                    hovered_info = Some(format!("{tag}  [{}, {}  {}×{} px]", r[0], r[1], r[2], r[3]));
+                    hovered = Some(ctrl);
                 }
-                let base_col = if tag.starts_with("BTN") || tag.starts_with("TB_") {
-                    theme::GOLD
-                } else {
-                    theme::CYAN
+                let base_col = match ctrl.kind {
+                    ControlKind::Button => theme::GOLD,
+                    ControlKind::Panel => theme::CYAN,
                 };
                 p.rect_filled(rr, CornerRadius::same(2), base_col.gamma_multiply(if is_hovered { 0.55 } else { 0.24 }));
                 p.rect_stroke(
@@ -350,51 +372,39 @@ fn draw_hud_preview(app: &mut SuiteApp, ui: &mut egui::Ui, max: Vec2) {
                 );
             }
         }
-        Err(e) => {
+        Some(Err(e)) => {
             p.text(screen.center(), egui::Align2::CENTER_CENTER, e, egui::FontId::proportional(13.5), theme::MUTED);
+        }
+        None => {
+            p.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Select a KotOR folder to preview its HUD layout.",
+                egui::FontId::proportional(13.5),
+                theme::MUTED,
+            );
         }
     }
 
-    let caption = if let Some(info) = hovered_info {
-        info
+    let caption: Cow<'_, str> = if let Some(ctrl) = hovered {
+        Cow::Owned(format!(
+            "{}  [{}, {}  {}×{} px]",
+            ctrl.tag, ctrl.rect[0], ctrl.rect[1], ctrl.rect[2], ctrl.rect[3]
+        ))
+    } else if let Some(active) = active {
+        Cow::Borrowed(active.caption.as_str())
     } else {
-        match preview {
-            PreviewMode::Before if !display::allowed_by_original_game(w, h) => {
-                format!("Original game rejects {w}×{h} and falls back to 800×600")
-            }
-            PreviewMode::Before => format!("Original game at {w}×{h}"),
-            PreviewMode::After if hud::has_builtin_hud(w, h) => format!("{w}×{h} — native built-in HUD"),
-            PreviewMode::After => format!(
-                "{w}×{h} ({}) — edge-anchored HUD (hover any element to inspect coordinates)",
-                display::aspect_name(w, h)
-            ),
-        }
+        Cow::Borrowed("")
     };
-    p.text(
-        screen.center_bottom() + Vec2::new(0.0, 7.0),
-        egui::Align2::CENTER_TOP,
-        caption,
-        egui::FontId::proportional(12.5),
-        theme::TEXT,
-    );
-}
-
-fn scale_rects(v: Vec<(String, [i32; 4])>, w: u32, h: u32) -> Vec<(String, [i32; 4])> {
-    let sx = w as f32 / 800.0;
-    let sy = h as f32 / 600.0;
-    v.into_iter()
-        .map(|(t, r)| {
-            (
-                t,
-                [
-                    (r[0] as f32 * sx) as i32,
-                    (r[1] as f32 * sy) as i32,
-                    (r[2] as f32 * sx.min(sy)) as i32,
-                    (r[3] as f32 * sx.min(sy)) as i32,
-                ],
-            )
-        })
-        .collect()
+    if !caption.is_empty() {
+        p.text(
+            screen.center_bottom() + Vec2::new(0.0, 7.0),
+            egui::Align2::CENTER_TOP,
+            caption,
+            egui::FontId::proportional(12.5),
+            theme::TEXT,
+        );
+    }
 }
 
 fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {

@@ -3,6 +3,7 @@
 //! Widescreen + Pazaak + Stability apply, PE checksum, Override HUD, `swkotor.ini`,
 //! native-size HUD cleanup, and Full Undo back to byte-identical stock `swkotor.exe`.
 
+use crate::hud::OverrideHudStatus;
 use crate::ini::ScreenSettings;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome};
 use crate::patch::PatchId;
@@ -30,7 +31,7 @@ fn full_suite_flow_on_scratch_copy() {
     assert!(after.exe.checksum_valid, "patched executable must have a valid PE checksum");
     assert!(after.exe_backup.is_some());
     assert!(after.ini_backup.is_some());
-    assert_eq!(after.hud_installed_for.as_deref(), Some("2560x1440"));
+    assert_eq!(after.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
     assert_eq!(after.screen.as_ref().map(|s| (s.width, s.height)), Some((2560, 1440)));
 
     // Native resolution removes generated Override HUD files

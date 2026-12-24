@@ -85,7 +85,7 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, subtitle: Option<&str>) {
 }
 
 /// Renders a small rounded pill badge (e.g. `Applied`, `Stock`, `GOG v1.03`, `Experimental`).
-pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
     egui::Frame::new()
         .fill(color.gamma_multiply(0.16))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
@@ -93,7 +93,8 @@ pub fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
         .inner_margin(Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.5).strong().color(color));
-        });
+        })
+        .response
 }
 
 fn code_pill_frame() -> egui::Frame {
