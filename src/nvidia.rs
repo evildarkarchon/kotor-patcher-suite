@@ -1,7 +1,7 @@
 //! Machine-wide `swkotor.exe` **NVIDIA Driver Profile** and **Driver Undo Snapshot**
 //! lifecycle via NVAPI DRS (`nvapi64.dll` / `nvapi.dll`).
 
-use crate::prefs::UserPrefs;
+use crate::prefs::{DRIVER_UNDO_FILE, DriverUndoPaths, UserPrefs};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -12,8 +12,6 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const THREADED_OPTIMIZATION: u32 = 0x20C1_221E;
 const PRESENT_METHOD: u32 = 0x20D6_90F8;
-
-const UNDO_FILE_NAME: &str = "nvidia-undo.txt";
 
 struct ManagedSetting {
     id: u32,
@@ -160,33 +158,32 @@ pub struct RestoreOutcome {
 #[derive(Clone, Debug)]
 pub struct NvidiaProfile<B = NvapiAdapter> {
     backend: B,
-    primary_undo: Option<PathBuf>,
-    legacy_undo: Option<PathBuf>,
+    undo_paths: Option<DriverUndoPaths>,
 }
 
 impl<B: DrsBackend> NvidiaProfile<B> {
     /// Constructs an [`NvidiaProfile`] over `backend` using the primary and optional legacy
     /// **Driver Undo Snapshot** paths exposed by [`UserPrefs::driver_undo_paths`].
     pub fn with_prefs(backend: B, prefs: &UserPrefs) -> Self {
-        let (primary_undo, legacy_undo) = match prefs.driver_undo_paths() {
-            Some(paths) => (Some(paths.primary), paths.legacy),
-            None => (None, None),
-        };
-        Self { backend, primary_undo, legacy_undo }
+        Self { backend, undo_paths: prefs.driver_undo_paths() }
     }
 
     /// Creates an [`NvidiaProfile`] over an explicit [`DrsBackend`] and optional primary
     /// **Driver Undo Snapshot** path (pass `None` to simulate missing config directories).
     #[cfg(test)]
     pub(crate) fn new(backend: B, primary_undo: Option<PathBuf>) -> Self {
-        Self { backend, primary_undo, legacy_undo: None }
+        let undo_paths = primary_undo.map(|primary| DriverUndoPaths { primary, legacy: None });
+        Self { backend, undo_paths }
     }
 
     /// Attaches a legacy **Driver Undo Snapshot** path consulted only when primary is absent
-    /// and cleaned up alongside primary after a verified restore.
+    /// and cleaned up alongside primary after a verified restore. No-op when no primary undo path
+    /// is configured.
     #[cfg(test)]
     pub(crate) fn with_legacy_undo(mut self, legacy_undo: impl Into<PathBuf>) -> Self {
-        self.legacy_undo = Some(legacy_undo.into());
+        if let Some(paths) = &mut self.undo_paths {
+            paths.legacy = Some(legacy_undo.into());
+        }
         self
     }
 
@@ -224,7 +221,7 @@ impl<B: DrsBackend> NvidiaProfile<B> {
         let staged: Option<(PathBuf, PathBuf)> = match self.inspect_undo() {
             SnapshotState::Valid { .. } => None,
             SnapshotState::Absent => {
-                let Some(primary) = self.primary_undo.as_ref() else {
+                let Some(DriverUndoPaths { primary, .. }) = self.undo_paths.as_ref() else {
                     return Err(
                         "No per-user settings folder available to save a Driver Undo Snapshot before changing NVIDIA settings.".into(),
                     );
@@ -336,14 +333,14 @@ impl<B: DrsBackend> NvidiaProfile<B> {
     }
 
     fn distinct_undo_paths(&self) -> Vec<&Path> {
-        let mut paths = Vec::new();
-        if let Some(primary) = self.primary_undo.as_deref() {
-            paths.push(primary);
-        }
-        if let Some(legacy) = self.legacy_undo.as_deref() {
-            if !paths.contains(&legacy) {
-                paths.push(legacy);
-            }
+        let Some(undo) = &self.undo_paths else {
+            return Vec::new();
+        };
+        let mut paths = vec![undo.primary.as_path()];
+        if let Some(legacy) = undo.legacy.as_deref()
+            && legacy != undo.primary.as_path()
+        {
+            paths.push(legacy);
         }
         paths
     }
@@ -493,7 +490,7 @@ fn stage_undo_temp_file(primary: &Path, bytes: &[u8]) -> Result<PathBuf, String>
     let target_name = primary
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or(UNDO_FILE_NAME);
+        .unwrap_or(DRIVER_UNDO_FILE);
     let pid = std::process::id();
     let (tmp, mut file) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1016,7 +1013,7 @@ mod tests {
         assert!(!primary_dir.exists(), "no-op apply must not create settings directory");
         assert!(!primary.exists(), "no-op apply must not create undo snapshot");
 
-        // Also short-circuits even when primary_undo is None
+        // Also short-circuits even when undo_paths is None
         let no_dir_profile = NvidiaProfile::new(
             MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
             None,
@@ -1039,7 +1036,12 @@ mod tests {
         let primary_dir = dir.join("suite-config");
         let primary = primary_dir.join("nvidia-undo.txt");
 
-        let observed_during_write: Rc<RefCell<Option<(bool, Vec<String>)>>> =
+        struct WriteObservation {
+            primary_existed: bool,
+            tmp_contents: Vec<String>,
+        }
+
+        let observed_during_write: Rc<RefCell<Option<WriteObservation>>> =
             Rc::new(RefCell::new(None));
         let obs_clone = Rc::clone(&observed_during_write);
         let primary_dir_clone = primary_dir.clone();
@@ -1051,7 +1053,7 @@ mod tests {
                 .into_iter()
                 .map(|p| fs::read_to_string(p).unwrap())
                 .collect();
-            *obs_clone.borrow_mut() = Some((primary_existed, tmp_contents));
+            *obs_clone.borrow_mut() = Some(WriteObservation { primary_existed, tmp_contents });
         });
 
         let profile = NvidiaProfile::new(backend, Some(primary.clone()));
@@ -1062,7 +1064,8 @@ mod tests {
             vec![vec![(0x20C1_221E, 2), (0x20D6_90F8, 0)]]
         );
 
-        let (primary_existed, tmp_contents) = observed_during_write.borrow().clone().unwrap();
+        let WriteObservation { primary_existed, tmp_contents } =
+            observed_during_write.borrow_mut().take().unwrap();
         assert!(!primary_existed, "nvidia-undo.txt must not exist before NVAPI write succeeds");
         assert_eq!(
             tmp_contents,
@@ -1665,61 +1668,44 @@ mod tests {
         const CHILD_MODE: &str = "KOTOR_NVIDIA_WITH_PREFS_MODE";
         const CHILD_LEGACY_DIR: &str = "KOTOR_NVIDIA_WITH_PREFS_LEGACY_DIR";
 
+        fn assert_no_undo_paths_fails_closed(prefs: &UserPrefs) {
+            assert!(prefs.driver_undo_paths().is_none());
+
+            let unsafe_adapter = MockDrsAdapter::without_profile();
+            let prof = NvidiaProfile::with_prefs(unsafe_adapter.clone(), prefs);
+            let st = prof.status().unwrap();
+            assert!(!st.has_profile);
+            assert!(!st.is_safe());
+            assert_eq!(st.undo, UndoState::None);
+
+            let err = prof.apply_safe().unwrap_err();
+            assert!(err.contains("Driver Undo Snapshot"), "unexpected error: {err}");
+            assert!(unsafe_adapter.write_calls().is_empty());
+
+            assert!(prof.restore().is_err());
+            assert!(unsafe_adapter.write_calls().is_empty());
+
+            // Already-safe profile still short-circuits cleanly with zero writes.
+            let safe_adapter =
+                MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]);
+            let safe_prof = NvidiaProfile::with_prefs(safe_adapter.clone(), prefs);
+            assert_eq!(
+                safe_prof.apply_safe().unwrap(),
+                ApplyOutcome { changed: false, undo_warning: None }
+            );
+            assert!(safe_adapter.write_calls().is_empty());
+        }
+
         if let Ok(mode) = std::env::var(CHILD_MODE) {
-            match mode.as_str() {
-                "unavailable" => {
-                    let prefs = UserPrefs::default_user();
-                    assert!(prefs.driver_undo_paths().is_none());
-
-                    let unsafe_adapter = MockDrsAdapter::without_profile();
-                    let prof = NvidiaProfile::with_prefs(unsafe_adapter.clone(), &prefs);
-                    let st = prof.status().unwrap();
-                    assert!(!st.has_profile);
-                    assert!(!st.is_safe());
-                    assert_eq!(st.undo, UndoState::None);
-
-                    let err = prof.apply_safe().unwrap_err();
-                    assert!(err.contains("Driver Undo Snapshot"), "unexpected error: {err}");
-                    assert!(unsafe_adapter.write_calls().is_empty());
-
-                    assert!(prof.restore().is_err());
-                    assert!(unsafe_adapter.write_calls().is_empty());
-
-                    // Already-safe profile still short-circuits cleanly with zero writes.
-                    let safe_adapter =
-                        MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]);
-                    let safe_prof = NvidiaProfile::with_prefs(safe_adapter.clone(), &prefs);
-                    assert_eq!(
-                        safe_prof.apply_safe().unwrap(),
-                        ApplyOutcome { changed: false, undo_warning: None }
-                    );
-                    assert!(safe_adapter.write_calls().is_empty());
-                }
+            let prefs = match mode.as_str() {
+                "unavailable" => UserPrefs::default_user(),
                 "ephemeral" => {
                     let legacy_dir = PathBuf::from(std::env::var_os(CHILD_LEGACY_DIR).unwrap());
-                    let prefs = UserPrefs::ephemeral().with_legacy_dir(&legacy_dir);
-                    assert!(prefs.driver_undo_paths().is_none());
-
-                    let unsafe_adapter = MockDrsAdapter::without_profile();
-                    let prof = NvidiaProfile::with_prefs(unsafe_adapter.clone(), &prefs);
-                    assert_eq!(prof.status().unwrap().undo, UndoState::None);
-                    let err = prof.apply_safe().unwrap_err();
-                    assert!(err.contains("Driver Undo Snapshot"), "unexpected error: {err}");
-                    assert!(unsafe_adapter.write_calls().is_empty());
-                    assert!(prof.restore().is_err());
-                    assert!(unsafe_adapter.write_calls().is_empty());
-
-                    let safe_adapter =
-                        MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]);
-                    let safe_prof = NvidiaProfile::with_prefs(safe_adapter.clone(), &prefs);
-                    assert_eq!(
-                        safe_prof.apply_safe().unwrap(),
-                        ApplyOutcome { changed: false, undo_warning: None }
-                    );
-                    assert!(safe_adapter.write_calls().is_empty());
+                    UserPrefs::ephemeral().with_legacy_dir(&legacy_dir)
                 }
                 other => panic!("unexpected child test mode: {other}"),
-            }
+            };
+            assert_no_undo_paths_fails_closed(&prefs);
             return;
         }
 

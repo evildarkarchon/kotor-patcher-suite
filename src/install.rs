@@ -335,13 +335,8 @@ impl GameInstall {
     }
 
     fn record_after_mutation(&self) -> Option<String> {
-        if self.history.is_none() {
-            return None;
-        }
-        match self.inspect().and_then(|st| self.record_history(&st)) {
-            Ok(()) => None,
-            Err(e) => Some(e),
-        }
+        self.history.as_ref()?;
+        self.inspect().and_then(|st| self.record_history(&st)).err()
     }
 }
 

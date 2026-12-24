@@ -33,7 +33,7 @@ const LEGACY_DIR_NAME: &str = "kotor-widescreen";
 const LAST_GAME_DIR_FILE: &str = "last-game-dir.txt";
 const SUITE_STABILITY_FILE: &str = "play-with.txt";
 const HISTORY_FILE: &str = "history.txt";
-const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
+pub(crate) const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -208,15 +208,10 @@ fn write_settings_file(dir: &Path, name: &str, content: &str) -> Result<(), Stri
         fs::create_dir_all(dir).map_err(|e| format!("Couldn't create settings folder: {e}"))?;
     }
     let parent = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    write_atomic_in_dir(parent, name, bytes, |e| format!("Couldn't save {name}: {e}"))
+    write_atomic_in_dir(parent, name, bytes)
 }
 
-fn write_atomic_in_dir(
-    dir: &Path,
-    target_name: &str,
-    bytes: &[u8],
-    format_err: impl FnOnce(std::io::Error) -> String,
-) -> Result<(), String> {
+fn write_atomic_in_dir(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<(), String> {
     let pid = std::process::id();
     let (tmp, mut file) = loop {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -224,7 +219,7 @@ fn write_atomic_in_dir(
         match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format_err(e)),
+            Err(e) => return Err(format!("Couldn't save {target_name}: {e}")),
         }
     };
 
@@ -237,13 +232,13 @@ fn write_atomic_in_dir(
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
-        return Err(format_err(e));
+        return Err(format!("Couldn't save {target_name}: {e}"));
     }
 
     let dst = dir.join(target_name);
     if let Err(e) = fs::rename(&tmp, &dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(format_err(e));
+        return Err(format!("Couldn't save {target_name}: {e}"));
     }
     Ok(())
 }
@@ -1344,23 +1339,50 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let test_name =
             "prefs::tests::user_prefs_default_user_uses_platform_config_dir_and_degrades_cleanly_when_unavailable";
+        let run_child = |label: &str,
+                         mode: &str,
+                         expected_base: Option<&Path>,
+                         appdata_env: Option<&Path>,
+                         xdg_env: Option<&Path>,
+                         home_env: Option<&Path>| {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args(["--exact", test_name]).env(CHILD_MODE, mode);
+            match expected_base {
+                Some(base) => {
+                    cmd.env(CHILD_EXPECTED_BASE, base);
+                }
+                None => {
+                    cmd.env_remove(CHILD_EXPECTED_BASE);
+                }
+            }
+            for (key, val) in [
+                ("APPDATA", appdata_env),
+                ("XDG_CONFIG_HOME", xdg_env),
+                ("HOME", home_env),
+            ] {
+                match val {
+                    Some(v) => {
+                        cmd.env(key, v);
+                    }
+                    None => {
+                        cmd.env_remove(key);
+                    }
+                }
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{label} default_user child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        };
+
+        let empty = Path::new("");
+        let home_config = home.join(".config");
 
         // 1. APPDATA takes precedence over XDG_CONFIG_HOME and HOME.
-        let appdata_out = std::process::Command::new(&exe)
-            .args(["--exact", test_name])
-            .env(CHILD_MODE, "appdata")
-            .env(CHILD_EXPECTED_BASE, &appdata)
-            .env("APPDATA", &appdata)
-            .env("XDG_CONFIG_HOME", &xdg)
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert!(
-            appdata_out.status.success(),
-            "appdata default_user child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&appdata_out.stdout),
-            String::from_utf8_lossy(&appdata_out.stderr),
-        );
+        run_child("appdata", "appdata", Some(&appdata), Some(&appdata), Some(&xdg), Some(&home));
         let primary_dir = appdata.join("kotor-patcher-suite");
         assert_eq!(
             fs::read_to_string(primary_dir.join("last-game-dir.txt")).unwrap(),
@@ -1372,55 +1394,17 @@ mod tests {
         );
         assert!(primary_dir.join("history.txt").exists());
 
-        // 2. XDG_CONFIG_HOME takes precedence over HOME when APPDATA is unset.
-        let xdg_out = std::process::Command::new(&exe)
-            .args(["--exact", test_name])
-            .env(CHILD_MODE, "xdg")
-            .env(CHILD_EXPECTED_BASE, &xdg)
-            .env_remove("APPDATA")
-            .env("XDG_CONFIG_HOME", &xdg)
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert!(
-            xdg_out.status.success(),
-            "xdg default_user child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&xdg_out.stdout),
-            String::from_utf8_lossy(&xdg_out.stderr),
-        );
+        // 2. XDG_CONFIG_HOME takes precedence over HOME when APPDATA is unset or empty.
+        run_child("xdg", "xdg", Some(&xdg), None, Some(&xdg), Some(&home));
+        run_child("xdg-empty-appdata", "xdg", Some(&xdg), Some(empty), Some(&xdg), Some(&home));
 
-        // 3. HOME/.config is used when both APPDATA and XDG_CONFIG_HOME are unset.
-        let home_out = std::process::Command::new(&exe)
-            .args(["--exact", test_name])
-            .env(CHILD_MODE, "home")
-            .env(CHILD_EXPECTED_BASE, home.join(".config"))
-            .env_remove("APPDATA")
-            .env_remove("XDG_CONFIG_HOME")
-            .env("HOME", &home)
-            .output()
-            .unwrap();
-        assert!(
-            home_out.status.success(),
-            "home default_user child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&home_out.stdout),
-            String::from_utf8_lossy(&home_out.stderr),
-        );
+        // 3. HOME/.config is used when APPDATA and XDG_CONFIG_HOME are unset or empty.
+        run_child("home", "home", Some(&home_config), None, None, Some(&home));
+        run_child("home-empty-higher", "home", Some(&home_config), Some(empty), Some(empty), Some(&home));
 
-        // 4. All unset -> Unavailable.
-        let unavailable_out = std::process::Command::new(&exe)
-            .args(["--exact", test_name])
-            .env(CHILD_MODE, "unavailable")
-            .env_remove("APPDATA")
-            .env_remove("XDG_CONFIG_HOME")
-            .env_remove("HOME")
-            .output()
-            .unwrap();
-        assert!(
-            unavailable_out.status.success(),
-            "unavailable default_user child failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&unavailable_out.stdout),
-            String::from_utf8_lossy(&unavailable_out.stderr),
-        );
+        // 4. All unset or all empty -> Unavailable.
+        run_child("unavailable", "unavailable", None, None, None, None);
+        run_child("unavailable-empty", "unavailable", None, Some(empty), Some(empty), Some(empty));
 
         let _ = fs::remove_dir_all(&dir);
     }
