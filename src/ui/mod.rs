@@ -96,7 +96,8 @@ pub struct SuiteApp {
     pub(crate) hud_status: OverrideHudStatus,
     pub(crate) play_with: Vec<String>,
     pub(crate) include_pazaak_in_suite: bool,
-    pub(crate) nvidia: Option<Result<nvidia::Status, String>>,
+    pub(crate) nvidia_profile: nvidia::NvidiaProfile,
+    pub(crate) nvidia_status: Option<Result<nvidia::NvidiaStatus, String>>,
     pub(crate) diagnostics: diagnose::DiagnosticsSnapshot,
     pub(crate) crash_reports: Option<Result<Vec<diagnose::CrashReport>, String>>,
     pub(crate) activity_notes: Vec<Note>,
@@ -149,7 +150,8 @@ impl SuiteApp {
             hud_status: OverrideHudStatus::None,
             play_with: prefs::load_play_with(),
             include_pazaak_in_suite: true,
-            nvidia: Some(nvidia::read_status()),
+            nvidia_profile: nvidia::NvidiaProfile::default_system(),
+            nvidia_status: None,
             diagnostics: diagnose::DiagnosticsSnapshot::default(),
             crash_reports: None,
             activity_notes: Vec::new(),
@@ -159,6 +161,7 @@ impl SuiteApp {
             requested: false,
         };
         app.refresh_game();
+        app.refresh_nvidia();
         app.pick_default_size();
         app
     }
@@ -247,6 +250,48 @@ impl SuiteApp {
     pub(crate) fn inspect_crashes(&mut self) {
         let history = prefs::PatchHistory::default_user();
         self.crash_reports = Some(diagnose::inspect_crashes(5, history.as_ref(), &diagnose::SystemHost));
+    }
+
+    /// Re-reads the machine-wide `swkotor.exe` **NVIDIA Driver Profile** and
+    /// **Driver Undo Snapshot** into the cached UI snapshot.
+    pub(crate) fn refresh_nvidia(&mut self) {
+        self.nvidia_status = Some(self.nvidia_profile.status());
+    }
+
+    pub(crate) fn apply_nvidia_safe(&mut self) {
+        let res = self.nvidia_profile.apply_safe().map(|out| {
+            let msg = if out.changed {
+                "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
+            } else {
+                "NVIDIA Driver Profile for swkotor.exe already has safe settings applied."
+            };
+            (msg, out.undo_warning)
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    pub(crate) fn restore_nvidia(&mut self) {
+        let res = self.nvidia_profile.restore().map(|out| {
+            (
+                "Restored previous NVIDIA Driver Profile settings for swkotor.exe.",
+                out.undo_warning,
+            )
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    fn record_nvidia_outcome(&mut self, res: Result<(&'static str, Option<String>), String>) {
+        self.activity_notes.clear();
+        match res {
+            Ok((msg, undo_warning)) => {
+                self.activity_notes.push(Note { ok: true, text: msg.into() });
+                if let Some(w) = undo_warning {
+                    self.activity_notes.push(Note { ok: false, text: format!("Warning: {w}") });
+                }
+            }
+            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
+        }
+        self.refresh_nvidia();
     }
 
     fn pick_default_size(&mut self) {
@@ -723,11 +768,11 @@ impl SuiteApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Refresh")
-                    .on_hover_text("Re-read swkotor.exe, base GUI archives, Override/, and swkotor.ini")
+                    .on_hover_text("Re-read swkotor.exe, base GUI archives, Override/, swkotor.ini, and NVIDIA Driver Profile")
                     .clicked()
                 {
                     self.refresh_game();
-                    self.nvidia = Some(nvidia::read_status());
+                    self.refresh_nvidia();
                 }
                 if ui
                     .button("Browse…")
@@ -860,8 +905,12 @@ impl SuiteApp {
                 .response
                 .interact(egui::Sense::click());
             if resp.clicked() {
+                let entering_stability = self.active_tab != Tab::Stability && tab == Tab::Stability;
                 let entering_diagnostics = self.active_tab != Tab::Diagnostics && tab == Tab::Diagnostics;
                 self.active_tab = tab;
+                if entering_stability {
+                    self.refresh_nvidia();
+                }
                 if entering_diagnostics {
                     self.refresh_diagnostics();
                 }

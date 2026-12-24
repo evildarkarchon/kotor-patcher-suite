@@ -79,26 +79,7 @@ fn maybe_run_cli(args: &[String]) -> Option<i32> {
             print_help();
             Some(0)
         }
-        "--nvidia-status" => {
-            match nvidia::read_status() {
-                Ok(st) => {
-                    println!("profile for swkotor.exe: {}", st.has_profile);
-                    println!(
-                        "threaded optimization: {}",
-                        nvidia::describe(nvidia::THREADED_OPTIMIZATION, st.threaded)
-                    );
-                    println!(
-                        "present method: {}",
-                        nvidia::describe(nvidia::PRESENT_METHOD, st.present)
-                    );
-                    Some(0)
-                }
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    Some(1)
-                }
-            }
-        }
+        "--nvidia-status" => Some(cli_nvidia_status()),
         "status" => Some(cli_status(&args[1..])),
         "apply" => Some(cli_apply(&args[1..])),
         "restore" => Some(cli_restore(&args[1..])),
@@ -214,6 +195,41 @@ fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> 
             files.join(", ")
         )),
     }
+}
+
+fn cli_nvidia_status() -> i32 {
+    match nvidia::NvidiaProfile::default_system().status() {
+        Ok(status) => {
+            for line in format_cli_nvidia_status(&status) {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn format_cli_nvidia_status(status: &nvidia::NvidiaStatus) -> Vec<String> {
+    let mut lines = Vec::with_capacity(status.settings.len() + 2);
+    lines.push(format!(
+        "NVIDIA Driver Profile (swkotor.exe): {}",
+        if status.has_profile { "present" } else { "absent" }
+    ));
+    for setting in &status.settings {
+        lines.push(format!("  {} ({}): {}", setting.label, setting.hex_id, setting.value_description));
+    }
+    let undo_line = match &status.undo {
+        nvidia::UndoState::None => "Driver Undo Snapshot: none".to_string(),
+        nvidia::UndoState::Available => "Driver Undo Snapshot: available".to_string(),
+        nvidia::UndoState::Corrupt { path, reason } => {
+            format!("Driver Undo Snapshot: corrupt ({}: {reason})", path.display())
+        }
+    };
+    lines.push(undo_line);
+    lines
 }
 
 fn cli_apply(args: &[String]) -> i32 {
@@ -443,6 +459,105 @@ mod tests {
             })
             .as_deref(),
             Some("Override HUD: foreign mod conflict (mipc28x6.gui, tooltip6X4.gui)")
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_absent_profile_and_no_undo_snapshot() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: false,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "Not set (driver default: auto)".into(),
+                    is_safe: false,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Not set (driver default: auto)".into(),
+                    is_safe: false,
+                },
+            ],
+            undo: nvidia::UndoState::None,
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): absent",
+                "  Threaded optimization (0x20C1221E): Not set (driver default: auto)",
+                "  Vulkan/OpenGL present method (0x20D690F8): Not set (driver default: auto)",
+                "Driver Undo Snapshot: none",
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_present_profile_and_available_undo_snapshot() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: true,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "Off (safe)".into(),
+                    is_safe: true,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Prefer native (safe)".into(),
+                    is_safe: true,
+                },
+            ],
+            undo: nvidia::UndoState::Available,
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): present",
+                "  Threaded optimization (0x20C1221E): Off (safe)",
+                "  Vulkan/OpenGL present method (0x20D690F8): Prefer native (safe)",
+                "Driver Undo Snapshot: available",
+            ]
+        );
+    }
+
+    #[test]
+    fn formats_cli_nvidia_status_corrupt_undo_snapshot_with_path_and_reason() {
+        let status = nvidia::NvidiaStatus {
+            has_profile: true,
+            settings: vec![
+                nvidia::SettingStatus {
+                    label: "Threaded optimization",
+                    hex_id: "0x20C1221E",
+                    value_description: "On".into(),
+                    is_safe: false,
+                },
+                nvidia::SettingStatus {
+                    label: "Vulkan/OpenGL present method",
+                    hex_id: "0x20D690F8",
+                    value_description: "Auto".into(),
+                    is_safe: false,
+                },
+            ],
+            undo: nvidia::UndoState::Corrupt {
+                path: PathBuf::from("config/kotor-patcher-suite/nvidia-undo.txt"),
+                reason: "line 1: expected 'HEX_ID=value'".into(),
+            },
+        };
+
+        assert_eq!(
+            format_cli_nvidia_status(&status),
+            vec![
+                "NVIDIA Driver Profile (swkotor.exe): present",
+                "  Threaded optimization (0x20C1221E): On",
+                "  Vulkan/OpenGL present method (0x20D690F8): Auto",
+                "Driver Undo Snapshot: corrupt (config/kotor-patcher-suite/nvidia-undo.txt: line 1: expected 'HEX_ID=value')",
+            ]
         );
     }
 }
