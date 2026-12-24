@@ -8,7 +8,7 @@
 use crate::hud::{self, HudCommit};
 use crate::ini::{self, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
-use crate::prefs;
+use crate::prefs::PatchHistory;
 use std::path::{Path, PathBuf};
 
 /// Common GOG, Steam, and retail installation paths scanned automatically.
@@ -27,7 +27,7 @@ pub struct GameInstall {
     root: PathBuf,
     exe: PathBuf,
     ini: PathBuf,
-    history_path: Option<PathBuf>,
+    history: Option<PatchHistory>,
 }
 
 /// Unified snapshot of a **Game Installation**'s executable, Override HUD, and INI state.
@@ -141,7 +141,7 @@ impl GameInstall {
             ));
         }
         let ini = root.join("swkotor.ini");
-        Ok(Self { root, exe, ini, history_path: None })
+        Ok(Self { root, exe, ini, history: None })
     }
 
     /// Scans common GOG, Steam, and retail locations for valid **Game Installation**s.
@@ -153,16 +153,16 @@ impl GameInstall {
             .collect()
     }
 
-    /// Enables **Patch History** recording to an explicit file path (e.g. inside a temp dir for tests).
-    pub fn with_history(mut self, path: PathBuf) -> Self {
-        self.history_path = Some(path);
+    /// Enables **Patch History** recording to an explicit store or file path (e.g. inside a temp dir for tests).
+    pub fn with_history(mut self, history: impl Into<PatchHistory>) -> Self {
+        self.history = Some(history.into());
         self
     }
 
     /// Enables **Patch History** recording to the platform's per-user settings folder.
     pub fn with_default_history(self) -> Self {
-        match prefs::default_history_path() {
-            Some(path) => self.with_history(path),
+        match PatchHistory::default_user() {
+            Some(history) => self.with_history(history),
             None => self,
         }
     }
@@ -192,10 +192,10 @@ impl GameInstall {
 
     /// Records the active state from `status` to **Patch History** when history recording is enabled.
     pub fn record_history(&self, status: &InstallStatus) -> Result<(), String> {
-        let Some(path) = &self.history_path else {
+        let Some(history) = &self.history else {
             return Ok(());
         };
-        prefs::record_state_to(path, &status.history_summary())
+        history.record(&status.history_summary())
     }
 
     /// Validates all preconditions in memory before writing any file, then applies binary patches,
@@ -281,7 +281,7 @@ impl GameInstall {
     }
 
     fn record_after_mutation(&self) -> Option<String> {
-        if self.history_path.is_none() {
+        if self.history.is_none() {
             return None;
         }
         match self.inspect().and_then(|st| self.record_history(&st)) {
