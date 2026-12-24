@@ -7,14 +7,14 @@
 use std::fs;
 use std::path::PathBuf;
 
-fn app_dir() -> Option<PathBuf> {
+pub(crate) fn app_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").into_os_string()))?;
     Some(PathBuf::from(base).join("kotor-patcher-suite"))
 }
 
-fn legacy_dir() -> Option<PathBuf> {
+pub(crate) fn legacy_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").into_os_string()))?;
@@ -379,14 +379,17 @@ pub fn has_nvidia_undo() -> bool {
     nvidia_undo_file().is_some_and(|f| f.exists())
 }
 
+#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
 pub fn save_nvidia_undo(text: &str) -> Result<(), String> {
     write_app_file("nvidia-undo.txt", text)
 }
 
+#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
 pub fn load_nvidia_undo() -> Option<String> {
     fs::read_to_string(nvidia_undo_file()?).ok()
 }
 
+#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
 pub fn clear_nvidia_undo() {
     if let Some(f) = path_in_app("nvidia-undo.txt") {
         let _ = fs::remove_file(f);
