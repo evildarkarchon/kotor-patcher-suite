@@ -61,57 +61,99 @@ pub fn show(app: &mut SuiteApp, ui: &mut egui::Ui) {
                     }
                 });
 
-                if let UndoState::Corrupt { path, reason } = &st.undo {
-                    ui.add_space(6.0);
-                    theme::status_line(
-                        ui,
-                        false,
-                        &format!(
+                struct UndoControls {
+                    corrupt_banner: Option<String>,
+                    can_apply: bool,
+                    can_restore: bool,
+                    apply_hover: Option<&'static str>,
+                    apply_disabled_hover: Option<String>,
+                    restore_hover: Option<&'static str>,
+                    restore_disabled_hover: Option<String>,
+                }
+
+                let is_safe = st.is_safe();
+                let controls = match &st.undo {
+                    UndoState::None => UndoControls {
+                        corrupt_banner: None,
+                        can_apply: !is_safe,
+                        can_restore: false,
+                        apply_hover: Some(
+                            "Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.",
+                        ),
+                        apply_disabled_hover: is_safe.then(|| {
+                            "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                        }),
+                        restore_hover: None,
+                        restore_disabled_hover: Some(
+                            "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
+                                .to_string(),
+                        ),
+                    },
+                    UndoState::Available => UndoControls {
+                        corrupt_banner: None,
+                        can_apply: !is_safe,
+                        can_restore: true,
+                        apply_hover: Some(
+                            "Applies old-game-safe OpenGL settings for swkotor.exe while preserving your existing Driver Undo Snapshot.",
+                        ),
+                        apply_disabled_hover: is_safe.then(|| {
+                            "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string()
+                        }),
+                        restore_hover: Some(
+                            "Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.",
+                        ),
+                        restore_disabled_hover: None,
+                    },
+                    UndoState::Corrupt { path, reason } => UndoControls {
+                        corrupt_banner: Some(format!(
                             "Corrupt Driver Undo Snapshot at {} ({reason}). Inspect or remove this file, then click Refresh or re-open this tab before applying or restoring NVIDIA settings.",
                             path.display()
-                        ),
-                    );
+                        )),
+                        can_apply: false,
+                        can_restore: false,
+                        apply_hover: None,
+                        apply_disabled_hover: Some(format!(
+                            "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before applying NVIDIA settings.",
+                            path.display()
+                        )),
+                        restore_hover: None,
+                        restore_disabled_hover: Some(format!(
+                            "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before restoring NVIDIA settings.",
+                            path.display()
+                        )),
+                    },
+                };
+
+                if let Some(banner) = &controls.corrupt_banner {
+                    ui.add_space(6.0);
+                    theme::status_line(ui, false, banner);
                 }
 
                 ui.add_space(8.0);
-                let is_safe = st.is_safe();
-                let undo_corrupt = matches!(&st.undo, UndoState::Corrupt { .. });
-                let can_apply = !is_safe && !undo_corrupt;
-                let can_restore = matches!(&st.undo, UndoState::Available);
-
-                let apply_disabled_tip = match &st.undo {
-                    UndoState::Corrupt { path, .. } => format!(
-                        "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before applying NVIDIA settings.",
-                        path.display()
-                    ),
-                    _ => "NVIDIA Driver Profile already has old-game-safe settings applied.".to_string(),
-                };
-                let restore_disabled_tip = match &st.undo {
-                    UndoState::Corrupt { path, .. } => format!(
-                        "Disabled because the Driver Undo Snapshot at {} is corrupt. Inspect or remove it before restoring NVIDIA settings.",
-                        path.display()
-                    ),
-                    UndoState::None => {
-                        "No Driver Undo Snapshot is saved yet. Apply safe settings first to capture your current values."
-                            .to_string()
-                    }
-                    UndoState::Available => String::new(),
-                };
-
                 ui.horizontal(|ui| {
-                    let apply_resp = ui
-                        .add_enabled(can_apply, theme::primary_button("Apply Old-Game-Safe NVIDIA Settings", 250.0))
-                        .on_hover_text("Applies old-game-safe OpenGL settings for swkotor.exe and saves a Driver Undo Snapshot first.")
-                        .on_disabled_hover_text(apply_disabled_tip);
+                    let mut apply_resp = ui.add_enabled(
+                        controls.can_apply,
+                        theme::primary_button("Apply Old-Game-Safe NVIDIA Settings", 250.0),
+                    );
+                    if let Some(tip) = controls.apply_hover {
+                        apply_resp = apply_resp.on_hover_text(tip);
+                    }
+                    if let Some(tip) = controls.apply_disabled_hover {
+                        apply_resp = apply_resp.on_disabled_hover_text(tip);
+                    }
                     if apply_resp.clicked() {
                         action = Some(NvidiaAction::Apply);
                     }
 
-                    let mut restore_resp = ui
-                        .add_enabled(can_restore, theme::secondary_button("Restore Previous Settings", 190.0))
-                        .on_hover_text("Restores your prior swkotor.exe NVIDIA Driver Profile settings from the saved Driver Undo Snapshot.");
-                    if !restore_disabled_tip.is_empty() {
-                        restore_resp = restore_resp.on_disabled_hover_text(restore_disabled_tip);
+                    let mut restore_resp = ui.add_enabled(
+                        controls.can_restore,
+                        theme::secondary_button("Restore Previous Settings", 190.0),
+                    );
+                    if let Some(tip) = controls.restore_hover {
+                        restore_resp = restore_resp.on_hover_text(tip);
+                    }
+                    if let Some(tip) = controls.restore_disabled_hover {
+                        restore_resp = restore_resp.on_disabled_hover_text(tip);
                     }
                     if restore_resp.clicked() {
                         action = Some(NvidiaAction::Restore);

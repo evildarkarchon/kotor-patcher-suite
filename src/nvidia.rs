@@ -48,6 +48,7 @@ enum SavedValue {
 enum SnapshotState {
     Absent,
     Valid {
+        path: PathBuf,
         entries: BTreeMap<u32, SavedValue>,
     },
     Corrupt {
@@ -271,8 +272,8 @@ impl<B: DrsBackend> NvidiaProfile<B> {
     /// values (`0` / `2`) for `"default"` entries and exact saved numeric values, verifying
     /// readback while leaving the `swkotor.exe` profile intact (ADR-0004).
     pub fn restore(&self) -> Result<RestoreOutcome, String> {
-        let entries = match self.inspect_undo() {
-            SnapshotState::Valid { entries } => entries,
+        let (source_path, entries) = match self.inspect_undo() {
+            SnapshotState::Valid { path, entries } => (path, entries),
             SnapshotState::Absent => {
                 return Err("No saved previous NVIDIA settings to restore.".into());
             }
@@ -296,21 +297,40 @@ impl<B: DrsBackend> NvidiaProfile<B> {
         verify_readback(&values, &readback)?;
 
         let mut delete_errors = Vec::new();
+        let mut preserved_corrupt = Vec::new();
         for path in self.distinct_undo_paths() {
+            if path != source_path.as_path() {
+                match inspect_snapshot_file(path) {
+                    SnapshotState::Absent => continue,
+                    SnapshotState::Valid { .. } => {}
+                    SnapshotState::Corrupt { path: corrupt_path, reason } => {
+                        preserved_corrupt.push(format!("{} ({reason})", corrupt_path.display()));
+                        continue;
+                    }
+                }
+            }
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
                 Err(e) => delete_errors.push(format!("{}: {e}", path.display())),
             }
         }
-        let undo_warning = if delete_errors.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "Restored NVIDIA settings, but couldn't remove Driver Undo Snapshot file(s): {}.",
+        let mut warning_parts = Vec::new();
+        if !delete_errors.is_empty() {
+            warning_parts.push(format!(
+                "couldn't remove Driver Undo Snapshot file(s): {}",
                 delete_errors.join("; ")
-            ))
-        };
+            ));
+        }
+        if !preserved_corrupt.is_empty() {
+            warning_parts.push(format!(
+                "left corrupt Driver Undo Snapshot file(s) untouched for manual inspection: {}",
+                preserved_corrupt.join("; ")
+            ));
+        }
+        let undo_warning = (!warning_parts.is_empty()).then(|| {
+            format!("Restored NVIDIA settings, but {}.", warning_parts.join("; "))
+        });
 
         Ok(RestoreOutcome { undo_warning })
     }
@@ -329,15 +349,10 @@ impl<B: DrsBackend> NvidiaProfile<B> {
     }
 
     fn inspect_undo(&self) -> SnapshotState {
-        if let Some(primary) = &self.primary_undo {
-            match inspect_snapshot_file(primary) {
-                SnapshotState::Absent => {}
+        for path in self.distinct_undo_paths() {
+            match inspect_snapshot_file(path) {
+                SnapshotState::Absent => continue,
                 found => return found,
-            }
-        }
-        if let Some(legacy) = &self.legacy_undo {
-            if self.primary_undo.as_ref() != Some(legacy) {
-                return inspect_snapshot_file(legacy);
             }
         }
         SnapshotState::Absent
@@ -373,7 +388,7 @@ fn inspect_snapshot_file(path: &Path) -> SnapshotState {
         }
     };
     match parse_undo_snapshot(&text) {
-        Ok(entries) => SnapshotState::Valid { entries },
+        Ok(entries) => SnapshotState::Valid { path: path.to_path_buf(), entries },
         Err(reason) => SnapshotState::Corrupt { path: path.to_path_buf(), reason },
     }
 }
@@ -662,6 +677,16 @@ mod imp {
             let r = unsafe { get(self.handle, profile, id, &mut *s) };
             Ok((r == 0).then(|| u32::from_le_bytes([s.current[0], s.current[1], s.current[2], s.current[3]])))
         }
+
+        fn read_managed(&self, profile: Handle) -> Result<RawProfile, String> {
+            let mut settings = BTreeMap::new();
+            for spec in super::MANAGED_SETTINGS {
+                if let Some(val) = self.get(profile, spec.id)? {
+                    settings.insert(spec.id, val);
+                }
+            }
+            Ok(RawProfile { has_profile: true, settings })
+        }
     }
 
     impl Drop for Session {
@@ -683,15 +708,7 @@ mod imp {
         let s = Session::open()?;
         match s.find_profile()? {
             None => Ok(RawProfile::default()),
-            Some(p) => {
-                let mut settings = BTreeMap::new();
-                for spec in super::MANAGED_SETTINGS {
-                    if let Some(val) = s.get(p, spec.id)? {
-                        settings.insert(spec.id, val);
-                    }
-                }
-                Ok(RawProfile { has_profile: true, settings })
-            }
+            Some(p) => s.read_managed(p),
         }
     }
 
@@ -725,20 +742,7 @@ mod imp {
         }
         let save: FnSession = s.func(ID_SAVE_SETTINGS)?;
         check(unsafe { save(s.handle) }, "save driver settings")?;
-        let mut settings = BTreeMap::new();
-        for spec in super::MANAGED_SETTINGS {
-            if let Some(val) = s.get(profile, spec.id)? {
-                settings.insert(spec.id, val);
-            }
-        }
-        for &(id, _) in values {
-            if !super::MANAGED_SETTINGS.iter().any(|spec| spec.id == id) && !settings.contains_key(&id) {
-                if let Some(val) = s.get(profile, id)? {
-                    settings.insert(id, val);
-                }
-            }
-        }
-        Ok(RawProfile { has_profile: true, settings })
+        s.read_managed(profile)
     }
 }
 
@@ -775,7 +779,6 @@ mod tests {
         read_error: Option<String>,
         write_error: Option<String>,
         readback_override: Option<RawProfile>,
-        read_calls: usize,
         write_calls: Vec<Vec<(u32, u32)>>,
         on_write: Option<Box<dyn FnMut(&[(u32, u32)])>>,
     }
@@ -804,7 +807,6 @@ mod tests {
                     read_error: None,
                     write_error: None,
                     readback_override: None,
-                    read_calls: 0,
                     write_calls: Vec::new(),
                     on_write: None,
                 }),
@@ -851,8 +853,7 @@ mod tests {
 
     impl DrsBackend for MockDrsAdapter {
         fn read_profile(&self) -> Result<RawProfile, String> {
-            let mut st = self.state.borrow_mut();
-            st.read_calls += 1;
+            let st = self.state.borrow();
             if let Some(err) = &st.read_error {
                 return Err(err.clone());
             }
@@ -1561,6 +1562,90 @@ mod tests {
             primary.display()
         );
         assert!(!legacy.exists(), "legacy snapshot should still be cleaned up even if primary delete fails");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_preserves_corrupt_or_unreadable_legacy_snapshot_during_dual_cleanup() {
+        let dir = temp_dir("restore-corrupt-legacy");
+
+        // Case A: valid primary + malformed legacy -> restores primary, deletes primary,
+        // preserves corrupt legacy intact, and reports a non-fatal undo_warning naming legacy.
+        let primary_a = dir.join("case-a").join("primary").join("nvidia-undo.txt");
+        let legacy_a = dir.join("case-a").join("legacy").join("nvidia-undo.txt");
+        fs::create_dir_all(primary_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_a.parent().unwrap()).unwrap();
+        fs::write(&primary_a, "20c1221e=1\n20d690f8=default\n").unwrap();
+        let corrupt_content = "corrupt-legacy-entry\n";
+        fs::write(&legacy_a, corrupt_content).unwrap();
+
+        let prof_a = NvidiaProfile::new(
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+            Some(primary_a.clone()),
+        )
+        .with_legacy_undo(&legacy_a);
+        let out_a = prof_a.restore().unwrap();
+        assert_eq!(
+            prof_a.backend.write_calls(),
+            vec![vec![(0x20C1_221E, 1), (0x20D6_90F8, 2)]]
+        );
+        assert!(!primary_a.exists(), "valid primary snapshot must be removed after restore");
+        assert_eq!(
+            fs::read_to_string(&legacy_a).unwrap(),
+            corrupt_content,
+            "corrupt legacy snapshot must be preserved intact during dual cleanup"
+        );
+        let warn_a = out_a
+            .undo_warning
+            .expect("expected non-fatal undo_warning when corrupt legacy snapshot is preserved");
+        assert!(
+            warn_a.contains(&legacy_a.to_string_lossy().to_string()),
+            "undo_warning should name the preserved legacy path ({}): {warn_a}",
+            legacy_a.display()
+        );
+        match prof_a.status().unwrap().undo {
+            UndoState::Corrupt { path, .. } => assert_eq!(path, legacy_a),
+            other => panic!("expected Corrupt legacy after primary cleanup, got {other:?}"),
+        }
+
+        // Case B: valid primary + unreadable (invalid UTF-8) legacy -> same preservation & warning.
+        let primary_b = dir.join("case-b").join("primary").join("nvidia-undo.txt");
+        let legacy_b = dir.join("case-b").join("legacy").join("nvidia-undo.txt");
+        fs::create_dir_all(primary_b.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_b.parent().unwrap()).unwrap();
+        fs::write(&primary_b, "20c1221e=default\n20d690f8=1\n").unwrap();
+        let unreadable_bytes = [0xFFu8, 0xFE, 0x00];
+        fs::write(&legacy_b, unreadable_bytes).unwrap();
+
+        let prof_b = NvidiaProfile::new(
+            MockDrsAdapter::with_profile(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]),
+            Some(primary_b.clone()),
+        )
+        .with_legacy_undo(&legacy_b);
+        let out_b = prof_b.restore().unwrap();
+        assert_eq!(
+            prof_b.backend.write_calls(),
+            vec![vec![(0x20C1_221E, 0), (0x20D6_90F8, 1)]]
+        );
+        assert!(!primary_b.exists(), "valid primary snapshot must be removed after restore");
+        assert_eq!(
+            fs::read(&legacy_b).unwrap(),
+            unreadable_bytes,
+            "unreadable legacy snapshot must be preserved intact during dual cleanup"
+        );
+        let warn_b = out_b
+            .undo_warning
+            .expect("expected non-fatal undo_warning when unreadable legacy snapshot is preserved");
+        assert!(
+            warn_b.contains(&legacy_b.to_string_lossy().to_string()),
+            "undo_warning should name the preserved legacy path ({}): {warn_b}",
+            legacy_b.display()
+        );
+        match prof_b.status().unwrap().undo {
+            UndoState::Corrupt { path, .. } => assert_eq!(path, legacy_b),
+            other => panic!("expected Corrupt legacy after primary cleanup, got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

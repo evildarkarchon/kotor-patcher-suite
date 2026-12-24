@@ -259,33 +259,33 @@ impl SuiteApp {
     }
 
     pub(crate) fn apply_nvidia_safe(&mut self) {
-        self.activity_notes.clear();
-        match self.nvidia_profile.apply_safe() {
-            Ok(out) => {
-                let msg = if out.changed {
-                    "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
-                } else {
-                    "NVIDIA Driver Profile for swkotor.exe already has safe settings applied."
-                };
-                self.activity_notes.push(Note { ok: true, text: msg.into() });
-                if let Some(w) = out.undo_warning {
-                    self.activity_notes.push(Note { ok: false, text: format!("Warning: {w}") });
-                }
-            }
-            Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
-        }
-        self.refresh_nvidia();
+        let res = self.nvidia_profile.apply_safe().map(|out| {
+            let msg = if out.changed {
+                "NVIDIA Driver Profile updated: Threaded optimization = Off, Vulkan/OpenGL present method = Prefer native for swkotor.exe."
+            } else {
+                "NVIDIA Driver Profile for swkotor.exe already has safe settings applied."
+            };
+            (msg, out.undo_warning)
+        });
+        self.record_nvidia_outcome(res);
     }
 
     pub(crate) fn restore_nvidia(&mut self) {
+        let res = self.nvidia_profile.restore().map(|out| {
+            (
+                "Restored previous NVIDIA Driver Profile settings for swkotor.exe.",
+                out.undo_warning,
+            )
+        });
+        self.record_nvidia_outcome(res);
+    }
+
+    fn record_nvidia_outcome(&mut self, res: Result<(&'static str, Option<String>), String>) {
         self.activity_notes.clear();
-        match self.nvidia_profile.restore() {
-            Ok(out) => {
-                self.activity_notes.push(Note {
-                    ok: true,
-                    text: "Restored previous NVIDIA Driver Profile settings for swkotor.exe.".into(),
-                });
-                if let Some(w) = out.undo_warning {
+        match res {
+            Ok((msg, undo_warning)) => {
+                self.activity_notes.push(Note { ok: true, text: msg.into() });
+                if let Some(w) = undo_warning {
                     self.activity_notes.push(Note { ok: false, text: format!("Warning: {w}") });
                 }
             }

@@ -13,4 +13,4 @@ Restoring `"default"` entries from a **Driver Undo Snapshot** writes explicit Au
 
 - `nvidia-undo.txt` retains the `HEX_ID=default|<u32>` format for seamless read and cleanup compatibility with legacy `%APPDATA%\kotor-widescreen\nvidia-undo.txt` and v0.2.0 snapshots, while rejecting malformed lines, unknown or duplicate IDs, and incomplete files.
 - If the rare post-driver-write atomic rename (on Apply) or file deletion (on Restore) fails after NVAPI has already verified the change, the operation returns `Ok` with a non-fatal warning—keeping the staged `.tmp` file intact and reporting its path on Apply rename failure so prior settings are never lost.
-- Future maintainers must preserve staged `.tmp`-before-write ordering, explicit Auto restores, and fail-closed corrupt-snapshot handling rather than simplifying to write-before, write-after, or NVAPI profile deletion.
+- Future maintainers must preserve staged `.tmp`-before-write ordering, explicit Auto restores, and fail-closed corrupt-snapshot handling rather than simplifying to write-before, write-after, or **NVIDIA Driver Profile** deletion.
