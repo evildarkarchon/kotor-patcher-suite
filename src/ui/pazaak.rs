@@ -1,12 +1,19 @@
-//! Dedicated Pazaak Mini-Game Fixes view.
+//! Thin Pazaak Mini-Game Fixes view.
+//!
+//! Renders solely from [`DesktopState::pazaak_view`] and dispatches explicit commands after read
+//! borrows end.
 
 use crate::desktop::DesktopState;
-use crate::patch::{PatchId, PatchState};
+use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 
 pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     // --- Card 1: Overview & Pazaak Patches ---
+    let view = state.pazaak_view();
+    let mut pending_toggle: Option<(PatchId, bool)> = None;
+    let mut pending_pazaak_all: Option<bool> = None;
+
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -18,37 +25,30 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(r) = state.exe_report() {
-                    let count = r.applied_count(PatchId::PAZAAK);
-                    let col = if count == PatchId::PAZAAK.len() { theme::OK } else { theme::MUTED };
-                    theme::pill(ui, &format!("{count}/{} Applied", PatchId::PAZAAK.len()), col);
+                if view.patches.is_some() {
+                    theme::pill(
+                        ui,
+                        &format!("{}/{} Applied", view.applied_count, PatchId::PAZAAK.len()),
+                        theme::tone_color(view.applied_tone),
+                    );
                 }
             });
         });
 
-        let mut pending_toggle: Option<(PatchId, bool)> = None;
-        let mut has_legacy_reseed = false;
-
-        if let Some(r) = state.exe_report() {
-            has_legacy_reseed = r.state(PatchId::PazaakReseedShuffle) == PatchState::Legacy;
-            if has_legacy_reseed {
-                theme::sub_card().show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        theme::pill(ui, "Legacy Patch", theme::CYAN);
-                        ui.label(
-                            RichText::new("Detected standalone Python pazaak_patcher.py cave at 0x73cf00. Click Apply All Pazaak Fixes to relocate its helper to 0x73cfa0 so it coexists cleanly with Stability patches.")
-                                .size(12.5)
-                                .color(theme::TEXT),
-                        );
-                    });
+        if let Some(banner) = view.legacy_reseed_banner {
+            theme::sub_card().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    theme::pill(ui, "Legacy Patch", theme::CYAN);
+                    ui.label(RichText::new(banner).size(12.5).color(theme::TEXT));
                 });
-                ui.add_space(6.0);
-            }
+            });
+            ui.add_space(6.0);
+        }
 
+        if let Some(patches) = view.patches {
             ui.columns(2, |cols| {
-                for (i, &id) in PatchId::PAZAAK.iter().enumerate() {
+                for (i, (id, st)) in patches.into_iter().enumerate() {
                     let meta = id.meta();
-                    let st = r.state(id);
                     let mut on = st.is_applied();
                     cols[i].vertical(|ui| {
                         theme::sub_card().show(ui, |ui| {
@@ -79,29 +79,29 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 }
             });
         } else {
-            ui.label(RichText::new("Select a valid KotOR folder above to inspect and apply Pazaak patches.").color(theme::MUTED));
-        }
-
-        if let Some((id, on)) = pending_toggle {
-            state.toggle_single_patch(id, on);
+            ui.label(
+                RichText::new("Select a valid Game Installation above to inspect and apply Pazaak patches.")
+                    .color(theme::MUTED),
+            );
         }
 
         ui.add_space(10.0);
-        let can_pazaak = state.exe_report().is_some_and(|r| r.all_pazaak_recognised());
         ui.horizontal(|ui| {
-            let apply_label = if has_legacy_reseed {
-                "Upgrade & Apply Pazaak Fixes"
-            } else {
-                "Apply All Pazaak Fixes"
-            };
-            if ui.add_enabled(can_pazaak, theme::primary_button(apply_label, 210.0)).clicked() {
-                state.apply_pazaak_all(true);
+            if ui.add_enabled(view.can_apply, theme::primary_button(view.apply_label, 210.0)).clicked() {
+                pending_pazaak_all = Some(true);
             }
-            if ui.add_enabled(can_pazaak, theme::secondary_button("Restore Pazaak Only", 175.0)).clicked() {
-                state.apply_pazaak_all(false);
+            if ui.add_enabled(view.can_restore, theme::secondary_button("Restore Pazaak Only", 175.0)).clicked() {
+                pending_pazaak_all = Some(false);
             }
         });
     });
+
+    if let Some((id, on)) = pending_toggle {
+        state.toggle_single_patch(id, on);
+    }
+    if let Some(enable) = pending_pazaak_all {
+        state.apply_pazaak_all(enable);
+    }
 
     ui.add_space(12.0);
 

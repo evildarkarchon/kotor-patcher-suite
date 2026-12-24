@@ -15,6 +15,8 @@ use crate::prefs::UserPrefs;
 use std::path::Path;
 
 const NO_INSTALL_ERROR: &str = "Select a valid Game Installation first.";
+const FALLBACK_REFRESH_RATES: &[u32] = &[display::SAFE_HZ];
+const LEGACY_PAZAAK_RESEED_BANNER: &str = "Detected standalone Python pazaak_patcher.py cave at 0x73cf00. Click Upgrade & Apply Pazaak Fixes to relocate its helper to 0x73cfa0 so it coexists cleanly with Stability patches.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -95,6 +97,43 @@ pub struct QuickActions {
     pub can_undo: bool,
 }
 
+/// Derived display for the **Override HUD** status badge, hover tooltip, and optional conflict banner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverrideHudDisplay {
+    pub badge: Badge,
+    pub tooltip: String,
+    pub conflict_banner: Option<String>,
+}
+
+/// Derived view model for the Widescreen & HUD tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WidescreenView {
+    pub desktop: Option<(u32, u32, u32)>,
+    pub selected_size: (u32, u32),
+    pub refresh_hz: u32,
+    pub high_refresh_warning: bool,
+    pub effective_fullscreen: bool,
+    pub windowed_ok: bool,
+    pub only_wide: bool,
+    pub preview_mode: PreviewMode,
+    pub override_hud: OverrideHudDisplay,
+    pub patches: Option<[(PatchId, PatchState); 3]>,
+    pub can_apply: bool,
+    pub can_restore: bool,
+}
+
+/// Derived view model for the Pazaak Fixes tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PazaakView {
+    pub patches: Option<[(PatchId, PatchState); 2]>,
+    pub applied_count: usize,
+    pub applied_tone: Tone,
+    pub legacy_reseed_banner: Option<&'static str>,
+    pub can_apply: bool,
+    pub can_restore: bool,
+    pub apply_label: &'static str,
+}
+
 /// Activity banner entry emitted by desktop workflows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
@@ -151,12 +190,11 @@ pub struct DesktopState<H = SystemHost, B = NvapiAdapter> {
     pub(crate) suite_stability_patches: Vec<PatchId>,
     modes: Vec<Mode>,
     desktop: Option<(u32, u32, u32)>,
-    // Temporary `pub(crate)` until #24 encapsulates display selection invariants.
-    pub(crate) selected: (u32, u32),
-    pub(crate) refresh: u32,
-    pub(crate) fullscreen: bool,
-    pub(crate) only_wide: bool,
-    pub(crate) preview: PreviewMode,
+    selected: (u32, u32),
+    refresh: u32,
+    fullscreen_intent: bool,
+    only_wide: bool,
+    preview: PreviewMode,
     hud_preview: Option<ActiveHudPreview>,
 }
 
@@ -222,7 +260,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             desktop: startup.desktop,
             selected: (1920, 1080),
             refresh: display::SAFE_HZ,
-            fullscreen: true,
+            fullscreen_intent: true,
             only_wide: has_wide,
             preview: PreviewMode::After,
             hud_preview: None,
@@ -283,25 +321,32 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         {
             self.selected = (s.width, s.height);
             self.refresh = s.refresh;
-            self.fullscreen = s.fullscreen;
-            if !display::aspect_name(s.width, s.height).contains(':')
-                || (s.width as f32 / s.height as f32) <= 1.4
-            {
+            self.fullscreen_intent = s.fullscreen;
+            if !is_widescreen_size(s.width, s.height) {
                 self.only_wide = false;
             }
             self.fix_refresh();
             return;
         }
+        self.fullscreen_intent = true;
         if let Some((w, h, _)) = self.desktop {
             self.selected = (w, h);
             self.refresh = display::SAFE_HZ;
+            if !is_widescreen_size(w, h) {
+                self.only_wide = false;
+            }
         } else if let Some(m) = self.modes.iter().find(|m| m.is_widescreen()) {
             self.selected = (m.width, m.height);
+        } else if let Some(m) = self.modes.first() {
+            self.selected = (m.width, m.height);
+            if !m.is_widescreen() {
+                self.only_wide = false;
+            }
         }
         self.fix_refresh();
     }
 
-    pub(crate) fn fix_refresh(&mut self) {
+    fn fix_refresh(&mut self) {
         if let Some(m) = self.mode(self.selected)
             && !m.refresh_rates.contains(&self.refresh)
         {
@@ -313,13 +358,13 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                     .copied()
                     .filter(|r| *r <= display::SAFE_HZ)
                     .max()
-                    .or(m.refresh_rates.last().copied())
-                    .unwrap_or(60)
+                    .or_else(|| m.refresh_rates.iter().copied().min())
+                    .unwrap_or(display::SAFE_HZ)
             };
         }
     }
 
-    pub fn mode(&self, size: (u32, u32)) -> Option<&Mode> {
+    fn mode(&self, size: (u32, u32)) -> Option<&Mode> {
         self.modes.iter().find(|m| (m.width, m.height) == size)
     }
 
@@ -597,7 +642,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             }
         }
 
-        let fullscreen = self.fullscreen || !self.windowed_ok();
+        let fullscreen = self.effective_fullscreen();
         let settings = ScreenSettings { width: w, height: h, refresh: self.refresh, fullscreen };
         match inst.apply(&ApplyRequest::with_screen(batch, settings)) {
             Ok(out) => self.push_apply_outcome_notes(out),
@@ -893,23 +938,113 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         }
     }
 
+    pub fn widescreen_view(&self) -> WidescreenView {
+        let report = self.exe_report();
+        let can_modify = report.is_some_and(ExeReport::all_widescreen_recognised);
+        let patches = report.map(|r| {
+            [
+                (PatchId::ResolutionGate, r.state(PatchId::ResolutionGate)),
+                (PatchId::HudRouting, r.state(PatchId::HudRouting)),
+                (PatchId::TooltipRouting, r.state(PatchId::TooltipRouting)),
+            ]
+        });
+        WidescreenView {
+            desktop: self.desktop,
+            selected_size: self.selected,
+            refresh_hz: self.refresh,
+            high_refresh_warning: self.refresh > display::SAFE_HZ,
+            effective_fullscreen: self.effective_fullscreen(),
+            windowed_ok: self.windowed_ok(),
+            only_wide: self.only_wide,
+            preview_mode: self.preview,
+            override_hud: override_hud_display(self.hud_status()),
+            patches,
+            can_apply: can_modify,
+            can_restore: can_modify,
+        }
+    }
+
+    pub fn pazaak_view(&self) -> PazaakView {
+        let report = self.exe_report();
+        let patches = report.map(|r| {
+            [
+                (PatchId::PazaakAlternateFirstTurn, r.state(PatchId::PazaakAlternateFirstTurn)),
+                (PatchId::PazaakReseedShuffle, r.state(PatchId::PazaakReseedShuffle)),
+            ]
+        });
+        let applied_count = report.map_or(0, |r| r.applied_count(PatchId::PAZAAK));
+        let applied_tone = if applied_count == PatchId::PAZAAK.len() { Tone::Ok } else { Tone::Muted };
+        let has_legacy_reseed =
+            report.is_some_and(|r| r.state(PatchId::PazaakReseedShuffle) == PatchState::Legacy);
+        let can_modify = report.is_some_and(ExeReport::all_pazaak_recognised);
+        PazaakView {
+            patches,
+            applied_count,
+            applied_tone,
+            legacy_reseed_banner: has_legacy_reseed.then_some(LEGACY_PAZAAK_RESEED_BANNER),
+            can_apply: can_modify,
+            can_restore: can_modify,
+            apply_label: if has_legacy_reseed {
+                "Upgrade & Apply Pazaak Fixes"
+            } else {
+                "Apply All Pazaak Fixes"
+            },
+        }
+    }
+
+    pub fn select_resolution(&mut self, width: u32, height: u32) {
+        self.selected = (width, height);
+        self.fix_refresh();
+    }
+
+    pub fn available_refresh_rates(&self) -> &[u32] {
+        self.mode(self.selected)
+            .map(|m| m.refresh_rates.as_slice())
+            .filter(|rates| !rates.is_empty())
+            .unwrap_or(FALLBACK_REFRESH_RATES)
+    }
+
+    pub fn set_refresh(&mut self, hz: u32) {
+        self.refresh = hz;
+        self.fix_refresh();
+    }
+
+    pub fn reset_safe_refresh(&mut self) {
+        self.refresh = display::SAFE_HZ;
+        self.fix_refresh();
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        self.fullscreen_intent = fullscreen;
+    }
+
+    pub fn effective_fullscreen(&self) -> bool {
+        self.fullscreen_intent || !self.windowed_ok()
+    }
+
+    pub fn set_only_wide(&mut self, only_wide: bool) {
+        self.only_wide = only_wide;
+    }
+
+    pub fn set_preview_mode(&mut self, mode: PreviewMode) {
+        self.preview = mode;
+    }
+
+    /// Borrows monitor modes matching the current widescreen filter without cloning.
+    pub fn visible_modes(&self) -> impl Iterator<Item = &Mode> {
+        let only_wide = self.only_wide;
+        self.modes.iter().filter(move |m| !only_wide || m.is_widescreen())
+    }
+
     pub fn windowed_ok(&self) -> bool {
         display::windowed_possible(self.selected, self.desktop.map(|(w, h, _)| (w, h)))
-    }
-
-    pub fn modes(&self) -> &[Mode] {
-        &self.modes
-    }
-
-    pub fn desktop(&self) -> Option<(u32, u32, u32)> {
-        self.desktop
     }
 
     pub fn exe_report(&self) -> Option<&ExeReport> {
         self.install_status().map(|st| &st.exe)
     }
 
-    pub fn hud_status(&self) -> &OverrideHudStatus {
+    fn hud_status(&self) -> &OverrideHudStatus {
         match self.install_status() {
             Some(st) => &st.hud_status,
             None => &OverrideHudStatus::None,
@@ -938,6 +1073,59 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             _ => None,
         }
     }
+}
+
+fn override_hud_display(status: &OverrideHudStatus) -> OverrideHudDisplay {
+    match status {
+        OverrideHudStatus::None => OverrideHudDisplay {
+            badge: Badge { text: "Override HUD: none".into(), tone: Tone::Muted },
+            tooltip: "No Override HUD files installed in Override/.".into(),
+            conflict_banner: None,
+        },
+        OverrideHudStatus::Installed { width, height } => OverrideHudDisplay {
+            badge: Badge { text: format!("Override HUD: {width}x{height}"), tone: Tone::Ok },
+            tooltip: "Suite-owned Override HUD files in Override/ are verified.".into(),
+            conflict_banner: None,
+        },
+        OverrideHudStatus::Incomplete { width, height, missing } => OverrideHudDisplay {
+            badge: Badge {
+                text: format!("Override HUD: {width}x{height} (incomplete)"),
+                tone: Tone::Warn,
+            },
+            tooltip: format!(
+                "Missing or outdated Override HUD file(s): {}.\nApply to repair, or use Undo Everything to clean up remaining suite files.",
+                missing.join(", ")
+            ),
+            conflict_banner: None,
+        },
+        OverrideHudStatus::ForeignConflict { files, has_suite_files } => {
+            let extra = if *has_suite_files {
+                "\nUndo Everything removes only verified suite files and preserves foreign files."
+            } else {
+                ""
+            };
+            let detail = if *has_suite_files {
+                "Built-in HUD sizes and Undo Everything stay safe — foreign files are never overwritten or deleted."
+            } else {
+                "Move or back up the conflicting file(s) before applying a custom resolution; Built-in HUD sizes can still be applied."
+            };
+            OverrideHudDisplay {
+                badge: Badge { text: "Override HUD: foreign mod conflict".into(), tone: Tone::Danger },
+                tooltip: format!(
+                    "Conflicting file(s) in Override/: {}.\nMove or back up these files before applying a custom-resolution Override HUD.{extra}",
+                    files.join(", ")
+                ),
+                conflict_banner: Some(format!(
+                    "Foreign HUD mod conflict in Override/ ({}). {detail}",
+                    files.join(", ")
+                )),
+            }
+        }
+    }
+}
+
+fn is_widescreen_size(width: u32, height: u32) -> bool {
+    height > 0 && (width as f32 / height as f32) > 1.4
 }
 
 fn same_install_root(a: &Path, b: &Path) -> bool {
@@ -1233,7 +1421,7 @@ mod tests {
             MockHost::default(),
             NvidiaProfile::new(adapter.clone(), None),
         );
-        assert_eq!(state.selected, (1920, 1080));
+        assert_eq!(state.widescreen_view().selected_size, (1920, 1080));
         assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
 
         // Populate HUD Template + preview cache for 1920x1080.
@@ -1243,7 +1431,7 @@ mod tests {
         // Cached HUD Template inside GameInstall must survive so a fresh resolution preview still succeeds.
         fs::remove_file(game_a.join("chitin.key")).unwrap();
         let history_before = fs::read_to_string(prefs_dir.join("history.txt")).unwrap();
-        state.selected = (2560, 1440);
+        state.select_resolution(2560, 1440);
         state.refresh_status();
         assert!(
             state.active_hud_preview().expect("preview available").result.is_ok(),
@@ -1258,14 +1446,14 @@ mod tests {
         // Customize display choices and mutate NVIDIA profile externally; refresh_all on the same path
         // must preserve display choices, discard cached HUD Template (observing missing chitin.key),
         // and refresh the NVIDIA Driver Profile.
-        state.selected = (1280, 720);
-        state.refresh = 60;
-        state.fullscreen = false;
+        state.select_resolution(1280, 720);
+        state.set_refresh(60);
+        state.set_fullscreen(false);
         adapter.write_settings(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]).unwrap();
 
         state.refresh_all(&game_a.to_string_lossy());
-        assert_eq!(state.selected, (1280, 720));
-        assert!(!state.fullscreen);
+        assert_eq!(state.widescreen_view().selected_size, (1280, 720));
+        assert!(!state.effective_fullscreen());
         assert!(
             state.active_hud_preview().expect("preview error cached").result.is_err(),
             "refresh_all must discard cached HUD Template and reload archives"
@@ -1280,22 +1468,24 @@ mod tests {
         hud::tests::write_synthetic_gui_archives(&game_a);
         state.refresh_all(&game_a.join("swkotor.exe").to_string_lossy());
         assert_eq!(state.game_dir(), game_a.to_string_lossy());
-        assert_eq!(state.selected, (1280, 720));
-        assert!(!state.fullscreen);
+        assert_eq!(state.widescreen_view().selected_size, (1280, 720));
+        assert!(!state.effective_fullscreen());
         assert!(state.active_hud_preview().expect("preview reloaded").result.is_ok());
 
         // Edited draft path pointing to a DIFFERENT Game Installation root must re-pick defaults.
         state.refresh_all(&game_b.to_string_lossy());
         assert_eq!(state.game_dir(), game_b.to_string_lossy());
-        assert_eq!(state.selected, (2560, 1440));
-        assert_eq!(state.refresh, 144);
-        assert!(state.fullscreen);
+        let b_view = state.widescreen_view();
+        assert_eq!(b_view.selected_size, (2560, 1440));
+        assert_eq!(b_view.refresh_hz, 144);
+        assert!(b_view.effective_fullscreen);
 
         // Explicit open_game_dir always re-picks default display settings even for the same root.
-        state.selected = (1280, 720);
+        state.select_resolution(1280, 720);
         state.open_game_dir(&game_b.to_string_lossy());
-        assert_eq!(state.selected, (2560, 1440));
-        assert_eq!(state.refresh, 144);
+        let reopened_view = state.widescreen_view();
+        assert_eq!(reopened_view.selected_size, (2560, 1440));
+        assert_eq!(reopened_view.refresh_hz, 144);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1343,7 +1533,7 @@ mod tests {
                 .any(|item| item.ok && item.text.contains("GUIsInScreenShot=1")),
             "switching to Diagnostics must refresh swkotor.ini checks"
         );
-        state.selected = (2560, 1440);
+        state.select_resolution(2560, 1440);
         assert!(
             state.active_hud_preview().unwrap().result.is_ok(),
             "Diagnostics refresh must keep cached HUD Template alive"
@@ -1554,9 +1744,9 @@ mod tests {
             test_nvidia(),
         );
         assert!(state.quick_actions().include_pazaak_in_suite);
-        state.selected = (2560, 1440);
-        state.refresh = 60;
-        state.fullscreen = true;
+        state.select_resolution(2560, 1440);
+        state.set_refresh(60);
+        state.set_fullscreen(true);
 
         // Warm HUD Template cache, then remove chitin.key after Apply Suite to verify Full Undo
         // preserves the cached HUD Template via refresh_status.
@@ -1593,7 +1783,7 @@ mod tests {
         assert!(after_undo.exe_backup.is_some());
         assert!(after_undo.ini.has_backup());
         assert!(state.activity_notes().iter().all(|n| n.ok));
-        state.selected = (1920, 1080);
+        state.select_resolution(1920, 1080);
         assert!(
             state.active_hud_preview().unwrap().result.is_ok(),
             "Full Undo refresh_status must preserve cached HUD Template"
@@ -1606,7 +1796,7 @@ mod tests {
         hud::tests::write_synthetic_gui_archives(&game);
         state.set_include_pazaak_in_suite(false);
         assert!(!state.quick_actions().include_pazaak_in_suite);
-        state.selected = (1024, 768); // Built-in HUD size
+        state.select_resolution(1024, 768); // Built-in HUD size
         state.apply_suite();
         let after_no_pazaak = state.install_status().unwrap();
         assert_eq!(after_no_pazaak.exe.applied_count(PatchId::WIDESCREEN), 3);
@@ -1665,7 +1855,7 @@ mod tests {
             MockHost::default(),
             test_nvidia(),
         );
-        state.selected = (2560, 1440);
+        state.select_resolution(2560, 1440);
         state.toggle_single_patch(PatchId::HudRouting, true);
         let st = state.install_status().unwrap();
         assert_eq!(st.exe.state(PatchId::HudRouting), PatchState::Applied);
@@ -1690,6 +1880,653 @@ mod tests {
         assert_eq!(state.install_status().unwrap().exe.total_applied(), 1);
         state.toggle_single_patch(PatchId::LargeAddressAware, false);
         assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windowed_intent_survives_desktop_sized_chip_visit_while_apply_enforces_effective_fullscreen() {
+        let dir = temp_dir("windowed-intent");
+        let game = make_game_dir(&dir.join("game"));
+
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+
+        // Start at 1920x1080 (smaller than 2560x1440 desktop) and choose Windowed mode.
+        state.select_resolution(1920, 1080);
+        state.set_fullscreen(false);
+        assert!(state.windowed_ok());
+        assert!(!state.effective_fullscreen());
+
+        // Temporarily click desktop-sized 2560x1440 chip: windowed is impossible so effective
+        // fullscreen becomes true, and Apply enforces FullScreen=1 in swkotor.ini.
+        state.select_resolution(2560, 1440);
+        assert!(!state.windowed_ok());
+        assert!(state.effective_fullscreen());
+
+        state.apply_widescreen();
+        let ini_desktop = state.install_status().unwrap().ini.screen().unwrap();
+        assert_eq!((ini_desktop.width, ini_desktop.height), (2560, 1440));
+        assert!(ini_desktop.fullscreen, "desktop-sized resolution must write FullScreen=1");
+
+        // Returning to a smaller resolution restores the user's Windowed intent automatically.
+        state.select_resolution(1920, 1080);
+        assert!(state.windowed_ok());
+        assert!(!state.effective_fullscreen(), "Windowed intent must be preserved after visiting desktop size");
+
+        state.apply_widescreen();
+        let ini_windowed = state.install_status().unwrap().ini.screen().unwrap();
+        assert_eq!((ini_windowed.width, ini_windowed.height), (1920, 1080));
+        assert!(!ini_windowed.fullscreen, "smaller resolution must write FullScreen=0 with preserved Windowed intent");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_widescreen_desktop_and_ini_defaults_clear_filter_while_manual_toggle_preserves_selection() {
+        let dir = temp_dir("display-filter");
+
+        // 1. 4:3 desktop (1024x768) on a monitor that also reports widescreen modes (no INI).
+        let game_no_ini = dir.join("no-ini");
+        fs::create_dir_all(&game_no_ini).unwrap();
+        patch::tests::fake_stock_exe(&game_no_ini);
+        let modes_with_4_3 = vec![
+            Mode { width: 1280, height: 720, refresh_rates: vec![60] },
+            Mode { width: 1280, height: 1024, refresh_rates: vec![60] },
+            Mode { width: 1024, height: 768, refresh_rates: vec![60] },
+            Mode { width: 800, height: 600, refresh_rates: vec![60] },
+        ];
+        let mut s_4_3 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: modes_with_4_3.clone(),
+                desktop: Some((1024, 768, 60)),
+                initial_game: Some(game_no_ini.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s_4_3.widescreen_view().selected_size, (1024, 768));
+        assert!(!s_4_3.widescreen_view().only_wide, "4:3 fallback desktop must clear only_wide filter");
+        let visible: Vec<(u32, u32)> = s_4_3.visible_modes().map(|m| (m.width, m.height)).collect();
+        assert_eq!(visible, vec![(1280, 720), (1280, 1024), (1024, 768), (800, 600)]);
+
+        // Manually enabling Widescreen filter hides 4:3 modes from visible_modes() without altering selected_size.
+        s_4_3.set_only_wide(true);
+        assert!(s_4_3.widescreen_view().only_wide);
+        assert_eq!(
+            s_4_3.widescreen_view().selected_size,
+            (1024, 768),
+            "manual filter toggle must keep selected resolution"
+        );
+        let wide_only: Vec<(u32, u32)> = s_4_3.visible_modes().map(|m| (m.width, m.height)).collect();
+        assert_eq!(wide_only, vec![(1280, 720)]);
+
+        s_4_3.set_only_wide(false);
+        assert!(!s_4_3.widescreen_view().only_wide);
+        assert_eq!(s_4_3.widescreen_view().selected_size, (1024, 768));
+
+        // 2. 5:4 desktop (1280x1024) with widescreen modes present also clears only_wide.
+        let s_5_4 = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: modes_with_4_3,
+                desktop: Some((1280, 1024, 60)),
+                initial_game: Some(game_no_ini.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert_eq!(s_5_4.widescreen_view().selected_size, (1280, 1024));
+        assert!(!s_5_4.widescreen_view().only_wide, "5:4 fallback desktop must clear only_wide filter");
+        assert!(s_5_4.visible_modes().any(|m| (m.width, m.height) == (1280, 1024)));
+
+        // 3. Valid non-widescreen swkotor.ini screen size on a widescreen desktop clears only_wide.
+        let game_ini_4_3 = make_game_dir(&dir.join("ini-4-3"));
+        fs::write(
+            game_ini_4_3.join("swkotor.ini"),
+            "[Graphics Options]\r\nWidth=1024\r\nHeight=768\r\nRefreshRate=60\r\nFullScreen=0\r\n",
+        )
+        .unwrap();
+        let s_ini = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game_ini_4_3.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        let ini_view = s_ini.widescreen_view();
+        assert_eq!(ini_view.selected_size, (1024, 768));
+        assert!(!ini_view.only_wide, "non-widescreen swkotor.ini size must clear only_wide filter");
+        assert!(!ini_view.effective_fullscreen);
+        assert!(s_ini.visible_modes().any(|m| (m.width, m.height) == (1024, 768)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_clamping_picks_safe_rates_and_reset_command_returns_to_60_hz() {
+        let modes = vec![
+            Mode { width: 2560, height: 1440, refresh_rates: vec![144, 60] },
+            Mode { width: 1920, height: 1080, refresh_rates: vec![120, 60] },
+            Mode { width: 1600, height: 900, refresh_rates: vec![144, 50, 30] },
+            // Unsorted rates with no rate <= 60 Hz: fallback must pick the lowest (75 Hz).
+            Mode { width: 1280, height: 720, refresh_rates: vec![75, 144] },
+        ];
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes,
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+
+        assert_eq!(state.available_refresh_rates(), &[144, 60]);
+        state.set_refresh(144);
+        assert_eq!(state.widescreen_view().refresh_hz, 144);
+        assert!(state.widescreen_view().high_refresh_warning);
+
+        // Mode without 144 Hz but with 60 Hz clamps to 60 Hz.
+        state.select_resolution(1920, 1080);
+        assert_eq!(state.widescreen_view().refresh_hz, 60);
+        assert!(!state.widescreen_view().high_refresh_warning);
+        assert_eq!(state.available_refresh_rates(), &[120, 60]);
+
+        // Mode without prior 120 Hz and without 60 Hz picks highest safe rate <= 60 Hz (50 Hz).
+        state.set_refresh(120);
+        assert_eq!(state.widescreen_view().refresh_hz, 120);
+        state.select_resolution(1600, 900);
+        assert_eq!(state.widescreen_view().refresh_hz, 50);
+
+        // Mode without 50 Hz and without any rate <= 60 Hz falls back to lowest available (75 Hz).
+        state.select_resolution(1280, 720);
+        assert_eq!(state.widescreen_view().refresh_hz, 75);
+        assert!(state.widescreen_view().high_refresh_warning);
+
+        // reset_safe_refresh clamps to lowest available if 60 Hz is absent, and returns to 60 Hz when offered.
+        state.set_refresh(144);
+        assert_eq!(state.widescreen_view().refresh_hz, 144);
+        state.reset_safe_refresh();
+        assert_eq!(state.widescreen_view().refresh_hz, 75);
+
+        state.select_resolution(2560, 1440);
+        state.set_refresh(144);
+        assert_eq!(state.widescreen_view().refresh_hz, 144);
+        state.reset_safe_refresh();
+        assert_eq!(state.widescreen_view().refresh_hz, 60);
+        assert!(!state.widescreen_view().high_refresh_warning);
+
+        // Unsupported explicit refresh clamps to safe rate for the selected mode.
+        state.set_refresh(240);
+        assert_eq!(state.widescreen_view().refresh_hz, 60);
+
+        // Unknown resolution falls back to &[60] available refresh rates.
+        state.select_resolution(640, 480);
+        assert_eq!(state.available_refresh_rates(), &[display::SAFE_HZ]);
+    }
+
+    #[test]
+    fn active_hud_preview_caches_layouts_and_captions_across_status_refresh_and_reloads_on_reopen() {
+        let dir = temp_dir("hud-preview-cache");
+
+        // 1. Unopened installation returns None.
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        assert!(state.active_hud_preview().is_none());
+
+        // 2. Open installation missing base GUI archives -> caches Err + retry caption.
+        let game = dir.join("game");
+        fs::create_dir_all(&game).unwrap();
+        patch::tests::fake_stock_exe(&game);
+        state.open_game_dir(&game.to_string_lossy());
+        state.select_resolution(2560, 1440);
+        state.set_preview_mode(PreviewMode::After);
+        {
+            let err_preview = state.active_hud_preview().expect("error preview cached");
+            assert_eq!(err_preview.key, ((2560, 1440), PreviewMode::After));
+            assert!(err_preview.result.is_err());
+            assert_eq!(err_preview.caption, "Fix base game archives and click Refresh to retry.");
+        }
+
+        // Write valid base GUI archives to disk: cache hit + post-mutation refresh_status must keep
+        // returning the cached error without re-reading disk until a full re-open.
+        hud::tests::write_synthetic_gui_archives(&game);
+        assert!(
+            state.active_hud_preview().expect("cache hit").result.is_err(),
+            "repeated active_hud_preview for same key must hit cache"
+        );
+        state.refresh_status();
+        assert!(
+            state.active_hud_preview().expect("survives refresh_status").result.is_err(),
+            "refresh_status must preserve cached preview and HUD Template"
+        );
+
+        // Full re-open via refresh_all discards cached error and reloads the valid archives.
+        state.refresh_all(&game.to_string_lossy());
+        {
+            let generated = state.active_hud_preview().expect("reloaded generated preview");
+            assert_eq!(generated.key, ((2560, 1440), PreviewMode::After));
+            let layout = generated.result.as_ref().expect("valid generated layout");
+            assert_eq!(layout.kind, hud::PreviewLayoutKind::Generated);
+            assert_eq!(layout.canvas, (2560, 1440));
+            assert_eq!(
+                generated.caption,
+                "2560×1440 (16:9) — edge-anchored Override HUD (hover any element to inspect coordinates)"
+            );
+        }
+
+        // 3. Before mode on custom size -> OriginalFallback (800x600 canvas) + fallback caption.
+        state.set_preview_mode(PreviewMode::Before);
+        {
+            let fallback = state.active_hud_preview().expect("fallback preview");
+            assert_eq!(fallback.key, ((2560, 1440), PreviewMode::Before));
+            let layout = fallback.result.as_ref().expect("valid fallback layout");
+            assert_eq!(layout.kind, hud::PreviewLayoutKind::OriginalFallback { requested: (2560, 1440) });
+            assert_eq!(layout.canvas, (800, 600));
+            assert_eq!(fallback.caption, "Original game rejects 2560×1440 and falls back to 800×600");
+        }
+
+        // 4. Built-in HUD size (1024x768) in Before and After modes -> Builtin captions.
+        state.select_resolution(1024, 768);
+        {
+            let builtin_before = state.active_hud_preview().expect("builtin before preview");
+            assert_eq!(builtin_before.key, ((1024, 768), PreviewMode::Before));
+            let layout = builtin_before.result.as_ref().expect("valid builtin layout");
+            assert_eq!(layout.kind, hud::PreviewLayoutKind::Builtin);
+            assert_eq!(layout.canvas, (1024, 768));
+            assert_eq!(builtin_before.caption, "Original game at 1024×768 — Built-in HUD");
+        }
+        state.set_preview_mode(PreviewMode::After);
+        {
+            let builtin_after = state.active_hud_preview().expect("builtin after preview");
+            assert_eq!(builtin_after.key, ((1024, 768), PreviewMode::After));
+            let layout = builtin_after.result.as_ref().expect("valid builtin layout");
+            assert_eq!(layout.kind, hud::PreviewLayoutKind::Builtin);
+            assert_eq!(builtin_after.caption, "1024×768 — Built-in HUD");
+        }
+
+        // 5. Delete chitin.key: repeated call & post-mutation refresh_status / patch toggle still serve
+        //    cached HUD, whereas open_game_dir reloads from disk and observes the missing archive error.
+        fs::remove_file(game.join("chitin.key")).unwrap();
+        assert!(state.active_hud_preview().expect("cached ok").result.is_ok());
+        state.toggle_single_patch(PatchId::LargeAddressAware, true);
+        assert!(state.active_hud_preview().expect("ok survives patch toggle").result.is_ok());
+        state.refresh_status();
+        assert!(state.active_hud_preview().expect("ok survives refresh_status").result.is_ok());
+
+        state.open_game_dir(&game.to_string_lossy());
+        let after_reopen = state.active_hud_preview().expect("reopen observes missing archive");
+        assert!(after_reopen.result.is_err());
+        assert_eq!(after_reopen.caption, "Fix base game archives and click Refresh to retry.");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn widescreen_view_and_workflows_derive_override_hud_states_cleanup_builtin_hud_and_restore_widescreen_only() {
+        let dir = temp_dir("widescreen-view-and-workflows");
+
+        // 1. Unopened installation.
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        let empty_view = state.widescreen_view();
+        assert!(!empty_view.can_apply);
+        assert!(!empty_view.can_restore);
+        assert!(empty_view.patches.is_none());
+        assert_eq!(
+            empty_view.override_hud.badge,
+            Badge { text: "Override HUD: none".into(), tone: Tone::Muted }
+        );
+        assert!(empty_view.override_hud.conflict_banner.is_none());
+
+        // 2. Stock installation + apply_widescreen at custom 2560x1440.
+        let game = make_game_dir(&dir.join("game"));
+        state.open_game_dir(&game.to_string_lossy());
+        let stock_view = state.widescreen_view();
+        assert!(stock_view.can_apply);
+        assert!(stock_view.can_restore);
+        assert_eq!(
+            stock_view.patches,
+            Some([
+                (PatchId::ResolutionGate, PatchState::Stock),
+                (PatchId::HudRouting, PatchState::Stock),
+                (PatchId::TooltipRouting, PatchState::Stock),
+            ])
+        );
+
+        state.select_resolution(2560, 1440);
+        state.set_refresh(60);
+        state.apply_widescreen();
+        let applied_view = state.widescreen_view();
+        assert_eq!(
+            applied_view.patches,
+            Some([
+                (PatchId::ResolutionGate, PatchState::Applied),
+                (PatchId::HudRouting, PatchState::Applied),
+                (PatchId::TooltipRouting, PatchState::Applied),
+            ])
+        );
+        assert_eq!(
+            applied_view.override_hud.badge,
+            Badge { text: "Override HUD: 2560x1440".into(), tone: Tone::Ok }
+        );
+        assert!(applied_view.override_hud.conflict_banner.is_none());
+        // apply_widescreen touches ONLY Widescreen patches (leaves Pazaak and Stability at Stock).
+        let st = state.install_status().unwrap();
+        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), 0);
+        assert_eq!(st.exe.applied_count(PatchId::STABILITY), 0);
+        assert_eq!(st.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
+        assert!(state.activity_notes().iter().all(|n| n.ok));
+
+        // 3. Incomplete Override HUD (missing tooltip6X4.gui).
+        fs::remove_file(game.join("Override/tooltip6X4.gui")).unwrap();
+        state.refresh_status();
+        let incomplete_view = state.widescreen_view();
+        assert_eq!(
+            incomplete_view.override_hud.badge,
+            Badge { text: "Override HUD: 2560x1440 (incomplete)".into(), tone: Tone::Warn }
+        );
+        assert!(incomplete_view.override_hud.tooltip.contains("tooltip6X4.gui"));
+        assert!(incomplete_view.override_hud.conflict_banner.is_none());
+
+        // 4. Foreign conflict WITH remaining suite marker/files.
+        fs::write(game.join("Override/mipc28x6.gui"), b"FOREIGN_HUD").unwrap();
+        state.refresh_status();
+        let conflict_with_suite = state.widescreen_view();
+        assert_eq!(
+            conflict_with_suite.override_hud.badge,
+            Badge { text: "Override HUD: foreign mod conflict".into(), tone: Tone::Danger }
+        );
+        assert!(conflict_with_suite.override_hud.tooltip.contains("mipc28x6.gui"));
+        assert!(conflict_with_suite.override_hud.tooltip.contains("Undo Everything"));
+        let banner = conflict_with_suite
+            .override_hud
+            .conflict_banner
+            .as_deref()
+            .expect("foreign conflict banner shown");
+        assert!(banner.contains("mipc28x6.gui"));
+        assert!(banner.contains("Built-in HUD sizes and Undo Everything stay safe"));
+
+        // 5. Foreign conflict WITHOUT suite files (fresh game with unmarked foreign .gui).
+        let foreign_only_dir = make_game_dir(&dir.join("foreign-only"));
+        fs::create_dir_all(foreign_only_dir.join("Override")).unwrap();
+        fs::write(foreign_only_dir.join("Override/mipc28x6.gui"), b"FOREIGN_ONLY").unwrap();
+        state.open_game_dir(&foreign_only_dir.to_string_lossy());
+        let conflict_no_suite = state.widescreen_view();
+        assert_eq!(
+            conflict_no_suite.override_hud.badge,
+            Badge { text: "Override HUD: foreign mod conflict".into(), tone: Tone::Danger }
+        );
+        assert!(!conflict_no_suite.override_hud.tooltip.contains("Undo Everything"));
+        let banner_no_suite = conflict_no_suite
+            .override_hud
+            .conflict_banner
+            .as_deref()
+            .expect("foreign conflict banner shown");
+        assert!(banner_no_suite.contains("Move or back up"));
+
+        // 6. Clean game: custom Override HUD -> Built-in HUD (1024x768) cleans up suite Override HUD.
+        let clean_game = make_game_dir(&dir.join("clean"));
+        state.open_game_dir(&clean_game.to_string_lossy());
+        state.select_resolution(2560, 1440);
+        state.apply_widescreen();
+        assert!(clean_game.join("Override/mipc28x6.gui").is_file());
+
+        state.select_resolution(1024, 768);
+        state.apply_widescreen();
+        assert!(!clean_game.join("Override/mipc28x6.gui").exists());
+        assert_eq!(
+            state.widescreen_view().override_hud.badge,
+            Badge { text: "Override HUD: none".into(), tone: Tone::Muted }
+        );
+        assert_eq!(
+            state.install_status().unwrap().ini.screen().map(|s| (s.width, s.height)),
+            Some((1024, 768))
+        );
+        assert!(state
+            .activity_notes()
+            .iter()
+            .any(|n| n.ok && n.text.contains("1024x768 uses a Built-in HUD")));
+
+        // 7. restore_widescreen_only removes Widescreen + Override HUD while keeping Pazaak, LAA, and swkotor.ini.
+        state.select_resolution(2560, 1440);
+        state.apply_widescreen();
+        state.apply_pazaak_all(true);
+        state.toggle_single_patch(PatchId::LargeAddressAware, true);
+        let ini_before_restore = fs::read(clean_game.join("swkotor.ini")).unwrap();
+
+        state.restore_widescreen_only();
+        let after_restore = state.install_status().unwrap();
+        assert_eq!(after_restore.exe.applied_count(PatchId::WIDESCREEN), 0);
+        assert_eq!(after_restore.exe.applied_count(PatchId::PAZAAK), 2);
+        assert_eq!(after_restore.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_restore.hud_status, OverrideHudStatus::None);
+        assert!(!clean_game.join("Override/mipc28x6.gui").exists());
+        assert_eq!(fs::read(clean_game.join("swkotor.ini")).unwrap(), ini_before_restore);
+        assert!(state
+            .activity_notes()
+            .iter()
+            .any(|n| n.ok && n.text.contains("Restored original widescreen")));
+
+        // Second restore_widescreen_only reports already stock.
+        state.restore_widescreen_only();
+        assert_eq!(
+            state.activity_notes(),
+            &[Note { ok: true, text: "Widescreen patches were already at stock.".into() }]
+        );
+
+        // 8. Corrupted widescreen site disables Apply & Restore.
+        let corrupt_dir = make_game_dir(&dir.join("corrupt"));
+        patch::tests::corrupt_patch_site(&corrupt_dir.join("swkotor.exe"), PatchId::ResolutionGate);
+        state.open_game_dir(&corrupt_dir.to_string_lossy());
+        let corrupt_view = state.widescreen_view();
+        assert!(!corrupt_view.can_apply);
+        assert!(!corrupt_view.can_restore);
+        assert_eq!(corrupt_view.patches.unwrap()[0], (PatchId::ResolutionGate, PatchState::Conflict));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pazaak_view_and_workflows_handle_stock_apply_legacy_upgrade_restore_and_conflicts() {
+        let dir = temp_dir("pazaak-view-and-workflows");
+
+        // 1. Unopened installation.
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: None,
+                initial_tab: Some(Tab::Pazaak),
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_nvidia(),
+        );
+        let empty = state.pazaak_view();
+        assert!(empty.patches.is_none());
+        assert_eq!(empty.applied_count, 0);
+        assert_eq!(empty.applied_tone, Tone::Muted);
+        assert!(empty.legacy_reseed_banner.is_none());
+        assert!(!empty.can_apply);
+        assert!(!empty.can_restore);
+        assert_eq!(empty.apply_label, "Apply All Pazaak Fixes");
+
+        // 2. Stock installation -> apply_pazaak_all(true) -> idempotent -> restore.
+        let game = make_game_dir(&dir.join("stock"));
+        state.open_game_dir(&game.to_string_lossy());
+        let stock = state.pazaak_view();
+        assert_eq!(
+            stock.patches,
+            Some([
+                (PatchId::PazaakAlternateFirstTurn, PatchState::Stock),
+                (PatchId::PazaakReseedShuffle, PatchState::Stock),
+            ])
+        );
+        assert_eq!(stock.applied_count, 0);
+        assert_eq!(stock.applied_tone, Tone::Muted);
+        assert!(stock.legacy_reseed_banner.is_none());
+        assert!(stock.can_apply);
+        assert!(stock.can_restore);
+        assert_eq!(stock.apply_label, "Apply All Pazaak Fixes");
+
+        state.apply_pazaak_all(true);
+        let applied = state.pazaak_view();
+        assert_eq!(
+            applied.patches,
+            Some([
+                (PatchId::PazaakAlternateFirstTurn, PatchState::Applied),
+                (PatchId::PazaakReseedShuffle, PatchState::Applied),
+            ])
+        );
+        assert_eq!(applied.applied_count, 2);
+        assert_eq!(applied.applied_tone, Tone::Ok);
+        assert!(applied.legacy_reseed_banner.is_none());
+        assert_eq!(applied.apply_label, "Apply All Pazaak Fixes");
+        assert_eq!(state.install_status().unwrap().exe.applied_count(PatchId::WIDESCREEN), 0);
+        assert_eq!(
+            state.activity_notes(),
+            &[Note {
+                ok: true,
+                text: "Applied Pazaak fixes (alternate first turn & RDTSC shuffle reseed).".into(),
+            }]
+        );
+
+        // Idempotent re-apply.
+        state.apply_pazaak_all(true);
+        assert_eq!(
+            state.activity_notes(),
+            &[Note { ok: true, text: "Pazaak patches are already applied.".into() }]
+        );
+
+        // Restore Pazaak Only leaves Widescreen untouched.
+        state.toggle_single_patch(PatchId::ResolutionGate, true);
+        state.apply_pazaak_all(false);
+        let restored = state.pazaak_view();
+        assert_eq!(restored.applied_count, 0);
+        assert_eq!(restored.applied_tone, Tone::Muted);
+        assert_eq!(
+            state.install_status().unwrap().exe.state(PatchId::ResolutionGate),
+            PatchState::Applied
+        );
+        assert_eq!(
+            state.activity_notes(),
+            &[Note { ok: true, text: "Restored original Pazaak code.".into() }]
+        );
+
+        // Second restore reports already stock.
+        state.apply_pazaak_all(false);
+        assert_eq!(
+            state.activity_notes(),
+            &[Note { ok: true, text: "Pazaak patches are already at stock.".into() }]
+        );
+
+        // 3. Standalone Python pazaak_patcher.py Legacy Patch (reseed-shuffle at 0x73cf00).
+        let legacy_dir = dir.join("legacy");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        patch::tests::write_legacy_pazaak_reseed_exe(&legacy_dir);
+        state.open_game_dir(&legacy_dir.to_string_lossy());
+        let legacy_view = state.pazaak_view();
+        assert_eq!(
+            legacy_view.patches,
+            Some([
+                (PatchId::PazaakAlternateFirstTurn, PatchState::Stock),
+                (PatchId::PazaakReseedShuffle, PatchState::Legacy),
+            ])
+        );
+        assert_eq!(legacy_view.applied_count, 1);
+        assert_eq!(legacy_view.applied_tone, Tone::Muted);
+        let banner = legacy_view
+            .legacy_reseed_banner
+            .expect("legacy reseed-shuffle at 0x73cf00 must surface relocation banner");
+        assert!(banner.contains("0x73cf00"));
+        assert!(banner.contains("0x73cfa0"));
+        assert_eq!(legacy_view.apply_label, "Upgrade & Apply Pazaak Fixes");
+        assert!(legacy_view.can_apply);
+        assert!(legacy_view.can_restore);
+
+        // Upgrade & Apply relocates helper from 0x73cf00 to 0x73cfa0, clearing banner and freeing
+        // 0x73cf00 for ReleaseHeldKeys.
+        state.apply_pazaak_all(true);
+        let upgraded = state.pazaak_view();
+        assert_eq!(
+            upgraded.patches,
+            Some([
+                (PatchId::PazaakAlternateFirstTurn, PatchState::Applied),
+                (PatchId::PazaakReseedShuffle, PatchState::Applied),
+            ])
+        );
+        assert_eq!(upgraded.applied_count, 2);
+        assert_eq!(upgraded.applied_tone, Tone::Ok);
+        assert!(upgraded.legacy_reseed_banner.is_none());
+        assert_eq!(upgraded.apply_label, "Apply All Pazaak Fixes");
+
+        state.toggle_single_patch(PatchId::ReleaseHeldKeys, true);
+        assert_eq!(
+            state.install_status().unwrap().exe.state(PatchId::ReleaseHeldKeys),
+            PatchState::Applied,
+            "upgrading legacy reseed-shuffle must free 0x73cf00 for ReleaseHeldKeys"
+        );
+
+        // 4. Corrupted Pazaak site disables Pazaak Apply & Restore.
+        let corrupt_dir = make_game_dir(&dir.join("corrupt-pazaak"));
+        patch::tests::corrupt_patch_site(
+            &corrupt_dir.join("swkotor.exe"),
+            PatchId::PazaakAlternateFirstTurn,
+        );
+        state.open_game_dir(&corrupt_dir.to_string_lossy());
+        let corrupt = state.pazaak_view();
+        assert!(!corrupt.can_apply);
+        assert!(!corrupt.can_restore);
+        assert_eq!(
+            corrupt.patches.unwrap()[0],
+            (PatchId::PazaakAlternateFirstTurn, PatchState::Conflict)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
