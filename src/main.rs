@@ -206,7 +206,7 @@ fn format_cli_override_hud_status(status: &OverrideHudStatus) -> Option<String> 
             Some(format!("Override HUD: installed for {width}x{height}"))
         }
         OverrideHudStatus::Incomplete { width, height, missing } => Some(format!(
-            "Override HUD: incomplete for {width}x{height} (missing: {})",
+            "Override HUD: incomplete for {width}x{height} (missing or outdated: {})",
             missing.join(", ")
         )),
         OverrideHudStatus::ForeignConflict { files, .. } => Some(format!(
@@ -434,7 +434,7 @@ mod tests {
                 missing: vec!["tooltip6X4.gui".to_string()],
             })
             .as_deref(),
-            Some("Override HUD: incomplete for 1920x1080 (missing: tooltip6X4.gui)")
+            Some("Override HUD: incomplete for 1920x1080 (missing or outdated: tooltip6X4.gui)")
         );
         assert_eq!(
             format_cli_override_hud_status(&OverrideHudStatus::ForeignConflict {

@@ -1,19 +1,12 @@
-//! Load-once **HUD Template** (`HudTemplate`) and crash-safe `OverrideStore` for KotOR.
-//!
-//! Reads `chitin.key` and referenced `.bif` archives in a single pass to extract `mipc28x6.gui`,
-//! `mipc216x12.gui`, `tooltip6X4.gui`, and optional **Built-in HUD** layouts (`mipc210x7`,
-//! `mipc212x9`, `mipc212x10`), measures each control's anchor fraction (`0`, `½`, or `1`),
-//! renders accurate HUD previews, generates resolution-fitted `mipc28x6.gui` and
-//! `tooltip6X4.gui` payloads purely in memory, and commits/verifies them safely in `Override/`
-//! via [`OverrideStore`] and a structured SHA-256 marker (ADR-0003).
+//! Single-pass KEY/BIF/GFF loader, edge-anchoring **HUD Template**, preview layout engine,
+//! and pure in-memory **Override HUD** payload generator.
 
-use sha2::{Digest, Sha256};
+use super::has_builtin_hud;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const RESTYPE_GUI: u16 = 2047;
 const GFF_INT: u32 = 5;
@@ -24,17 +17,6 @@ const GFF_CEXOSTRING: u32 = 10;
 const HUD_BASE: &str = "mipc28x6";
 const HUD_WIDE_REFERENCE: &str = "mipc216x12";
 const TOOLTIP_BASE: &str = "tooltip6X4";
-const HUD_FILE: &str = "mipc28x6.gui";
-const TOOLTIP_FILE: &str = "tooltip6X4.gui";
-const MANAGED_HUD_FILES: [&str; 2] = [HUD_FILE, TOOLTIP_FILE];
-/// Marker file placed in `Override/` so undo only deletes files created by this suite.
-/// Kept compatible with the legacy `kotor-widescreen-files.txt` marker name so upgrades are seamless.
-const MARKER_FILE: &str = "kotor-widescreen-files.txt";
-
-/// Sizes the game has its own built-in HUD for; no Override HUD file is generated for these.
-pub fn has_builtin_hud(w: u32, h: u32) -> bool {
-    crate::display::allowed_by_original_game(w, h)
-}
 
 const OPTIONAL_BUILTINS: [(&str, (u32, u32)); 3] = [
     ("mipc210x7", (1024, 768)),
@@ -51,8 +33,15 @@ const REQUESTED_GUI_RESREFS: [&str; 6] = [
     OPTIONAL_BUILTINS[2].0,
 ];
 
-fn load_gui_resources(game: &Path) -> Result<[Option<Vec<u8>>; 6], String> {
-    let key_path = game.join("chitin.key");
+struct LoadedGuiResources {
+    base: Vec<u8>,
+    wide: Vec<u8>,
+    tooltip: Vec<u8>,
+    builtins: [Option<Vec<u8>>; 3],
+}
+
+fn load_gui_resources(install_dir: &Path) -> Result<LoadedGuiResources, String> {
+    let key_path = install_dir.join("chitin.key");
     let d = fs::read(&key_path).map_err(|e| format!("Couldn't read chitin.key: {e}"))?;
     if d.len() < 24 {
         return Err("chitin.key is cut short.".into());
@@ -128,7 +117,7 @@ fn load_gui_resources(game: &Path) -> Result<[Option<Vec<u8>>; 6], String> {
     let mut by_bif: BTreeMap<PathBuf, Vec<(usize, u32)>> = BTreeMap::new();
     for (slot, entry) in matched.into_iter().enumerate() {
         if let Some((bif_idx, res_idx)) = entry {
-            let bif_path = resolve_bif_path(game, &bifs[bif_idx])?;
+            let bif_path = resolve_bif_path(install_dir, &bifs[bif_idx])?;
             by_bif.entry(bif_path).or_default().push((slot, res_idx));
         }
     }
@@ -138,10 +127,20 @@ fn load_gui_resources(game: &Path) -> Result<[Option<Vec<u8>>; 6], String> {
         read_bif_entries(&bif_path, &entries, &mut payloads)?;
     }
 
-    Ok(payloads)
+    let [base, wide, tooltip, b1024, b1280x960, b1280x1024] = payloads;
+    let (Some(base), Some(wide), Some(tooltip)) = (base, wide, tooltip) else {
+        return Err("The archive doesn't hold the resource chitin.key points to.".into());
+    };
+
+    Ok(LoadedGuiResources {
+        base,
+        wide,
+        tooltip,
+        builtins: [b1024, b1280x960, b1280x1024],
+    })
 }
 
-fn resolve_bif_path(game: &Path, raw: &str) -> Result<PathBuf, String> {
+fn resolve_bif_path(install_dir: &Path, raw: &str) -> Result<PathBuf, String> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches('/');
     if trimmed.is_empty() {
@@ -156,7 +155,7 @@ fn resolve_bif_path(game: &Path, raw: &str) -> Result<PathBuf, String> {
             }
         }
     }
-    Ok(game.join(rel))
+    Ok(install_dir.join(rel))
 }
 
 fn read_bif_entries(
@@ -677,24 +676,15 @@ impl HudTemplate {
 
     /// Loads a **HUD Template** from a **Game Installation**'s `chitin.key` and `.bif` archives
     /// in a single pass.
-    pub fn load(game_root: &Path) -> Result<Self, String> {
-        let [base, wide, tooltip, b1024, b1280x960, b1280x1024] = load_gui_resources(game_root)?;
-        let base = base.ok_or_else(|| format!("{HUD_BASE}.gui isn't listed in chitin.key."))?;
-        let wide = wide.ok_or_else(|| format!("{HUD_WIDE_REFERENCE}.gui isn't listed in chitin.key."))?;
-        let tooltip = tooltip.ok_or_else(|| format!("{TOOLTIP_BASE}.gui isn't listed in chitin.key."))?;
+    pub fn load(install_dir: &Path) -> Result<Self, String> {
+        let loaded = load_gui_resources(install_dir)?;
+        let builtins: Vec<((u32, u32), &[u8])> = OPTIONAL_BUILTINS
+            .iter()
+            .zip(&loaded.builtins)
+            .filter_map(|(&(_, size), bytes)| bytes.as_deref().map(|b| (size, b)))
+            .collect();
 
-        let mut builtins: Vec<((u32, u32), &[u8])> = Vec::with_capacity(3);
-        if let Some(bytes) = b1024.as_deref() {
-            builtins.push((OPTIONAL_BUILTINS[0].1, bytes));
-        }
-        if let Some(bytes) = b1280x960.as_deref() {
-            builtins.push((OPTIONAL_BUILTINS[1].1, bytes));
-        }
-        if let Some(bytes) = b1280x1024.as_deref() {
-            builtins.push((OPTIONAL_BUILTINS[2].1, bytes));
-        }
-
-        Self::from_gff(&base, &wide, &tooltip, &builtins)
+        Self::from_gff(&loaded.base, &loaded.wide, &loaded.tooltip, &builtins)
     }
 
     /// Generates resolution-fitted `mipc28x6.gui` and `tooltip6X4.gui` payloads purely in memory.
@@ -767,682 +757,6 @@ fn write_rect(bytes: &mut [u8], slots: &[usize; 4], r: [i32; 4]) {
     }
 }
 
-/// Disk-verified status of the **Override HUD** in a **Game Installation**'s `Override/` folder.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum OverrideHudStatus {
-    /// No suite marker and no conflicting managed `.gui` files in `Override/`.
-    #[default]
-    None,
-    /// All suite-managed `.gui` files exist on disk and match their recorded target hashes
-    /// (or are listed in a valid legacy prose marker).
-    Installed { width: u32, height: u32 },
-    /// A valid suite marker exists, no foreign conflict is present, and one or more managed
-    /// `.gui` files are missing or still hold a prior hash from an interrupted update.
-    Incomplete { width: u32, height: u32, missing: Vec<String> },
-    /// One or more managed `.gui` files on disk are not verified as suite-owned.
-    ForeignConflict { files: Vec<String>, has_suite_files: bool },
-}
-
-impl OverrideHudStatus {
-    /// Returns `true` when `Override/` contains suite-owned files (verified `.gui` files and/or a
-    /// valid suite marker) that **Full Undo** can remove.
-    pub fn has_suite_files(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Installed { .. } | Self::Incomplete { .. } => true,
-            Self::ForeignConflict { has_suite_files, .. } => *has_suite_files,
-        }
-    }
-}
-
-/// Pre-validated in-memory **Override HUD** transaction ready to commit via
-/// [`OverrideStore::commit_install`].
-pub struct HudPlan {
-    kind: HudPlanKind,
-}
-
-struct PriorSuiteInstall {
-    prev_files: Vec<(String, String)>,
-}
-
-enum HudPlanKind {
-    RemoveBuiltin {
-        width: u32,
-        height: u32,
-    },
-    Install {
-        width: u32,
-        height: u32,
-        generated: GeneratedHud,
-        prior: Option<PriorSuiteInstall>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HudCommit {
-    Installed { width: u32, height: u32 },
-    RemovedForBuiltin { width: u32, height: u32, removed_any: bool },
-}
-
-/// Game-root-scoped, crash-safe store owning `Override/` path resolution, structured SHA-256
-/// marker persistence, and atomic `.gui` replacement (ADR-0003).
-#[derive(Clone, Debug)]
-pub struct OverrideStore {
-    override_dir: PathBuf,
-}
-
-#[derive(Clone, Debug)]
-struct V1FileEntry {
-    name: String,
-    target_hash: String,
-}
-
-#[derive(Clone, Debug)]
-struct V1Marker {
-    width: u32,
-    height: u32,
-    files: Vec<V1FileEntry>,
-    prev_files: Vec<(String, String)>,
-}
-
-impl V1Marker {
-    fn matches_prev_hash(&self, name: &str, hash: &str) -> bool {
-        self.prev_files
-            .iter()
-            .any(|(pn, ph)| pn.eq_ignore_ascii_case(name) && ph == hash)
-    }
-
-    fn matches_any_hash(&self, name: &str, hash: &str) -> bool {
-        self.files
-            .iter()
-            .any(|f| f.name.eq_ignore_ascii_case(name) && f.target_hash == hash)
-            || self.matches_prev_hash(name, hash)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct LegacyMarker {
-    width: u32,
-    height: u32,
-    files: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-enum MarkerState {
-    Absent,
-    Corrupt,
-    Legacy(LegacyMarker),
-    V1(V1Marker),
-}
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-impl OverrideStore {
-    /// Creates an [`OverrideStore`] scoped to a **Game Installation** root directory.
-    pub fn new(game_root: impl AsRef<Path>) -> Self {
-        Self { override_dir: game_root.as_ref().join("Override") }
-    }
-
-    fn marker_path(&self) -> PathBuf {
-        self.override_dir.join(MARKER_FILE)
-    }
-
-    fn resolve_existing_file(&self, name: &str) -> Option<PathBuf> {
-        let exact = self.override_dir.join(name);
-        if fs::symlink_metadata(&exact).is_ok() {
-            return Some(exact);
-        }
-        let entries = fs::read_dir(&self.override_dir).ok()?;
-        for entry in entries.flatten() {
-            if let Some(fname) = entry.file_name().to_str() {
-                if fname.eq_ignore_ascii_case(name) {
-                    return Some(entry.path());
-                }
-            }
-        }
-        None
-    }
-
-    fn read_marker(&self) -> MarkerState {
-        let path = self.marker_path();
-        if fs::symlink_metadata(&path).is_err() {
-            return MarkerState::Absent;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            return MarkerState::Corrupt;
-        };
-        parse_marker(&text)
-    }
-
-    /// Inspects `Override/` on disk, verifying file existence and SHA-256 hashes.
-    pub fn status(&self) -> OverrideHudStatus {
-        let marker = self.read_marker();
-        self.status_for_marker(&marker)
-    }
-
-    fn status_for_marker(&self, marker: &MarkerState) -> OverrideHudStatus {
-        match marker {
-            MarkerState::Absent | MarkerState::Corrupt => {
-                let foreign = self.existing_managed_files();
-                if foreign.is_empty() {
-                    OverrideHudStatus::None
-                } else {
-                    OverrideHudStatus::ForeignConflict { files: foreign, has_suite_files: false }
-                }
-            }
-            MarkerState::Legacy(m) => self.legacy_status(m),
-            MarkerState::V1(m) => self.v1_status(m),
-        }
-    }
-
-    fn legacy_status(&self, m: &LegacyMarker) -> OverrideHudStatus {
-        let mut missing = Vec::new();
-        let mut conflicts = Vec::new();
-        for f in &m.files {
-            match self.resolve_existing_file(f) {
-                None => missing.push(f.clone()),
-                Some(path) if !path.is_file() => conflicts.push(f.clone()),
-                Some(_) => {}
-            }
-        }
-        for &managed in &MANAGED_HUD_FILES {
-            if !m.files.iter().any(|f| f.eq_ignore_ascii_case(managed))
-                && self.resolve_existing_file(managed).is_some()
-            {
-                conflicts.push(managed.to_string());
-            }
-        }
-        if !conflicts.is_empty() {
-            OverrideHudStatus::ForeignConflict { files: conflicts, has_suite_files: true }
-        } else if !missing.is_empty() {
-            OverrideHudStatus::Incomplete { width: m.width, height: m.height, missing }
-        } else {
-            OverrideHudStatus::Installed { width: m.width, height: m.height }
-        }
-    }
-
-    fn existing_managed_files(&self) -> Vec<String> {
-        MANAGED_HUD_FILES
-            .iter()
-            .filter(|name| self.resolve_existing_file(name).is_some())
-            .map(|name| (*name).to_string())
-            .collect()
-    }
-
-    fn v1_status(&self, m: &V1Marker) -> OverrideHudStatus {
-        let mut missing = Vec::new();
-        let mut conflicts = Vec::new();
-        for f in &m.files {
-            match self.resolve_existing_file(&f.name) {
-                None => missing.push(f.name.clone()),
-                Some(path) => match sha256_file(&path) {
-                    Ok(hash) if hash == f.target_hash => {}
-                    Ok(hash) if m.matches_prev_hash(&f.name, &hash) => missing.push(f.name.clone()),
-                    _ => conflicts.push(f.name.clone()),
-                },
-            }
-        }
-        for &managed in &MANAGED_HUD_FILES {
-            if !m.files.iter().any(|f| f.name.eq_ignore_ascii_case(managed)) {
-                if let Some(path) = self.resolve_existing_file(managed) {
-                    let is_prev_ours = matches!(
-                        sha256_file(&path),
-                        Ok(ref hash) if m.matches_prev_hash(managed, hash)
-                    );
-                    if !is_prev_ours {
-                        conflicts.push(managed.to_string());
-                    }
-                }
-            }
-        }
-        if !conflicts.is_empty() {
-            OverrideHudStatus::ForeignConflict { files: conflicts, has_suite_files: true }
-        } else if !missing.is_empty() {
-            OverrideHudStatus::Incomplete { width: m.width, height: m.height, missing }
-        } else {
-            OverrideHudStatus::Installed { width: m.width, height: m.height }
-        }
-    }
-
-    /// Validates `Override/` ownership in pre-flight and obtains HUD/tooltip bytes in memory
-    /// without touching disk.
-    pub fn plan_install(
-        &self,
-        width: u32,
-        height: u32,
-        generate_hud: impl FnOnce() -> Result<GeneratedHud, String>,
-    ) -> Result<HudPlan, String> {
-        if has_builtin_hud(width, height) {
-            return Ok(HudPlan { kind: HudPlanKind::RemoveBuiltin { width, height } });
-        }
-        let marker_state = self.read_marker();
-        let status = self.status_for_marker(&marker_state);
-        if let OverrideHudStatus::ForeignConflict { files, .. } = status {
-            return Err(format!(
-                "Override/ already has {} from another mod. Move it away first if you want this Override HUD.",
-                files.join(", ")
-            ));
-        }
-        let prior = match marker_state {
-            MarkerState::Absent | MarkerState::Corrupt => None,
-            MarkerState::Legacy(_) | MarkerState::V1(_) => {
-                let mut prev_files = Vec::new();
-                for &managed in &MANAGED_HUD_FILES {
-                    if let Some(path) = self.resolve_existing_file(managed) {
-                        let hash = sha256_file(&path)?;
-                        prev_files.push((managed.to_string(), hash));
-                    }
-                }
-                Some(PriorSuiteInstall { prev_files })
-            }
-        };
-        let generated = generate_hud()?;
-        Ok(HudPlan { kind: HudPlanKind::Install { width, height, generated, prior } })
-    }
-
-    /// Commits a pre-validated [`HudPlan`] into `Override/` using atomic `.tmp` + `sync_all` +
-    /// `rename` replacement.
-    pub fn commit_install(&self, plan: &HudPlan) -> Result<HudCommit, String> {
-        match &plan.kind {
-            HudPlanKind::RemoveBuiltin { width, height } => {
-                let removed_any = self.remove_ours()?;
-                Ok(HudCommit::RemovedForBuiltin { width: *width, height: *height, removed_any })
-            }
-            HudPlanKind::Install { width, height, generated, prior } => {
-                fs::create_dir_all(&self.override_dir)
-                    .map_err(|e| format!("Couldn't create Override: {e}"))?;
-                let hud_hash = sha256_bytes(&generated.hud_bytes);
-                let tip_hash = sha256_bytes(&generated.tooltip_bytes);
-
-                let hud_tmp = stage_temp_file(&self.override_dir, HUD_FILE, &generated.hud_bytes)?;
-                let tip_tmp = match stage_temp_file(&self.override_dir, TOOLTIP_FILE, &generated.tooltip_bytes) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let _ = fs::remove_file(&hud_tmp);
-                        return Err(e);
-                    }
-                };
-
-                let final_marker = format_v1_marker(*width, *height, &hud_hash, &tip_hash, &[]);
-                let hud_dst = self.override_dir.join(HUD_FILE);
-                let tip_dst = self.override_dir.join(TOOLTIP_FILE);
-
-                match prior {
-                    None => {
-                        // Fresh install: write v1 marker before placing .gui files; roll back on rename error.
-                        if let Err(e) = write_atomic_in_dir(&self.override_dir, MARKER_FILE, final_marker.as_bytes()) {
-                            let _ = fs::remove_file(&hud_tmp);
-                            let _ = fs::remove_file(&tip_tmp);
-                            return Err(e);
-                        }
-                        if let Err(e) = fs::rename(&hud_tmp, &hud_dst) {
-                            let _ = fs::remove_file(&hud_tmp);
-                            let _ = fs::remove_file(&tip_tmp);
-                            let _ = fs::remove_file(self.marker_path());
-                            return Err(format!("Couldn't write {HUD_FILE}: {e}"));
-                        }
-                        if let Err(e) = fs::rename(&tip_tmp, &tip_dst) {
-                            let _ = fs::remove_file(&tip_tmp);
-                            let rolled_back_hud = match fs::remove_file(&hud_dst) {
-                                Ok(()) => true,
-                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
-                                Err(_) => false,
-                            };
-                            if rolled_back_hud {
-                                let _ = fs::remove_file(self.marker_path());
-                            }
-                            return Err(format!("Couldn't write {TOOLTIP_FILE}: {e}"));
-                        }
-                    }
-                    Some(prior) => {
-                        // Update over existing suite install: write transitional marker covering both
-                        // prior and target hashes, swap both .gui files, then finalize clean v1 marker.
-                        let transitional_prev: Vec<(String, String)> = prior
-                            .prev_files
-                            .iter()
-                            .filter(|(name, hash)| {
-                                let target = if name.eq_ignore_ascii_case(HUD_FILE) {
-                                    hud_hash.as_str()
-                                } else if name.eq_ignore_ascii_case(TOOLTIP_FILE) {
-                                    tip_hash.as_str()
-                                } else {
-                                    ""
-                                };
-                                hash != target
-                            })
-                            .cloned()
-                            .collect();
-                        let transitional_marker =
-                            format_v1_marker(*width, *height, &hud_hash, &tip_hash, &transitional_prev);
-                        if let Err(e) =
-                            write_atomic_in_dir(&self.override_dir, MARKER_FILE, transitional_marker.as_bytes())
-                        {
-                            let _ = fs::remove_file(&hud_tmp);
-                            let _ = fs::remove_file(&tip_tmp);
-                            return Err(e);
-                        }
-                        if let Err(e) = fs::rename(&hud_tmp, &hud_dst) {
-                            let _ = fs::remove_file(&hud_tmp);
-                            let _ = fs::remove_file(&tip_tmp);
-                            return Err(format!("Couldn't write {HUD_FILE}: {e}"));
-                        }
-                        if let Err(e) = fs::rename(&tip_tmp, &tip_dst) {
-                            let _ = fs::remove_file(&tip_tmp);
-                            return Err(format!("Couldn't write {TOOLTIP_FILE}: {e}"));
-                        }
-                        write_atomic_in_dir(&self.override_dir, MARKER_FILE, final_marker.as_bytes())?;
-                    }
-                }
-
-                Ok(HudCommit::Installed { width: *width, height: *height })
-            }
-        }
-    }
-
-    /// Removes verified suite-owned **Override HUD** files before removing the marker, leaving
-    /// foreign-modified `.gui` files and the `Override/` directory intact.
-    pub fn remove_ours(&self) -> Result<bool, String> {
-        match self.read_marker() {
-            MarkerState::Absent => Ok(false),
-            MarkerState::Corrupt => {
-                if !self.existing_managed_files().is_empty() {
-                    return Ok(false);
-                }
-                let marker = self.marker_path();
-                if marker.is_file() {
-                    fs::remove_file(&marker).map_err(|e| format!("Couldn't remove {MARKER_FILE}: {e}"))?;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            MarkerState::Legacy(m) => {
-                let mut removed_any = false;
-                for name in &m.files {
-                    if let Some(path) = self.resolve_existing_file(name) {
-                        if path.is_file() {
-                            fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
-                            removed_any = true;
-                        }
-                    }
-                }
-                let marker = self.marker_path();
-                if fs::symlink_metadata(&marker).is_ok() {
-                    fs::remove_file(&marker).map_err(|e| format!("Couldn't remove {MARKER_FILE}: {e}"))?;
-                    removed_any = true;
-                }
-                Ok(removed_any)
-            }
-            MarkerState::V1(m) => {
-                let mut names: Vec<String> = m.files.iter().map(|f| f.name.clone()).collect();
-                for (pn, _) in &m.prev_files {
-                    if !names.iter().any(|n| n.eq_ignore_ascii_case(pn)) {
-                        names.push(pn.clone());
-                    }
-                }
-                let mut removed_any = false;
-                for name in &names {
-                    if let Some(path) = self.resolve_existing_file(name) {
-                        if matches!(sha256_file(&path), Ok(ref hash) if m.matches_any_hash(name, hash)) {
-                            fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
-                            removed_any = true;
-                        }
-                    }
-                }
-                let marker = self.marker_path();
-                if fs::symlink_metadata(&marker).is_ok() {
-                    fs::remove_file(&marker).map_err(|e| format!("Couldn't remove {MARKER_FILE}: {e}"))?;
-                    removed_any = true;
-                }
-                Ok(removed_any)
-            }
-        }
-    }
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
-fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-    Ok(sha256_bytes(&bytes))
-}
-
-fn format_v1_marker(
-    width: u32,
-    height: u32,
-    hud_hash: &str,
-    tip_hash: &str,
-    prev_files: &[(String, String)],
-) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let header = if prev_files.is_empty() {
-        "# Managed by KotOR Patcher Suite — removed by Full Undo."
-    } else {
-        "# Managed by KotOR Patcher Suite — update in progress; removed by Full Undo."
-    };
-    let _ = writeln!(&mut out, "{header}");
-    let _ = writeln!(&mut out, "version=1");
-    let _ = writeln!(&mut out, "width={width}");
-    let _ = writeln!(&mut out, "height={height}");
-    let _ = writeln!(&mut out, "file={HUD_FILE}:{hud_hash}");
-    let _ = writeln!(&mut out, "file={TOOLTIP_FILE}:{tip_hash}");
-    for (name, hash) in prev_files {
-        let _ = writeln!(&mut out, "prev_file={name}:{hash}");
-    }
-    out
-}
-
-fn is_valid_gui_filename(name: &str) -> bool {
-    if name.is_empty()
-        || name != name.trim()
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains('\0')
-        || name.contains("..")
-        || name.contains(':')
-    {
-        return false;
-    }
-    let lower = name.to_ascii_lowercase();
-    if !lower.ends_with(".gui") || lower.len() <= 4 {
-        return false;
-    }
-    let mut comps = Path::new(name).components();
-    matches!(comps.next(), Some(Component::Normal(c)) if c == name) && comps.next().is_none()
-}
-
-fn is_valid_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn parse_marker(text: &str) -> MarkerState {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
-        return MarkerState::Corrupt;
-    };
-    if first.starts_with('#') || first.contains('=') {
-        parse_v1_marker(text)
-    } else {
-        parse_legacy_marker(text)
-    }
-}
-
-fn parse_legacy_marker(text: &str) -> MarkerState {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let Some(header) = lines.next() else {
-        return MarkerState::Corrupt;
-    };
-    let Some((width, height)) = parse_resolution_token_in_line(header) else {
-        return MarkerState::Corrupt;
-    };
-    let mut files: Vec<String> = Vec::new();
-    for line in lines {
-        if !is_valid_gui_filename(line) {
-            return MarkerState::Corrupt;
-        }
-        if !files.iter().any(|f| f.eq_ignore_ascii_case(line)) {
-            files.push(line.to_string());
-        }
-    }
-    if files.is_empty() {
-        return MarkerState::Corrupt;
-    }
-    MarkerState::Legacy(LegacyMarker { width, height, files })
-}
-
-fn parse_resolution_token_in_line(line: &str) -> Option<(u32, u32)> {
-    for raw in line.split_whitespace() {
-        let token = raw
-            .trim_start_matches(|c: char| matches!(c, '(' | '['))
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']'));
-        let sep = if token.contains('×') {
-            '×'
-        } else if token.contains('X') {
-            'X'
-        } else if token.contains('x') {
-            'x'
-        } else {
-            continue;
-        };
-        let Some((w_str, h_str)) = token.split_once(sep) else { continue };
-        if w_str.is_empty()
-            || h_str.is_empty()
-            || !w_str.bytes().all(|b| b.is_ascii_digit())
-            || !h_str.bytes().all(|b| b.is_ascii_digit())
-        {
-            continue;
-        }
-        if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
-            if w > 0 && h > 0 {
-                return Some((w, h));
-            }
-        }
-    }
-    None
-}
-
-fn parse_v1_marker(text: &str) -> MarkerState {
-    let mut version: Option<u32> = None;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut files: Vec<V1FileEntry> = Vec::new();
-    let mut prev_files: Vec<(String, String)> = Vec::new();
-
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else {
-            return MarkerState::Corrupt;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        match key {
-            "version" => {
-                if version.is_some() || val != "1" {
-                    return MarkerState::Corrupt;
-                }
-                version = Some(1);
-            }
-            "width" => {
-                if width.is_some() {
-                    return MarkerState::Corrupt;
-                }
-                let Ok(w) = val.parse::<u32>() else { return MarkerState::Corrupt };
-                if w == 0 {
-                    return MarkerState::Corrupt;
-                }
-                width = Some(w);
-            }
-            "height" => {
-                if height.is_some() {
-                    return MarkerState::Corrupt;
-                }
-                let Ok(h) = val.parse::<u32>() else { return MarkerState::Corrupt };
-                if h == 0 {
-                    return MarkerState::Corrupt;
-                }
-                height = Some(h);
-            }
-            "file" => {
-                let Some((name, hash)) = val.split_once(':') else {
-                    return MarkerState::Corrupt;
-                };
-                if !is_valid_gui_filename(name) || !is_valid_sha256_hex(hash) {
-                    return MarkerState::Corrupt;
-                }
-                if files.iter().any(|f| f.name.eq_ignore_ascii_case(name)) {
-                    return MarkerState::Corrupt;
-                }
-                files.push(V1FileEntry { name: name.to_string(), target_hash: hash.to_ascii_lowercase() });
-            }
-            "prev_file" => {
-                let Some((name, hash)) = val.split_once(':') else {
-                    return MarkerState::Corrupt;
-                };
-                if !is_valid_gui_filename(name) || !is_valid_sha256_hex(hash) {
-                    return MarkerState::Corrupt;
-                }
-                prev_files.push((name.to_string(), hash.to_ascii_lowercase()));
-            }
-            _ => return MarkerState::Corrupt,
-        }
-    }
-
-    match (version, width, height) {
-        (Some(1), Some(w), Some(h)) if !files.is_empty() => {
-            MarkerState::V1(V1Marker { width: w, height: h, files, prev_files })
-        }
-        _ => MarkerState::Corrupt,
-    }
-}
-
-fn stage_temp_file(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let pid = std::process::id();
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{target_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Couldn't create temporary file for {target_name}: {e}")),
-        }
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write temporary file for {target_name}: {e}"));
-    }
-    Ok(tmp)
-}
-
-fn write_atomic_in_dir(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<(), String> {
-    let tmp = stage_temp_file(dir, target_name, bytes)?;
-    let dst = dir.join(target_name);
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write {target_name}: {e}"));
-    }
-    Ok(())
-}
-
 fn u32_at(d: &[u8], at: usize) -> Result<u32, String> {
     let end = at.checked_add(4).ok_or_else(|| "A game file is cut short.".to_string())?;
     d.get(at..end)
@@ -1458,24 +772,14 @@ fn u16_at(d: &[u8], at: usize) -> Result<u16, String> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+pub(super) mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static TEST_DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-    fn temp_hud_dir(label: &str) -> PathBuf {
-        let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("kotor-hud-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::hud::tests::temp_hud_dir;
 
     /// Writes a synthetic `chitin.key` and one or more `.bif` archives containing GUI resources.
     /// Each entry in `bifs` is `(relative_bif_path, &[(resref, res_type, payload)])`.
-    pub(crate) fn write_key_and_bifs_typed(
-        game: &Path,
+    fn write_key_and_bifs_typed(
+        install_dir: &Path,
         bifs: &[(&str, &[(&str, u16, &[u8])])],
     ) {
         let mut bif_sizes: Vec<u32> = Vec::with_capacity(bifs.len());
@@ -1501,7 +805,7 @@ pub(crate) mod tests {
             for &(_, _, blob) in resources {
                 bif.extend_from_slice(blob);
             }
-            let full_path = game.join(rel_path.replace('\\', "/"));
+            let full_path = install_dir.join(rel_path.replace('\\', "/"));
             if let Some(parent) = full_path.parent() {
                 fs::create_dir_all(parent).unwrap();
             }
@@ -1550,11 +854,11 @@ pub(crate) mod tests {
             key.extend_from_slice(&res_type.to_le_bytes());
             key.extend_from_slice(&res_id.to_le_bytes());
         }
-        fs::write(game.join("chitin.key"), &key).unwrap();
+        fs::write(install_dir.join("chitin.key"), &key).unwrap();
     }
 
     /// Writes a synthetic `chitin.key` and `.bif` archives containing GUI resources (`RESTYPE_GUI`).
-    pub(crate) fn write_key_and_bifs(game: &Path, bifs: &[(&str, &[(&str, &[u8])])]) {
+    fn write_key_and_bifs(install_dir: &Path, bifs: &[(&str, &[(&str, &[u8])])]) {
         let typed_owned: Vec<(&str, Vec<(&str, u16, &[u8])>)> = bifs
             .iter()
             .map(|&(path, entries)| {
@@ -1564,11 +868,11 @@ pub(crate) mod tests {
             .collect();
         let typed_refs: Vec<(&str, &[(&str, u16, &[u8])])> =
             typed_owned.iter().map(|(p, v)| (*p, v.as_slice())).collect();
-        write_key_and_bifs_typed(game, &typed_refs);
+        write_key_and_bifs_typed(install_dir, &typed_refs);
     }
 
     /// Writes minimal valid `chitin.key` and `data/gui.bif` containing `mipc28x6`, `mipc216x12`, and `tooltip6X4`.
-    pub(crate) fn write_synthetic_gui_archives(game: &Path) {
+    pub(crate) fn write_synthetic_gui_archives(install_dir: &Path) {
         let base = minimal_gui_gff(
             [0, 0, 800, 600],
             &[("LBL_PORTRAIT", [10, 10, 80, 80]), ("BTN_ACTION", [700, 520, 80, 60])],
@@ -1579,7 +883,7 @@ pub(crate) mod tests {
         );
         let tooltip = minimal_gui_gff([0, 0, 800, 600], &[]);
         write_key_and_bifs(
-            game,
+            install_dir,
             &[(
                 r"data\gui.bif",
                 &[
@@ -1592,7 +896,7 @@ pub(crate) mod tests {
     }
 
     /// Builds a minimal valid GFF V3.2 `GUI ` buffer with root `EXTENT` and optional `CONTROLS`.
-    pub(crate) fn minimal_gui_gff(root_rect: [i32; 4], controls: &[(&str, [i32; 4])]) -> Vec<u8> {
+    fn minimal_gui_gff(root_rect: [i32; 4], controls: &[(&str, [i32; 4])]) -> Vec<u8> {
         let labels: [&str; 7] = ["EXTENT", "LEFT", "TOP", "WIDTH", "HEIGHT", "CONTROLS", "TAG"];
         let mut structs: Vec<(u32, u32, u32)> = Vec::new();
         let mut fields: Vec<(u32, u32, u32)> = Vec::new();
@@ -2097,492 +1401,6 @@ pub(crate) mod tests {
         missing_res_id[20..24].copy_from_slice(&999u32.to_le_bytes());
         fs::write(dir.join("data/gui.bif"), &missing_res_id).unwrap();
         assert!(HudTemplate::load(&dir).is_err());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn override_store_v1_round_trip_writes_sha256_marker_with_zero_tmp_files_and_cleans_up() {
-        let dir = temp_hud_dir("override-v1-roundtrip");
-        let store = OverrideStore::new(&dir);
-
-        assert_eq!(store.status(), OverrideHudStatus::None);
-        assert!(!dir.join("Override").exists());
-
-        let generated = GeneratedHud {
-            hud_bytes: b"abc".to_vec(),
-            tooltip_bytes: b"hello".to_vec(),
-        };
-        // Known-good SHA-256 digests (independent of production hashing helper)
-        let expected_hud_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let expected_tip_sha = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
-
-        let plan = store.plan_install(1920, 1080, || Ok(generated.clone())).unwrap();
-        // Pre-flight must not touch disk
-        assert!(!dir.join("Override").exists());
-
-        let commit = store.commit_install(&plan).unwrap();
-        assert_eq!(commit, HudCommit::Installed { width: 1920, height: 1080 });
-        assert_eq!(store.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-
-        // Written .gui files match exact bytes
-        assert_eq!(fs::read(dir.join("Override/mipc28x6.gui")).unwrap(), generated.hud_bytes);
-        assert_eq!(fs::read(dir.join("Override/tooltip6X4.gui")).unwrap(), generated.tooltip_bytes);
-
-        // Structured version=1 marker format with comment header and exact SHA-256 entries
-        let marker = fs::read_to_string(dir.join("Override/kotor-widescreen-files.txt")).unwrap();
-        assert!(marker.lines().next().unwrap().starts_with('#'), "expected comment header: {marker}");
-        assert!(marker.lines().any(|l| l == "version=1"), "missing version=1: {marker}");
-        assert!(marker.lines().any(|l| l == "width=1920"), "missing width=1920: {marker}");
-        assert!(marker.lines().any(|l| l == "height=1080"), "missing height=1080: {marker}");
-        assert!(
-            marker.lines().any(|l| l == format!("file=mipc28x6.gui:{expected_hud_sha}")),
-            "missing HUD hash line: {marker}"
-        );
-        assert!(
-            marker.lines().any(|l| l == format!("file=tooltip6X4.gui:{expected_tip_sha}")),
-            "missing tooltip hash line: {marker}"
-        );
-        assert!(!marker.contains("prev_file="), "final marker should not contain prev_file: {marker}");
-
-        // Zero leftover .tmp files in Override/
-        let entries: Vec<String> = fs::read_dir(dir.join("Override"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        assert!(
-            !entries.iter().any(|n| n.ends_with(".tmp")),
-            "found leftover temp files: {entries:?}"
-        );
-
-        // remove_ours deletes verified .gui files and marker while leaving Override/ intact
-        assert!(store.remove_ours().unwrap());
-        assert!(dir.join("Override").is_dir(), "Override/ directory must remain intact");
-        assert!(!dir.join("Override/mipc28x6.gui").exists());
-        assert!(!dir.join("Override/tooltip6X4.gui").exists());
-        assert!(!dir.join("Override/kotor-widescreen-files.txt").exists());
-        assert_eq!(store.status(), OverrideHudStatus::None);
-        assert!(!store.remove_ours().unwrap());
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn override_store_reads_upgrades_and_undoes_legacy_prose_markers() {
-        // Case A: standalone kotor-widescreen prose marker -> status, Incomplete, and upgrade to v1
-        let dir = temp_hud_dir("override-legacy-upgrade");
-        let ov = dir.join("Override");
-        fs::create_dir_all(&ov).unwrap();
-        fs::write(ov.join("mipc28x6.gui"), b"LEGACY_HUD").unwrap();
-        fs::write(ov.join("tooltip6X4.gui"), b"LEGACY_TIP").unwrap();
-        fs::write(
-            ov.join("kotor-widescreen-files.txt"),
-            "Written by KotOR Widescreen for 1920x1080. These files are removed by Undo.\nmipc28x6.gui\ntooltip6X4.gui\n",
-        )
-        .unwrap();
-
-        let store = OverrideStore::new(&dir);
-        assert_eq!(store.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-
-        // Missing one legacy file surfaces Incomplete
-        fs::remove_file(ov.join("tooltip6X4.gui")).unwrap();
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::Incomplete {
-                width: 1920,
-                height: 1080,
-                missing: vec!["tooltip6X4.gui".to_string()],
-            }
-        );
-
-        // Re-applying upgrades cleanly to structured version=1 marker with SHA-256 hashes
-        let new_hud = GeneratedHud {
-            hud_bytes: b"abc".to_vec(),
-            tooltip_bytes: b"hello".to_vec(),
-        };
-        let plan = store.plan_install(2560, 1440, || Ok(new_hud.clone())).unwrap();
-        assert_eq!(store.commit_install(&plan).unwrap(), HudCommit::Installed { width: 2560, height: 1440 });
-        assert_eq!(store.status(), OverrideHudStatus::Installed { width: 2560, height: 1440 });
-        let marker = fs::read_to_string(ov.join("kotor-widescreen-files.txt")).unwrap();
-        assert!(marker.contains("version=1"), "expected upgraded v1 marker: {marker}");
-        assert!(marker.contains("width=2560"));
-        assert!(marker.contains("height=1440"));
-        assert!(marker.contains("file=mipc28x6.gui:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
-        assert!(!marker.contains("prev_file="));
-        let _ = fs::remove_dir_all(&dir);
-
-        // Case B: v0.2.0 suite prose marker -> clean remove_ours leaves Override/ intact
-        let dir2 = temp_hud_dir("override-legacy-undo");
-        let ov2 = dir2.join("Override");
-        fs::create_dir_all(&ov2).unwrap();
-        fs::write(ov2.join("mipc28x6.gui"), b"V020_HUD").unwrap();
-        fs::write(ov2.join("tooltip6X4.gui"), b"V020_TIP").unwrap();
-        fs::write(
-            ov2.join("kotor-widescreen-files.txt"),
-            "Written by KotOR Patcher Suite for 3440x1440. These files are removed by Undo.\r\nmipc28x6.gui\r\ntooltip6X4.gui\r\n",
-        )
-        .unwrap();
-
-        let store2 = OverrideStore::new(&dir2);
-        assert_eq!(store2.status(), OverrideHudStatus::Installed { width: 3440, height: 1440 });
-        assert!(store2.remove_ours().unwrap());
-        assert!(ov2.is_dir());
-        assert!(!ov2.join("mipc28x6.gui").exists());
-        assert!(!ov2.join("tooltip6X4.gui").exists());
-        assert!(!ov2.join("kotor-widescreen-files.txt").exists());
-        assert_eq!(store2.status(), OverrideHudStatus::None);
-        let _ = fs::remove_dir_all(&dir2);
-    }
-
-    #[test]
-    fn override_store_rejects_unsafe_paths_and_handles_corrupt_markers_conservatively() {
-        let valid_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let unsafe_markers: Vec<String> = vec![
-            // Path traversal and directory separators in v1 markers
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=../escape.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=..\\escape.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=sub/mipc28x6.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=sub\\mipc28x6.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=foo..bar.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=C:mipc28x6.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=.gui:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=:{valid_sha}\n"),
-            format!("# header\nversion=1\nwidth=1920\nheight=1080\nfile=swkotor.exe:{valid_sha}\n"),
-            // Path traversal in legacy markers
-            "Written by KotOR Widescreen for 1920x1080.\n../escape.gui\n".into(),
-            "Written by KotOR Widescreen for 1920x1080.\n..\\escape.gui\n".into(),
-            "Written by KotOR Widescreen for 1920x1080.\nsub/mipc28x6.gui\n".into(),
-            "Written by KotOR Widescreen for 1920x1080.\n.gui\n".into(),
-            // Structurally corrupt / unknown version / bad SHA-256 / empty
-            format!("# header\nversion=2\nwidth=1920\nheight=1080\nfile=mipc28x6.gui:{valid_sha}\n"),
-            "# header\nversion=1\nwidth=1920\nheight=1080\nfile=mipc28x6.gui:not_a_sha\n".into(),
-            "# header\nversion=1\nwidth=0\nheight=1080\nfile=mipc28x6.gui:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n".into(),
-            "random unparseable text\n".into(),
-            "".into(),
-        ];
-
-        for (idx, bad_marker) in unsafe_markers.iter().enumerate() {
-            let dir = temp_hud_dir(&format!("override-corrupt-{idx}"));
-            let ov = dir.join("Override");
-            fs::create_dir_all(&ov).unwrap();
-            let escape_target = dir.join("escape.gui");
-            fs::write(&escape_target, b"DO_NOT_DELETE").unwrap();
-            fs::write(ov.join("mipc28x6.gui"), b"abc").unwrap();
-            fs::write(ov.join("kotor-widescreen-files.txt"), bad_marker).unwrap();
-
-            let store = OverrideStore::new(&dir);
-            // With an existing managed .gui file, corrupt/unsafe marker reports ForeignConflict
-            assert_eq!(
-                store.status(),
-                OverrideHudStatus::ForeignConflict {
-                    files: vec!["mipc28x6.gui".to_string()],
-                    has_suite_files: false,
-                },
-                "case {idx} failed status"
-            );
-            // Custom apply refuses in pre-flight and never clobbers the .gui file
-            assert!(
-                store
-                    .plan_install(1920, 1080, || Ok(GeneratedHud {
-                        hud_bytes: b"NEW".to_vec(),
-                        tooltip_bytes: b"TIP".to_vec(),
-                    }))
-                    .is_err(),
-                "case {idx} should refuse custom apply"
-            );
-            // remove_ours never deletes unverified .gui files or escaped parent targets
-            assert!(!store.remove_ours().unwrap(), "case {idx} should not delete anything");
-            assert_eq!(fs::read(&escape_target).unwrap(), b"DO_NOT_DELETE");
-            assert_eq!(fs::read(ov.join("mipc28x6.gui")).unwrap(), b"abc");
-
-            // Once neither managed .gui file exists, corrupt marker is treated as None and can be removed
-            fs::remove_file(ov.join("mipc28x6.gui")).unwrap();
-            assert_eq!(store.status(), OverrideHudStatus::None, "case {idx} with no .gui should be None");
-            assert!(store.remove_ours().unwrap(), "case {idx} should remove bare corrupt marker");
-            assert!(!ov.join("kotor-widescreen-files.txt").exists());
-            assert_eq!(fs::read(&escape_target).unwrap(), b"DO_NOT_DELETE");
-
-            // And a bare corrupt marker can also be overwritten cleanly on apply
-            fs::write(ov.join("kotor-widescreen-files.txt"), bad_marker).unwrap();
-            let plan = store
-                .plan_install(1920, 1080, || {
-                    Ok(GeneratedHud { hud_bytes: b"abc".to_vec(), tooltip_bytes: b"hello".to_vec() })
-                })
-                .unwrap();
-            store.commit_install(&plan).unwrap();
-            assert_eq!(store.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-
-            let _ = fs::remove_dir_all(&dir);
-        }
-
-        // Non-UTF-8 binary marker garbage behaves identically
-        let dir = temp_hud_dir("override-corrupt-binary");
-        let ov = dir.join("Override");
-        fs::create_dir_all(&ov).unwrap();
-        fs::write(ov.join("kotor-widescreen-files.txt"), &[0xFF, 0xFE, 0x00, 0x80]).unwrap();
-        fs::write(ov.join("tooltip6X4.gui"), b"FOREIGN_TIP").unwrap();
-        let store = OverrideStore::new(&dir);
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::ForeignConflict {
-                files: vec!["tooltip6X4.gui".to_string()],
-                has_suite_files: false,
-            }
-        );
-        assert!(!store.remove_ours().unwrap());
-        fs::remove_file(ov.join("tooltip6X4.gui")).unwrap();
-        assert_eq!(store.status(), OverrideHudStatus::None);
-        assert!(store.remove_ours().unwrap());
-        let _ = fs::remove_dir_all(&dir);
-
-        // Case-insensitive valid .GUI filename in legacy marker is accepted
-        let dir2 = temp_hud_dir("override-uppercase-gui");
-        let ov2 = dir2.join("Override");
-        fs::create_dir_all(&ov2).unwrap();
-        fs::write(ov2.join("mipc28x6.gui"), b"H").unwrap();
-        fs::write(ov2.join("tooltip6X4.gui"), b"T").unwrap();
-        fs::write(
-            ov2.join("kotor-widescreen-files.txt"),
-            "Written by KotOR Widescreen for 1920x1080.\nMIPC28X6.GUI\nTOOLTIP6X4.GUI\n",
-        )
-        .unwrap();
-        let store2 = OverrideStore::new(&dir2);
-        assert_eq!(store2.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-        assert!(store2.remove_ours().unwrap());
-        assert_eq!(store2.status(), OverrideHudStatus::None);
-        let _ = fs::remove_dir_all(&dir2);
-    }
-
-    #[test]
-    fn override_store_recovers_from_fresh_install_and_transitional_update_mid_write_crashes() {
-        let hud_a = GeneratedHud {
-            hud_bytes: b"HUD_1920x1080_BYTES".to_vec(),
-            tooltip_bytes: b"TIP_1920x1080_BYTES".to_vec(),
-        };
-        let hud_b = GeneratedHud {
-            hud_bytes: b"HUD_2560x1440_BYTES".to_vec(),
-            tooltip_bytes: b"TIP_2560x1440_BYTES".to_vec(),
-        };
-
-        // --- Part 1: Fresh-install mid-write crash states (marker written first -> Incomplete, zero lockout) ---
-        let dir = temp_hud_dir("override-fresh-crash");
-        let store = OverrideStore::new(&dir);
-        let plan_a = store.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
-        store.commit_install(&plan_a).unwrap();
-
-        // Simulate crash after placing mipc28x6.gui but before placing tooltip6X4.gui
-        fs::remove_file(dir.join("Override/tooltip6X4.gui")).unwrap();
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::Incomplete {
-                width: 1920,
-                height: 1080,
-                missing: vec!["tooltip6X4.gui".to_string()],
-            }
-        );
-        // Repairs cleanly with zero foreign-mod lockout
-        let repair_plan = store.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
-        store.commit_install(&repair_plan).unwrap();
-        assert_eq!(store.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-
-        // Simulate crash right after writing marker before either .gui rename
-        fs::remove_file(dir.join("Override/mipc28x6.gui")).unwrap();
-        fs::remove_file(dir.join("Override/tooltip6X4.gui")).unwrap();
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::Incomplete {
-                width: 1920,
-                height: 1080,
-                missing: vec!["mipc28x6.gui".to_string(), "tooltip6X4.gui".to_string()],
-            }
-        );
-        assert!(store.remove_ours().unwrap());
-        assert_eq!(store.status(), OverrideHudStatus::None);
-        let _ = fs::remove_dir_all(&dir);
-
-        // --- Part 2: Fresh-install in-process rename failure rolls back newly placed .gui + marker + .tmp ---
-        let dir_rb = temp_hud_dir("override-fresh-rollback");
-        let store_rb = OverrideStore::new(&dir_rb);
-        let plan_rb = store_rb.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
-        // Inject a directory collision on the 2nd file between plan and commit so rename #1 succeeds and rename #2 fails
-        fs::create_dir_all(dir_rb.join("Override/tooltip6X4.gui")).unwrap();
-        assert!(store_rb.commit_install(&plan_rb).is_err());
-        // Newly placed mipc28x6.gui, marker, and all .tmp files must be rolled back / cleaned up
-        assert!(!dir_rb.join("Override/mipc28x6.gui").exists(), "fresh rollback must remove mipc28x6.gui");
-        assert!(!dir_rb.join("Override/kotor-widescreen-files.txt").exists(), "fresh rollback must remove marker");
-        let leftovers: Vec<String> = fs::read_dir(dir_rb.join("Override"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        assert!(!leftovers.iter().any(|n| n.ends_with(".tmp")), "leftover .tmp files: {leftovers:?}");
-        let _ = fs::remove_dir_all(&dir_rb);
-
-        // --- Part 3: Two-phase transitional update mid-write crash state (1 new hash + 1 prior hash) ---
-        let dir_tr = temp_hud_dir("override-transitional-crash");
-        let store_tr = OverrideStore::new(&dir_tr);
-        let plan_init = store_tr.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
-        store_tr.commit_install(&plan_init).unwrap();
-
-        // Plan an update to 2560x1440, then force rename #2 (tooltip6X4.gui) to fail so the real
-        // transitional marker written by commit_install stays on disk after rename #1 succeeds.
-        let plan_upd = store_tr.plan_install(2560, 1440, || Ok(hud_b.clone())).unwrap();
-        fs::remove_file(dir_tr.join("Override/tooltip6X4.gui")).unwrap();
-        fs::create_dir_all(dir_tr.join("Override/tooltip6X4.gui")).unwrap();
-        assert!(store_tr.commit_install(&plan_upd).is_err());
-
-        // Zero leftover .tmp files even after failed commit
-        let leftovers_tr: Vec<String> = fs::read_dir(dir_tr.join("Override"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .collect();
-        assert!(!leftovers_tr.iter().any(|n| n.ends_with(".tmp")), "leftover .tmp files: {leftovers_tr:?}");
-
-        // Restore the prior tooltip6X4.gui bytes in place of the test blocker to represent a hard
-        // crash right between renaming mipc28x6.gui (new hash) and tooltip6X4.gui (prior hash).
-        fs::remove_dir(dir_tr.join("Override/tooltip6X4.gui")).unwrap();
-        fs::write(dir_tr.join("Override/tooltip6X4.gui"), &hud_a.tooltip_bytes).unwrap();
-
-        // Marker on disk is transitional (accepted both prior and target hashes) -> NOT ForeignConflict!
-        assert_eq!(fs::read(dir_tr.join("Override/mipc28x6.gui")).unwrap(), hud_b.hud_bytes);
-        assert_eq!(fs::read(dir_tr.join("Override/tooltip6X4.gui")).unwrap(), hud_a.tooltip_bytes);
-        let transitional_marker = fs::read_to_string(dir_tr.join("Override/kotor-widescreen-files.txt")).unwrap();
-        assert!(
-            transitional_marker.contains("prev_file="),
-            "expected transitional marker with prior hashes: {transitional_marker}"
-        );
-        assert_eq!(
-            store_tr.status(),
-            OverrideHudStatus::Incomplete {
-                width: 2560,
-                height: 1440,
-                missing: vec!["tooltip6X4.gui".to_string()],
-            }
-        );
-
-        // Save a copy of the crash state to also test remove_ours on the transitional state
-        let dir_tr_undo = temp_hud_dir("override-transitional-undo");
-        fs::create_dir_all(dir_tr_undo.join("Override")).unwrap();
-        for name in ["mipc28x6.gui", "tooltip6X4.gui", "kotor-widescreen-files.txt"] {
-            fs::copy(dir_tr.join("Override").join(name), dir_tr_undo.join("Override").join(name)).unwrap();
-        }
-
-        // Recovery via apply succeeds cleanly and finalizes to a clean v1 marker without prev_file
-        let recover_plan = store_tr.plan_install(2560, 1440, || Ok(hud_b.clone())).unwrap();
-        assert_eq!(
-            store_tr.commit_install(&recover_plan).unwrap(),
-            HudCommit::Installed { width: 2560, height: 1440 }
-        );
-        assert_eq!(store_tr.status(), OverrideHudStatus::Installed { width: 2560, height: 1440 });
-        let final_marker = fs::read_to_string(dir_tr.join("Override/kotor-widescreen-files.txt")).unwrap();
-        assert!(!final_marker.contains("prev_file="), "final marker must drop prev_file: {final_marker}");
-
-        // Recovery via remove_ours removes BOTH the new-hash file and the prior-hash file plus marker
-        let store_tr_undo = OverrideStore::new(&dir_tr_undo);
-        assert!(store_tr_undo.remove_ours().unwrap());
-        assert!(!dir_tr_undo.join("Override/mipc28x6.gui").exists());
-        assert!(!dir_tr_undo.join("Override/tooltip6X4.gui").exists());
-        assert!(!dir_tr_undo.join("Override/kotor-widescreen-files.txt").exists());
-        assert_eq!(store_tr_undo.status(), OverrideHudStatus::None);
-
-        let _ = fs::remove_dir_all(&dir_tr);
-        let _ = fs::remove_dir_all(&dir_tr_undo);
-    }
-
-    #[test]
-    fn override_store_protects_post_install_foreign_overwrites_on_plan_and_remove() {
-        let dir = temp_hud_dir("override-foreign-sha");
-        let ov = dir.join("Override");
-        let store = OverrideStore::new(&dir);
-
-        let suite_hud = GeneratedHud {
-            hud_bytes: b"SUITE_HUD_1920".to_vec(),
-            tooltip_bytes: b"SUITE_TIP_1920".to_vec(),
-        };
-        let plan = store.plan_install(1920, 1080, || Ok(suite_hud.clone())).unwrap();
-        store.commit_install(&plan).unwrap();
-        assert_eq!(store.status(), OverrideHudStatus::Installed { width: 1920, height: 1080 });
-        assert!(store.status().has_suite_files());
-
-        // Player drops a third-party HUD mod over mipc28x6.gui without deleting the marker
-        fs::write(ov.join("mipc28x6.gui"), b"THIRD_PARTY_MOD_HUD").unwrap();
-
-        // Status detects SHA-256 mismatch as ForeignConflict while noting suite files are still present
-        let st = store.status();
-        assert_eq!(
-            st,
-            OverrideHudStatus::ForeignConflict {
-                files: vec!["mipc28x6.gui".to_string()],
-                has_suite_files: true,
-            }
-        );
-        assert!(st.has_suite_files());
-
-        // Custom-resolution plan_install refuses BEFORE calling generate_hud
-        let mut generator_called = false;
-        let err = store
-            .plan_install(2560, 1440, || {
-                generator_called = true;
-                Ok(GeneratedHud { hud_bytes: b"NEW".to_vec(), tooltip_bytes: b"NEW".to_vec() })
-            })
-            .err()
-            .expect("custom apply must fail on SHA-256 foreign conflict");
-        assert!(!generator_called, "pre-flight conflict must abort before generating HUD bytes");
-        assert!(err.contains("mipc28x6.gui"), "error must name conflicting file: {err}");
-        assert!(err.contains("another mod"), "error must mention foreign mod: {err}");
-        assert_eq!(fs::read(ov.join("mipc28x6.gui")).unwrap(), b"THIRD_PARTY_MOD_HUD");
-
-        // Built-in HUD plan succeeds even during ForeignConflict and commit removes only verified suite files + marker
-        let builtin_plan = store
-            .plan_install(1024, 768, || unreachable!("built-in HUD must not invoke generator"))
-            .unwrap();
-        assert_eq!(
-            store.commit_install(&builtin_plan).unwrap(),
-            HudCommit::RemovedForBuiltin { width: 1024, height: 768, removed_any: true }
-        );
-
-        // Foreign-modified mipc28x6.gui and Override/ dir remain intact; verified tooltip6X4.gui and marker are gone
-        assert!(ov.is_dir());
-        assert_eq!(fs::read(ov.join("mipc28x6.gui")).unwrap(), b"THIRD_PARTY_MOD_HUD");
-        assert!(!ov.join("tooltip6X4.gui").exists());
-        assert!(!ov.join("kotor-widescreen-files.txt").exists());
-
-        // Status now reports pure foreign conflict (has_suite_files = false) and remove_ours is a no-op
-        let after = store.status();
-        assert_eq!(
-            after,
-            OverrideHudStatus::ForeignConflict {
-                files: vec!["mipc28x6.gui".to_string()],
-                has_suite_files: false,
-            }
-        );
-        assert!(!after.has_suite_files());
-        assert!(!store.remove_ours().unwrap());
-        assert_eq!(fs::read(ov.join("mipc28x6.gui")).unwrap(), b"THIRD_PARTY_MOD_HUD");
-
-        // Direct remove_ours also protects both foreign-modified files while removing suite marker
-        fs::remove_file(ov.join("mipc28x6.gui")).unwrap();
-        let p2 = store.plan_install(1920, 1080, || Ok(suite_hud.clone())).unwrap();
-        store.commit_install(&p2).unwrap();
-        fs::write(ov.join("mipc28x6.gui"), b"MOD_A").unwrap();
-        fs::write(ov.join("tooltip6X4.gui"), b"MOD_B").unwrap();
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::ForeignConflict {
-                files: vec!["mipc28x6.gui".to_string(), "tooltip6X4.gui".to_string()],
-                has_suite_files: true,
-            }
-        );
-        assert!(store.remove_ours().unwrap());
-        assert_eq!(fs::read(ov.join("mipc28x6.gui")).unwrap(), b"MOD_A");
-        assert_eq!(fs::read(ov.join("tooltip6X4.gui")).unwrap(), b"MOD_B");
-        assert!(!ov.join("kotor-widescreen-files.txt").exists());
-        assert_eq!(
-            store.status(),
-            OverrideHudStatus::ForeignConflict {
-                files: vec!["mipc28x6.gui".to_string(), "tooltip6X4.gui".to_string()],
-                has_suite_files: false,
-            }
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }

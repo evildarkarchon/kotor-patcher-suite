@@ -922,7 +922,7 @@ impl SuiteApp {
                             can_apply_ws,
                             theme::primary_button(&format!("Apply Suite ({w}×{h})"), ui.available_width()),
                         )
-                        .on_hover_text("Applies Widescreen patches, Override HUD (or removes it for Built-in HUD sizes), swkotor.ini, plus Pazaak and opted-in stability fixes.")
+                        .on_hover_text("Applies Widescreen patches, Override HUD (or removes it for Built-in HUD sizes), swkotor.ini, plus Pazaak and opted-in stability patches.")
                         .clicked()
                     {
                         self.apply_widescreen_workflow(true);

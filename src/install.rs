@@ -5,7 +5,7 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
-use crate::hud::{HudCommit, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
+use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
 use crate::ini::{self, ScreenSettings};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::PatchHistory;
@@ -237,7 +237,7 @@ impl GameInstall {
         let target_hud_size = req.screen.as_ref().map(|s| (s.width, s.height)).or(req.hud_size);
 
         let mut skipped_no_resolution = false;
-        let hud_plan = if includes_hud_routing {
+        let hud_plan: Option<HudPlan> = if includes_hud_routing {
             match target_hud_size {
                 Some((w, h)) => Some(self.override_store.plan_install(w, h, || {
                     self.hud_template()?.generate(w, h)
