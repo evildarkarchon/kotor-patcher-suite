@@ -758,6 +758,115 @@ mod imp {
 }
 
 #[cfg(test)]
+type WriteHook = Box<dyn FnMut(&[(u32, u32)])>;
+
+#[cfg(test)]
+struct MockDrsState {
+    profile: RawProfile,
+    read_error: Option<String>,
+    write_error: Option<String>,
+    readback_override: Option<RawProfile>,
+    write_calls: Vec<Vec<(u32, u32)>>,
+    on_write: Option<WriteHook>,
+}
+
+/// In-memory [`DrsBackend`] test double for deterministic **NVIDIA Driver Profile** tests.
+///
+/// Cloning shares the underlying state so callers can retain a handle to inspect writes or
+/// current profile state after passing a clone into [`NvidiaProfile::new`].
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct MockDrsAdapter {
+    state: std::rc::Rc<std::cell::RefCell<MockDrsState>>,
+}
+
+#[cfg(test)]
+impl MockDrsAdapter {
+    pub(crate) fn without_profile() -> Self {
+        Self::from_raw(RawProfile::default())
+    }
+
+    pub(crate) fn with_profile(entries: &[(u32, u32)]) -> Self {
+        let mut settings = BTreeMap::new();
+        for &(id, val) in entries {
+            settings.insert(id, val);
+        }
+        Self::from_raw(RawProfile { has_profile: true, settings })
+    }
+
+    pub(crate) fn from_raw(profile: RawProfile) -> Self {
+        Self {
+            state: std::rc::Rc::new(std::cell::RefCell::new(MockDrsState {
+                profile,
+                read_error: None,
+                write_error: None,
+                readback_override: None,
+                write_calls: Vec::new(),
+                on_write: None,
+            })),
+        }
+    }
+
+    pub(crate) fn with_read_error(self, err: impl Into<String>) -> Self {
+        self.state.borrow_mut().read_error = Some(err.into());
+        self
+    }
+
+    pub(crate) fn with_write_error(self, err: impl Into<String>) -> Self {
+        self.state.borrow_mut().write_error = Some(err.into());
+        self
+    }
+
+    pub(crate) fn with_readback(self, readback: RawProfile) -> Self {
+        self.state.borrow_mut().readback_override = Some(readback);
+        self
+    }
+
+    pub(crate) fn with_on_write(self, hook: impl FnMut(&[(u32, u32)]) + 'static) -> Self {
+        self.state.borrow_mut().on_write = Some(Box::new(hook));
+        self
+    }
+
+    pub(crate) fn write_calls(&self) -> Vec<Vec<(u32, u32)>> {
+        self.state.borrow().write_calls.clone()
+    }
+
+    pub(crate) fn current_profile(&self) -> RawProfile {
+        self.state.borrow().profile.clone()
+    }
+}
+
+#[cfg(test)]
+impl DrsBackend for MockDrsAdapter {
+    fn read_profile(&self) -> Result<RawProfile, String> {
+        let st = self.state.borrow();
+        if let Some(err) = &st.read_error {
+            return Err(err.clone());
+        }
+        Ok(st.profile.clone())
+    }
+
+    fn write_settings(&self, values: &[(u32, u32)]) -> Result<RawProfile, String> {
+        let mut st = self.state.borrow_mut();
+        st.write_calls.push(values.to_vec());
+        if let Some(hook) = st.on_write.as_mut() {
+            hook(values);
+        }
+        if let Some(err) = &st.write_error {
+            return Err(err.clone());
+        }
+        st.profile.has_profile = true;
+        for &(id, val) in values {
+            st.profile.settings.insert(id, val);
+        }
+        if let Some(readback) = st.readback_override.take() {
+            return Ok(readback);
+        }
+        Ok(st.profile.clone())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
@@ -774,74 +883,6 @@ mod tests {
         dir
     }
 
-    struct MockDrsState {
-        profile: RawProfile,
-        read_error: Option<String>,
-        write_error: Option<String>,
-        readback_override: Option<RawProfile>,
-        write_calls: Vec<Vec<(u32, u32)>>,
-        on_write: Option<Box<dyn FnMut(&[(u32, u32)])>>,
-    }
-
-    struct MockDrsAdapter {
-        state: RefCell<MockDrsState>,
-    }
-
-    impl MockDrsAdapter {
-        fn without_profile() -> Self {
-            Self::from_raw(RawProfile::default())
-        }
-
-        fn with_profile(entries: &[(u32, u32)]) -> Self {
-            let mut settings = BTreeMap::new();
-            for &(id, val) in entries {
-                settings.insert(id, val);
-            }
-            Self::from_raw(RawProfile { has_profile: true, settings })
-        }
-
-        fn from_raw(profile: RawProfile) -> Self {
-            Self {
-                state: RefCell::new(MockDrsState {
-                    profile,
-                    read_error: None,
-                    write_error: None,
-                    readback_override: None,
-                    write_calls: Vec::new(),
-                    on_write: None,
-                }),
-            }
-        }
-
-        fn with_read_error(self, err: impl Into<String>) -> Self {
-            self.state.borrow_mut().read_error = Some(err.into());
-            self
-        }
-
-        fn with_write_error(self, err: impl Into<String>) -> Self {
-            self.state.borrow_mut().write_error = Some(err.into());
-            self
-        }
-
-        fn with_readback(self, readback: RawProfile) -> Self {
-            self.state.borrow_mut().readback_override = Some(readback);
-            self
-        }
-
-        fn with_on_write(self, hook: impl FnMut(&[(u32, u32)]) + 'static) -> Self {
-            self.state.borrow_mut().on_write = Some(Box::new(hook));
-            self
-        }
-
-        fn write_calls(&self) -> Vec<Vec<(u32, u32)>> {
-            self.state.borrow().write_calls.clone()
-        }
-
-        fn current_profile(&self) -> RawProfile {
-            self.state.borrow().profile.clone()
-        }
-    }
-
     fn list_tmp_files(dir: &Path) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
         entries
@@ -849,35 +890,6 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".tmp")))
             .collect()
-    }
-
-    impl DrsBackend for MockDrsAdapter {
-        fn read_profile(&self) -> Result<RawProfile, String> {
-            let st = self.state.borrow();
-            if let Some(err) = &st.read_error {
-                return Err(err.clone());
-            }
-            Ok(st.profile.clone())
-        }
-
-        fn write_settings(&self, values: &[(u32, u32)]) -> Result<RawProfile, String> {
-            let mut st = self.state.borrow_mut();
-            st.write_calls.push(values.to_vec());
-            if let Some(hook) = st.on_write.as_mut() {
-                hook(values);
-            }
-            if let Some(err) = &st.write_error {
-                return Err(err.clone());
-            }
-            st.profile.has_profile = true;
-            for &(id, val) in values {
-                st.profile.settings.insert(id, val);
-            }
-            if let Some(readback) = st.readback_override.take() {
-                return Ok(readback);
-            }
-            Ok(st.profile.clone())
-        }
     }
 
     #[test]
