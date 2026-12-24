@@ -2,7 +2,9 @@
 //! - `last-game-dir.txt`: remembered **Game Installation** path
 //! - `play-with.txt`: optional/experimental patch slugs included in Apply Suite
 //! - `history.txt`: canonical UTC **Patch History** for **Crash Report** correlation
-//! - `nvidia-undo.txt`: pre-change NVIDIA driver settings
+//!
+//! Also exposes crate-internal `app_dir` / `legacy_dir` helpers for `crate::nvidia`, which
+//! owns the `nvidia-undo.txt` **Driver Undo Snapshot** lifecycle.
 
 use std::fs;
 use std::path::PathBuf;
@@ -359,43 +361,6 @@ fn parse_history_lines(
         if let Some(utc) = utc {
             out.push(HistoryEntry { utc, summary: summary.to_string() });
         }
-    }
-}
-
-fn nvidia_undo_file() -> Option<PathBuf> {
-    let primary = path_in_app("nvidia-undo.txt")?;
-    if primary.exists() {
-        return Some(primary);
-    }
-    if let Some(legacy) = legacy_dir().map(|d| d.join("nvidia-undo.txt")) {
-        if legacy.exists() {
-            return Some(legacy);
-        }
-    }
-    Some(primary)
-}
-
-pub fn has_nvidia_undo() -> bool {
-    nvidia_undo_file().is_some_and(|f| f.exists())
-}
-
-#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
-pub fn save_nvidia_undo(text: &str) -> Result<(), String> {
-    write_app_file("nvidia-undo.txt", text)
-}
-
-#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
-pub fn load_nvidia_undo() -> Option<String> {
-    fs::read_to_string(nvidia_undo_file()?).ok()
-}
-
-#[allow(dead_code)] // Removed in #16 when Stability tab migrates to NvidiaProfile
-pub fn clear_nvidia_undo() {
-    if let Some(f) = path_in_app("nvidia-undo.txt") {
-        let _ = fs::remove_file(f);
-    }
-    if let Some(f) = legacy_dir().map(|d| d.join("nvidia-undo.txt")) {
-        let _ = fs::remove_file(f);
     }
 }
 

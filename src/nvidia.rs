@@ -9,9 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-// Temporary public constants retained for existing CLI/UI callers ahead of #16.
-pub const THREADED_OPTIMIZATION: u32 = 0x20C1_221E;
-pub const PRESENT_METHOD: u32 = 0x20D6_90F8;
+const THREADED_OPTIMIZATION: u32 = 0x20C1_221E;
+const PRESENT_METHOD: u32 = 0x20D6_90F8;
 
 const UNDO_FILE_NAME: &str = "nvidia-undo.txt";
 
@@ -101,7 +100,6 @@ impl DrsBackend for NvapiAdapter {
 }
 
 /// Status of a single managed OpenGL setting in the `swkotor.exe` **NVIDIA Driver Profile**.
-#[allow(dead_code)] // Fields consumed by UI/CLI callers in #16
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingStatus {
     pub label: &'static str,
@@ -111,7 +109,6 @@ pub struct SettingStatus {
 }
 
 /// On-disk state of the **Driver Undo Snapshot** (`nvidia-undo.txt`).
-#[allow(dead_code)] // Variants consumed by UI/CLI callers in #16
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UndoState {
     /// No **Driver Undo Snapshot** file exists on disk (primary or legacy).
@@ -124,7 +121,6 @@ pub enum UndoState {
 
 /// Structured status of the machine-wide `swkotor.exe` **NVIDIA Driver Profile** and its
 /// **Driver Undo Snapshot**.
-#[allow(dead_code)] // Fields consumed by UI/CLI callers in #16
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NvidiaStatus {
     pub has_profile: bool,
@@ -134,7 +130,6 @@ pub struct NvidiaStatus {
 
 impl NvidiaStatus {
     /// Returns `true` when every managed setting is currently set to its old-game-safe value.
-    #[allow(dead_code)] // Consumed by UI/CLI callers in #16
     pub fn is_safe(&self) -> bool {
         !self.settings.is_empty() && self.settings.iter().all(|s| s.is_safe)
     }
@@ -195,7 +190,6 @@ impl<B: DrsBackend> NvidiaProfile<B> {
     }
 
     /// Queries the current **NVIDIA Driver Profile** settings and **Driver Undo Snapshot** state.
-    #[allow(dead_code)] // Consumed by UI/CLI callers in #16
     pub fn status(&self) -> Result<NvidiaStatus, String> {
         let raw = self.backend.read_profile()?;
         let settings = MANAGED_SETTINGS
@@ -516,22 +510,7 @@ fn stage_undo_temp_file(primary: &Path, bytes: &[u8]) -> Result<PathBuf, String>
     Ok(tmp)
 }
 
-/// Temporary compatibility status view retained ahead of #16.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Status {
-    pub has_profile: bool,
-    pub threaded: Option<u32>,
-    pub present: Option<u32>,
-}
-
-impl Status {
-    pub fn is_safe(&self) -> bool {
-        self.threaded == Some(2) && self.present == Some(0)
-    }
-}
-
-/// Formats a managed NVAPI setting value for display. Temporarily public ahead of #16.
-pub fn describe(id: u32, value: Option<u32>) -> String {
+fn describe(id: u32, value: Option<u32>) -> String {
     match (id, value) {
         (_, None) => "Not set (driver default: auto)".into(),
         (THREADED_OPTIMIZATION, Some(0)) => "Auto".into(),
@@ -542,40 +521,6 @@ pub fn describe(id: u32, value: Option<u32>) -> String {
         (PRESENT_METHOD, Some(2)) => "Auto".into(),
         (_, Some(v)) => format!("Value {v}"),
     }
-}
-
-/// Temporary thin forwarding shim delegating to [`NvidiaProfile::default_system`]; removed in #16.
-pub fn read_status() -> Result<Status, String> {
-    let profile = NvidiaProfile::default_system();
-    let raw = profile.backend.read_profile()?;
-    Ok(Status {
-        has_profile: raw.has_profile,
-        threaded: raw.setting(THREADED_OPTIMIZATION),
-        present: raw.setting(PRESENT_METHOD),
-    })
-}
-
-/// Temporary thin forwarding shim delegating to [`NvidiaProfile::default_system`]; removed in #16.
-pub fn make_safe() -> Result<String, String> {
-    let out = NvidiaProfile::default_system().apply_safe()?;
-    if !out.changed {
-        return Ok("NVIDIA profile for swkotor.exe already has safe settings applied.".into());
-    }
-    let mut msg = "NVIDIA profile updated: Threaded optimization = Off, OpenGL present = Prefer native for swkotor.exe.".to_string();
-    if let Some(warn) = out.undo_warning {
-        msg.push_str(&format!(" Warning: {warn}"));
-    }
-    Ok(msg)
-}
-
-/// Temporary thin forwarding shim delegating to [`NvidiaProfile::default_system`]; removed in #16.
-pub fn put_back() -> Result<String, String> {
-    let out = NvidiaProfile::default_system().restore()?;
-    let mut msg = "Restored previous NVIDIA driver settings for swkotor.exe.".to_string();
-    if let Some(warn) = out.undo_warning {
-        msg.push_str(&format!(" Warning: {warn}"));
-    }
-    Ok(msg)
 }
 
 #[cfg(windows)]
