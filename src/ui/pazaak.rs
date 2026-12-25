@@ -8,11 +8,27 @@ use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 
+enum Action {
+    TogglePatch(PatchId, bool),
+    ApplyPazaakAll(bool),
+}
+
 pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
+    let Some(action) = render(state, ui) else {
+        return;
+    };
+    match action {
+        Action::TogglePatch(id, on) => state.toggle_single_patch(id, on),
+        Action::ApplyPazaakAll(enable) => state.apply_pazaak_all(enable),
+    }
+    ui.ctx().request_repaint();
+}
+
+fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
+    let mut action = None;
+
     // --- Card 1: Overview & Pazaak Patches ---
     let view = state.pazaak_view();
-    let mut pending_toggle: Option<(PatchId, bool)> = None;
-    let mut pending_pazaak_all: Option<bool> = None;
 
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -59,7 +75,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                                     egui::Checkbox::new(&mut on, RichText::new(meta.short_name).size(14.0).strong()),
                                 );
                                 if resp.changed() {
-                                    pending_toggle = Some((id, on));
+                                    action = Some(Action::TogglePatch(id, on));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     theme::pill(ui, st.label(), theme::state_color(st));
@@ -88,20 +104,13 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(view.can_apply, theme::primary_button(view.apply_label, 210.0)).clicked() {
-                pending_pazaak_all = Some(true);
+                action = Some(Action::ApplyPazaakAll(true));
             }
             if ui.add_enabled(view.can_restore, theme::secondary_button("Restore Pazaak Only", 175.0)).clicked() {
-                pending_pazaak_all = Some(false);
+                action = Some(Action::ApplyPazaakAll(false));
             }
         });
     });
-
-    if let Some((id, on)) = pending_toggle {
-        state.toggle_single_patch(id, on);
-    }
-    if let Some(enable) = pending_pazaak_all {
-        state.apply_pazaak_all(enable);
-    }
 
     ui.add_space(12.0);
 
@@ -158,6 +167,8 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 });
             });
     });
+
+    action
 }
 
 fn draw_turn_order_diagram(ui: &mut egui::Ui) {

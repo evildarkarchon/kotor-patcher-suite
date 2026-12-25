@@ -1,190 +1,198 @@
 //! Thin Widescreen & Edge-Anchored HUD view.
 //!
-//! Renders solely from immutable [`DesktopState::display`], [`DesktopState::widescreen_view`],
-//! and [`DesktopState::active_hud_preview`], dispatching explicit commands after read borrows end.
+//! Renders solely from immutable [`DesktopState::widescreen_view`] and
+//! [`DesktopState::hud_preview`], dispatching explicit commands after read borrows end.
 
-use crate::desktop::{DesktopState, PreviewMode, RefreshSafety};
+use crate::desktop::{ActiveHudPreview, DesktopState, PreviewMode, RefreshSafety};
 use crate::hud::{ControlKind, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
 use std::borrow::Cow;
 
+enum Action {
+    SetOnlyWide(bool),
+    SelectResolution(u32, u32),
+    SetRefresh(u32),
+    ResetSafeRefresh,
+    SetFullscreen(bool),
+    SetPreviewMode(PreviewMode),
+    TogglePatch(PatchId, bool),
+    ApplyWidescreen,
+    RestoreWidescreenOnly,
+}
+
 pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
+    let Some(action) = render(state, ui) else {
+        return;
+    };
+    match action {
+        Action::SetOnlyWide(only_wide) => state.set_only_wide(only_wide),
+        Action::SelectResolution(w, h) => state.select_resolution(w, h),
+        Action::SetRefresh(hz) => state.set_refresh(hz),
+        Action::ResetSafeRefresh => state.reset_safe_refresh(),
+        Action::SetFullscreen(fs) => state.set_fullscreen(fs),
+        Action::SetPreviewMode(mode) => state.set_preview_mode(mode),
+        Action::TogglePatch(id, on) => state.toggle_single_patch(id, on),
+        Action::ApplyWidescreen => state.apply_widescreen(),
+        Action::RestoreWidescreenOnly => state.restore_widescreen_only(),
+    }
+    ui.ctx().request_repaint();
+}
+
+fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
+    let mut action = None;
+    let view = state.widescreen_view();
+    let disp = view.display;
+    let selected_size = disp.selected_size();
+
     // --- Card 1: Display Configuration ---
-    let mut next_only_wide: Option<bool> = None;
-    let mut next_refresh: Option<u32> = None;
-    let mut next_fullscreen: Option<bool> = None;
-    let mut next_resolution: Option<(u32, u32)> = None;
-    let mut reset_refresh = false;
-
-    {
-        let disp = state.display();
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    theme::section_header(
-                        ui,
-                        "Display & Resolution",
-                        Some("Pick any 32-bit mode your monitor offers. The 3D camera natively uses Hor+ widescreen."),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if let Some((dw, dh, dhz)) = disp.desktop() {
-                        theme::pill(ui, &format!("Desktop: {dw}×{dh} @ {dhz} Hz"), theme::CYAN);
-                    }
-                });
-            });
-
-            // Filter bar + refresh / fullscreen controls
-            ui.horizontal_wrapped(|ui| {
-                let mut only_wide = disp.only_wide();
-                let wide_changed = ui
-                    .selectable_value(&mut only_wide, true, "Widescreen (16:9 / 16:10 / Ultrawide)")
-                    .changed();
-                let all_changed = ui.selectable_value(&mut only_wide, false, "All Monitor Modes").changed();
-                if wide_changed || all_changed {
-                    next_only_wide = Some(only_wide);
-                }
-                ui.separator();
-
-                ui.label(RichText::new("Refresh:").color(theme::MUTED));
-                let mut selected_refresh = disp.refresh_hz();
-                egui::ComboBox::from_id_salt("ws_hz")
-                    .selected_text(format!("{} Hz", disp.refresh_hz()))
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        for opt in disp.refresh_options() {
-                            let label = match opt.safety {
-                                RefreshSafety::Recommended => format!("{} Hz (recommended)", opt.hz),
-                                RefreshSafety::HighRisk => format!("{} Hz (may crash)", opt.hz),
-                                RefreshSafety::Standard => format!("{} Hz", opt.hz),
-                            };
-                            if ui.selectable_value(&mut selected_refresh, opt.hz, label).changed() {
-                                next_refresh = Some(selected_refresh);
-                            }
-                        }
-                    });
-
-                ui.separator();
-                let mut fullscreen = disp.effective_fullscreen();
-                let fs_changed = ui.radio_value(&mut fullscreen, true, "Full screen").changed();
-                let win_resp = ui.add_enabled_ui(disp.windowed_ok(), |ui| {
-                    ui.radio_value(&mut fullscreen, false, "Windowed").changed()
-                });
-                win_resp.response.on_disabled_hover_text(
-                    "KotOR only honors windowed mode when the desktop is strictly larger than the chosen resolution in both dimensions.",
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                theme::section_header(
+                    ui,
+                    "Display & Resolution",
+                    Some("Pick any 32-bit mode your monitor offers. The 3D camera natively uses Hor+ widescreen."),
                 );
-                if fs_changed || win_resp.inner {
-                    next_fullscreen = Some(fullscreen);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if let Some((dw, dh, dhz)) = disp.desktop() {
+                    theme::pill(ui, &format!("Desktop: {dw}×{dh} @ {dhz} Hz"), theme::CYAN);
                 }
             });
+        });
 
-            ui.add_space(6.0);
+        // Filter bar + refresh / fullscreen controls
+        ui.horizontal_wrapped(|ui| {
+            let mut only_wide = disp.only_wide();
+            let wide_changed = ui
+                .selectable_value(&mut only_wide, true, "Widescreen (16:9 / 16:10 / Ultrawide)")
+                .changed();
+            let all_changed = ui.selectable_value(&mut only_wide, false, "All Monitor Modes").changed();
+            if wide_changed || all_changed {
+                action = Some(Action::SetOnlyWide(only_wide));
+            }
+            ui.separator();
 
-            // Filtered resolution chip grid inside a neat bounded scroll box (zero Vec<Mode> cloning)
-            theme::sub_card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().id_salt("res_grid").max_height(88.0).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for m in disp.visible_modes() {
-                            let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name);
-                            if m.is_desktop {
-                                label.push_str(" [Native]");
-                            }
-
-                            let text_col = if m.is_selected {
-                                theme::BG_DEEP
-                            } else if m.has_builtin_hud {
-                                theme::MUTED
-                            } else {
-                                theme::TEXT
-                            };
-                            let fill = if m.is_selected {
-                                theme::GOLD
-                            } else if m.is_desktop {
-                                theme::CYAN.gamma_multiply(0.14)
-                            } else {
-                                theme::BG_CARD_ALT
-                            };
-                            let stroke = if m.is_selected {
-                                Stroke::new(1.0, theme::GOLD)
-                            } else if m.is_desktop {
-                                Stroke::new(1.0, theme::CYAN.gamma_multiply(0.55))
-                            } else {
-                                Stroke::new(1.0, theme::BORDER_SUBTLE)
-                            };
-
-                            let btn = egui::Button::new(RichText::new(label).size(12.5).monospace().color(text_col))
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(CornerRadius::same(6));
-                            let tip = if m.is_desktop {
-                                "Matches your current desktop resolution"
-                            } else if m.has_builtin_hud {
-                                "Built-in HUD resolution (uses KotOR's Built-in HUD without Override HUD files)"
-                            } else {
-                                "Custom resolution (installs an edge-anchored Override HUD)"
-                            };
-                            if ui.add(btn).on_hover_text(tip).clicked() {
-                                next_resolution = Some((m.width, m.height));
-                            }
+            ui.label(RichText::new("Refresh:").color(theme::MUTED));
+            let mut selected_refresh = disp.refresh_hz();
+            egui::ComboBox::from_id_salt("ws_hz")
+                .selected_text(format!("{} Hz", disp.refresh_hz()))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for opt in disp.refresh_options() {
+                        let label = match opt.safety {
+                            RefreshSafety::Recommended => format!("{} Hz (recommended)", opt.hz),
+                            RefreshSafety::HighRisk => format!("{} Hz (may crash)", opt.hz),
+                            RefreshSafety::Standard => format!("{} Hz", opt.hz),
+                        };
+                        if ui.selectable_value(&mut selected_refresh, opt.hz, label).changed() {
+                            action = Some(Action::SetRefresh(selected_refresh));
                         }
-                    });
-                });
-            });
-
-            ui.add_space(4.0);
-            if disp.high_refresh_warning() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "▲ {} Hz runs KotOR at {} FPS; high refresh rates can cause OpenGL driver crashes.",
-                            disp.refresh_hz(),
-                            disp.refresh_hz()
-                        ))
-                        .size(12.0)
-                        .color(theme::WARN),
-                    );
-                    if ui.small_button("Switch to 60 Hz").clicked() {
-                        reset_refresh = true;
                     }
                 });
-            } else {
-                ui.label(
-                    RichText::new("[Native] Current desktop  ·  Muted chips use a Built-in HUD  ·  60 Hz + V-Sync is the most stable frame cap.")
-                        .size(11.5)
-                        .color(theme::MUTED),
-                );
+
+            ui.separator();
+            let mut fullscreen = disp.effective_fullscreen();
+            let fs_changed = ui.radio_value(&mut fullscreen, true, "Full screen").changed();
+            let win_resp = ui.add_enabled_ui(disp.windowed_ok(), |ui| {
+                ui.radio_value(&mut fullscreen, false, "Windowed").changed()
+            });
+            win_resp.response.on_disabled_hover_text(
+                "KotOR only honors windowed mode when the desktop is strictly larger than the chosen resolution in both dimensions.",
+            );
+            if fs_changed || win_resp.inner {
+                action = Some(Action::SetFullscreen(fullscreen));
             }
         });
-    }
 
-    if let Some(only_wide) = next_only_wide {
-        state.set_only_wide(only_wide);
-    }
-    if let Some((w, h)) = next_resolution {
-        state.select_resolution(w, h);
-    }
-    if let Some(hz) = next_refresh {
-        state.set_refresh(hz);
-    }
-    if reset_refresh {
-        state.reset_safe_refresh();
-    }
-    if let Some(fs) = next_fullscreen {
-        state.set_fullscreen(fs);
-    }
+        ui.add_space(6.0);
+
+        // Filtered resolution chip grid inside a neat bounded scroll box (zero Vec<Mode> cloning)
+        theme::sub_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical().id_salt("res_grid").max_height(88.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for m in disp.visible_modes() {
+                        let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name);
+                        if m.is_desktop {
+                            label.push_str(" [Native]");
+                        }
+
+                        let text_col = if m.is_selected {
+                            theme::BG_DEEP
+                        } else if m.has_builtin_hud {
+                            theme::MUTED
+                        } else {
+                            theme::TEXT
+                        };
+                        let fill = if m.is_selected {
+                            theme::GOLD
+                        } else if m.is_desktop {
+                            theme::CYAN.gamma_multiply(0.14)
+                        } else {
+                            theme::BG_CARD_ALT
+                        };
+                        let stroke = if m.is_selected {
+                            Stroke::new(1.0, theme::GOLD)
+                        } else if m.is_desktop {
+                            Stroke::new(1.0, theme::CYAN.gamma_multiply(0.55))
+                        } else {
+                            Stroke::new(1.0, theme::BORDER_SUBTLE)
+                        };
+
+                        let btn = egui::Button::new(RichText::new(label).size(12.5).monospace().color(text_col))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(6));
+                        let tip = if m.is_desktop {
+                            "Matches your current desktop resolution"
+                        } else if m.has_builtin_hud {
+                            "Built-in HUD resolution (uses KotOR's Built-in HUD without Override HUD files)"
+                        } else {
+                            "Custom resolution (installs an edge-anchored Override HUD)"
+                        };
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            action = Some(Action::SelectResolution(m.width, m.height));
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(4.0);
+        if disp.high_refresh_warning() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "▲ {} Hz runs KotOR at {} FPS; high refresh rates can cause OpenGL driver crashes.",
+                        disp.refresh_hz(),
+                        disp.refresh_hz()
+                    ))
+                    .size(12.0)
+                    .color(theme::WARN),
+                );
+                if ui.small_button("Switch to 60 Hz").clicked() {
+                    action = Some(Action::ResetSafeRefresh);
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("[Native] Current desktop  ·  Muted chips use a Built-in HUD  ·  60 Hz + V-Sync is the most stable frame cap.")
+                    .size(11.5)
+                    .color(theme::MUTED),
+            );
+        }
+    });
 
     ui.add_space(10.0);
 
     // --- Card 2: Interactive HUD Preview ---
-    let view = state.widescreen_view();
-    let selected_size = state.display().selected_size();
+    let active_preview = state.hud_preview();
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let mut next_preview: Option<PreviewMode> = None;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Interactive HUD Layout Preview").size(15.5).strong().color(theme::GOLD));
             ui.add_space(10.0);
@@ -192,7 +200,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
             let before_changed = ui.selectable_value(&mut preview, PreviewMode::Before, "Original Game").changed();
             let after_changed = ui.selectable_value(&mut preview, PreviewMode::After, "With Suite HUD").changed();
             if before_changed || after_changed {
-                next_preview = Some(preview);
+                action = Some(Action::SetPreviewMode(preview));
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -201,20 +209,13 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 theme::pill(ui, "Buttons", theme::GOLD);
             });
         });
-        if let Some(mode) = next_preview {
-            state.set_preview_mode(mode);
-        }
         ui.add_space(4.0);
-        draw_hud_preview(state, selected_size, ui, Vec2::new(ui.available_width(), 248.0));
+        draw_hud_preview(active_preview.as_deref(), selected_size, ui, Vec2::new(ui.available_width(), 248.0));
     });
 
     ui.add_space(10.0);
 
     // --- Card 3: Widescreen Patches & Apply Bar ---
-    let mut pending_toggle: Option<(PatchId, bool)> = None;
-    let mut trigger_apply = false;
-    let mut trigger_restore = false;
-
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -250,7 +251,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                                         ui.label(format!("{}\n\nAddresses: {}", meta.explanation, meta.addresses));
                                     });
                                 if resp.changed() {
-                                    pending_toggle = Some((id, on));
+                                    action = Some(Action::TogglePatch(id, on));
                                 }
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     theme::pill(ui, st.label(), theme::state_color(st));
@@ -276,31 +277,21 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                 .on_hover_text("Patches swkotor.exe widescreen sites, installs an Override HUD for custom sizes (or removes it for Built-in HUD sizes), and updates swkotor.ini.")
                 .clicked()
             {
-                trigger_apply = true;
+                action = Some(Action::ApplyWidescreen);
             }
             if ui
                 .add_enabled(view.can_restore, theme::secondary_button("Restore Widescreen Only", 180.0))
                 .clicked()
             {
-                trigger_restore = true;
+                action = Some(Action::RestoreWidescreenOnly);
             }
         });
     });
 
-    if let Some((id, on)) = pending_toggle {
-        state.toggle_single_patch(id, on);
-    }
-    if trigger_apply {
-        state.apply_widescreen();
-    }
-    if trigger_restore {
-        state.restore_widescreen_only();
-    }
+    action
 }
 
-fn draw_hud_preview(state: &mut DesktopState, selected: (u32, u32), ui: &mut egui::Ui, max: Vec2) {
-    let active = state.active_hud_preview();
-
+fn draw_hud_preview(active: Option<&ActiveHudPreview>, selected: (u32, u32), ui: &mut egui::Ui, max: Vec2) {
     let shown = match active.map(|a| &a.result) {
         Some(Ok(hud_preview)) => hud_preview.canvas,
         _ => selected,

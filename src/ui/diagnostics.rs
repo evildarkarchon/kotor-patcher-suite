@@ -1,6 +1,6 @@
 //! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
 //!
-//! Renders solely from immutable [`DesktopState`] queries and invokes explicit commands after
+//! Renders solely from [`DesktopState::diagnostics_view`] and invokes explicit commands after
 //! read borrows end, keeping only the OS shell launch to Windows Keyboard Settings here.
 
 use crate::desktop::DesktopState;
@@ -34,10 +34,12 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
         Action::TestWriteAccess => state.test_install_write_access(),
         Action::InspectCrashes => state.inspect_crashes(),
     }
+    ui.ctx().request_repaint();
 }
 
 fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
     let mut action = None;
+    let view = state.diagnostics_view();
 
     // --- Card 1: Complete Binary Patch Table ---
     theme::card().show(ui, |ui| {
@@ -51,13 +53,13 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if let Some(r) = state.exe_report() {
-                    theme::code_pill(ui, &format!("SHA-256: {}…", &r.sha256[..16]));
+                if let Some(exe) = &view.exe {
+                    theme::code_pill(ui, &format!("SHA-256: {}…", &exe.sha256[..16]));
                 }
             });
         });
 
-        if let Some(r) = state.exe_report() {
+        if let Some(exe) = &view.exe {
             theme::sub_card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::Grid::new("all_patches_grid").striped(true).spacing([14.0, 6.0]).show(ui, |ui| {
@@ -68,9 +70,8 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                     ui.label(RichText::new("Virtual Addresses").strong().color(theme::GOLD));
                     ui.end_row();
 
-                    for &id in PatchId::ALL {
+                    for (id, st) in exe.patches {
                         let meta = id.meta();
-                        let st = r.state(id);
                         let mut on = st.is_applied();
                         let resp = ui.add_enabled(st.is_modifiable(), egui::Checkbox::without_text(&mut on));
                         if resp.changed() {
@@ -126,7 +127,7 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                     "Keyboard & Mouse-Look Check",
                     Some("DirectInput foreground mode only receives keys while KotOR has focus."),
                 );
-                for item in &state.diagnostics().input_checks {
+                for item in &view.diagnostics.input_checks {
                     theme::status_line(ui, item.ok, &item.text);
                 }
                 ui.add_space(4.0);
@@ -147,11 +148,10 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                     "Screenshot & Crash Diagnostics",
                     Some("Detects interfering overlays, checks Game Installation writability, and correlates Windows Event Log crashes with active patches."),
                 );
-                for item in &state.diagnostics().screenshot_checks {
+                for item in &view.diagnostics.screenshot_checks {
                     theme::status_line(ui, item.ok, &item.text);
                 }
                 ui.add_space(8.0);
-                let has_valid_install = state.has_valid_install();
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("Windows Keyboard Settings…")
@@ -161,14 +161,14 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                         action = Some(Action::OpenKeyboardSettings);
                     }
                     if ui
-                        .add_enabled(has_valid_install, egui::Button::new("Enable GUIsInScreenShot=1"))
+                        .add_enabled(view.can_run_install_checks, egui::Button::new("Enable GUIsInScreenShot=1"))
                         .on_hover_text("Uses KotOR's safer direct framebuffer capture instead of re-rendering the 3D scene.")
                         .clicked()
                     {
                         action = Some(Action::EnableHudInScreenshots);
                     }
                     if ui
-                        .add_enabled(has_valid_install, egui::Button::new("Test Folder Write Access"))
+                        .add_enabled(view.can_run_install_checks, egui::Button::new("Test Folder Write Access"))
                         .clicked()
                     {
                         action = Some(Action::TestWriteAccess);
@@ -178,7 +178,7 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
                     }
                 });
 
-                if let Some(result) = state.crash_reports() {
+                if let Some(result) = view.crash_reports {
                     ui.add_space(6.0);
                     theme::sub_card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
