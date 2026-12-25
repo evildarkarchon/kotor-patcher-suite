@@ -148,6 +148,11 @@ impl PatchState {
         !matches!(self, Self::Conflict)
     }
 
+    /// Returns `true` when this state has non-stock patch bytes that **Full Undo** can revert.
+    pub fn is_removable(self) -> bool {
+        matches!(self, Self::Applied | Self::Legacy | Self::Partial)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Stock => "Stock",
@@ -157,6 +162,25 @@ impl PatchState {
             Self::Conflict => "Conflict",
         }
     }
+}
+
+/// Canonical build classification of `swkotor.exe` derived from [`ExeReport::build_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExeBuildStatus {
+    /// Exact SHA-256 match for stock GOG v1.03 `swkotor.exe`.
+    StockOriginal,
+    /// One or more **Legacy Patch**es are present (`applied` counts `PatchState::Applied`
+    /// separately from `legacy` and `partial`).
+    LegacyPatched { applied: usize, legacy: usize, partial: usize },
+    /// No **Legacy Patch**es, but one or more interrupted `Partial` **Patch**es are present.
+    PartiallyPatched { applied: usize, partial: usize },
+    /// No `Legacy` or `Partial` **Patch**es, and one or more `Applied` **Patch**es are active.
+    Patched { applied: usize },
+    /// Zero `Applied`, `Legacy`, or `Partial` **Patch**es, non-stock SHA-256, and all Widescreen
+    /// and Pazaak **Patch** sites still match stock GOG v1.03.
+    Recognised,
+    /// Incompatible build or conflicting bytes at core Widescreen/Pazaak **Patch** sites.
+    Unrecognised,
 }
 
 /// Pure in-memory inspection report for `swkotor.exe`.
@@ -170,6 +194,36 @@ pub struct ExeReport {
 impl ExeReport {
     pub fn is_known_original(&self) -> bool {
         self.sha256 == catalog::KNOWN_ORIGINAL_SHA256
+    }
+
+    /// Classifies `swkotor.exe` in strict precedence order:
+    /// `StockOriginal` → `LegacyPatched` → `PartiallyPatched` → `Patched` → `Recognised` → `Unrecognised`.
+    pub fn build_status(&self) -> ExeBuildStatus {
+        if self.is_known_original() {
+            return ExeBuildStatus::StockOriginal;
+        }
+        let mut applied = 0usize;
+        let mut legacy = 0usize;
+        let mut partial = 0usize;
+        for &id in PatchId::ALL {
+            match self.state(id) {
+                PatchState::Applied => applied += 1,
+                PatchState::Legacy => legacy += 1,
+                PatchState::Partial => partial += 1,
+                PatchState::Stock | PatchState::Conflict => {}
+            }
+        }
+        if legacy > 0 {
+            ExeBuildStatus::LegacyPatched { applied, legacy, partial }
+        } else if partial > 0 {
+            ExeBuildStatus::PartiallyPatched { applied, partial }
+        } else if applied > 0 {
+            ExeBuildStatus::Patched { applied }
+        } else if self.all_widescreen_recognised() && self.all_pazaak_recognised() {
+            ExeBuildStatus::Recognised
+        } else {
+            ExeBuildStatus::Unrecognised
+        }
     }
 
     pub fn state(&self, id: PatchId) -> PatchState {
@@ -198,6 +252,12 @@ impl ExeReport {
 
     pub fn total_applied(&self) -> usize {
         self.applied_count(PatchId::ALL)
+    }
+
+    /// Returns `true` when any **Patch** is `Applied`, `Legacy`, or `Partial` and can therefore be
+    /// reverted by [`ExeImage::restore_all`].
+    pub fn has_removable_patches(&self) -> bool {
+        PatchId::ALL.iter().any(|&id| self.state(id).is_removable())
     }
 
     #[cfg(test)]
@@ -259,7 +319,7 @@ impl ExeImage {
         let removable: Vec<PatchId> = PatchId::ALL
             .iter()
             .copied()
-            .filter(|&id| matches!(self.state(id), PatchState::Applied | PatchState::Legacy | PatchState::Partial))
+            .filter(|&id| self.state(id).is_removable())
             .collect();
         self.restore(&removable)
     }
@@ -309,13 +369,13 @@ impl ExeImage {
 
             let target_pe = staged.get_or_insert_with(|| self.pe.clone());
 
-            if st == PatchState::Legacy {
-                if let Some((va, len)) = catalog::legacy_cave_to_clear(id) {
-                    let old_off = target_pe
-                        .va_to_file_offset(va, len)
-                        .ok_or("Legacy Pazaak cave offset is outside PE sections.")?;
-                    target_pe.data[old_off..old_off + len].fill(0);
-                }
+            if st == PatchState::Legacy
+                && let Some((va, len)) = catalog::legacy_cave_to_clear(id)
+            {
+                let old_off = target_pe
+                    .va_to_file_offset(va, len)
+                    .ok_or("Legacy Pazaak cave offset is outside PE sections.")?;
+                target_pe.data[old_off..old_off + len].fill(0);
             }
 
             for s in &entry.sites {
@@ -362,7 +422,7 @@ pub fn resolve_selector(spec: &str) -> Result<Vec<PatchId>, String> {
                     None => {
                         let valid: Vec<&str> = PatchId::ALL.iter().map(|id| id.meta().slug).collect();
                         return Err(format!(
-                            "Unknown patch \"{raw}\". Valid names: all, widescreen, pazaak, stability, {}.",
+                            "Unknown patch \"{raw}\". Valid names: all, widescreen, pazaak, stability, experiments, {}.",
                             valid.join(", ")
                         ));
                     }
@@ -602,14 +662,28 @@ pub(crate) mod tests {
     /// `GameInstall` integration tests can induce a `Conflict` without coupling to raw site offsets.
     pub(crate) fn corrupt_patch_site(exe: &Path, id: PatchId) {
         let bytes = fs::read(exe).unwrap();
-        let mut pe = PeImage::parse(bytes).unwrap();
-        let site = &catalog::entry(id).sites[0];
-        let off = pe
-            .va_to_file_offset(site.virtual_address, site.original.len())
-            .expect("patch site must map into PE image");
-        pe.data[off..off + site.original.len()].fill(0x90);
-        assert_eq!(state_in(&pe, id), PatchState::Conflict);
-        fs::write(exe, &pe.data).unwrap();
+        let mutated = with_corrupted_site(bytes, id);
+        fs::write(exe, &mutated).unwrap();
+    }
+
+    /// Applies only the first site of multi-site **Patch** `id` in `exe` (updating the PE
+    /// checksum) so integration tests can induce `PatchState::Partial` without coupling to raw
+    /// offsets.
+    pub(crate) fn make_partial_patch_site(exe: &Path, id: PatchId) {
+        let bytes = fs::read(exe).unwrap();
+        let mutated = with_partial_patch(bytes, id);
+        fs::write(exe, &mutated).unwrap();
+    }
+
+    /// Builds an in-memory [`ExeReport`] carrying `KNOWN_ORIGINAL_SHA256` and all-stock patch
+    /// states (for verifying `ExeBuildStatus::StockOriginal` formatting without forging a SHA-256
+    /// preimage on disk).
+    pub(crate) fn stock_original_report() -> ExeReport {
+        ExeReport {
+            sha256: catalog::KNOWN_ORIGINAL_SHA256.to_string(),
+            states: PatchId::ALL.iter().map(|&id| (id, PatchState::Stock)).collect(),
+            checksum_valid: true,
+        }
     }
 
     #[test]
@@ -1074,16 +1148,17 @@ pub(crate) mod tests {
         assert_eq!(PatchId::ResolutionGate.meta().cave_addresses, None);
 
         // Glossary-aligned PatchState labels and predicates
-        for (state, label, applied, modifiable) in [
-            (PatchState::Stock, "Stock", false, true),
-            (PatchState::Applied, "Applied", true, true),
-            (PatchState::Legacy, "Legacy", true, true),
-            (PatchState::Partial, "Partial", false, true),
-            (PatchState::Conflict, "Conflict", false, false),
+        for (state, label, applied, modifiable, removable) in [
+            (PatchState::Stock, "Stock", false, true, false),
+            (PatchState::Applied, "Applied", true, true, true),
+            (PatchState::Legacy, "Legacy", true, true, true),
+            (PatchState::Partial, "Partial", false, true, true),
+            (PatchState::Conflict, "Conflict", false, false, false),
         ] {
             assert_eq!(state.label(), label);
             assert_eq!(state.is_applied(), applied);
             assert_eq!(state.is_modifiable(), modifiable);
+            assert_eq!(state.is_removable(), removable);
         }
     }
 
@@ -1109,7 +1184,182 @@ pub(crate) mod tests {
         assert!(resolve_selector(" , , ").is_err());
         let err = resolve_selector("widescreen,not-a-patch").unwrap_err();
         assert!(err.contains("not-a-patch"), "unexpected error: {err}");
+        assert!(
+            err.contains("Valid names: all, widescreen, pazaak, stability, experiments,"),
+            "error should list all valid groups including experiments: {err}"
+        );
         assert!(err.contains("resolution-gate"), "error should list valid slugs: {err}");
+    }
+
+    fn with_partial_patch(bytes: Vec<u8>, id: PatchId) -> Vec<u8> {
+        let entry = catalog::entry(id);
+        assert!(entry.sites.len() >= 2, "{id:?} must have at least 2 sites to be made Partial");
+        let mut pe = PeImage::parse(bytes).unwrap();
+        let site = &entry.sites[0];
+        let off = pe
+            .va_to_file_offset(site.virtual_address, site.patched.len())
+            .expect("patch site must map into PE image");
+        pe.data[off..off + site.patched.len()].copy_from_slice(&site.patched);
+        pe.update_checksum();
+        assert_eq!(state_in(&pe, id), PatchState::Partial);
+        pe.data
+    }
+
+    fn with_corrupted_site(bytes: Vec<u8>, id: PatchId) -> Vec<u8> {
+        let mut pe = PeImage::parse(bytes).unwrap();
+        let site = &catalog::entry(id).sites[0];
+        let off = pe
+            .va_to_file_offset(site.virtual_address, site.original.len())
+            .expect("patch site must map into PE image");
+        pe.data[off..off + site.original.len()].fill(0x90);
+        assert_eq!(state_in(&pe, id), PatchState::Conflict);
+        pe.data
+    }
+
+    #[test]
+    fn has_removable_patches_tracks_applied_legacy_and_partial_states_and_ignores_stock_or_conflict() {
+        // All stock -> false, restore_all is a no-op
+        let mut stock_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        assert!(!stock_img.inspect().has_removable_patches());
+        assert!(stock_img.restore_all().unwrap().is_empty());
+
+        // Applied -> true, then false after restore_all
+        let mut applied_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        applied_img.apply(&[PatchId::LargeAddressAware]).unwrap();
+        assert!(applied_img.inspect().has_removable_patches());
+        assert_eq!(applied_img.restore_all().unwrap(), vec![PatchId::LargeAddressAware]);
+        assert!(!applied_img.inspect().has_removable_patches());
+
+        // Legacy Patch -> true, then false after restore_all
+        let mut legacy_bytes = synthetic_stock_pe();
+        plant_legacy_python_reseed(&mut legacy_bytes);
+        let mut legacy_img = ExeImage::from_bytes(legacy_bytes).unwrap();
+        assert!(legacy_img.inspect().has_removable_patches());
+        assert_eq!(legacy_img.restore_all().unwrap(), vec![PatchId::PazaakReseedShuffle]);
+        assert!(!legacy_img.inspect().has_removable_patches());
+
+        // Partial-only -> true, then false after restore_all
+        let partial_bytes = with_partial_patch(synthetic_stock_pe(), PatchId::PazaakAlternateFirstTurn);
+        let mut partial_img = ExeImage::from_bytes(partial_bytes).unwrap();
+        assert_eq!(partial_img.inspect().total_applied(), 0);
+        assert!(partial_img.inspect().has_removable_patches());
+        assert_eq!(partial_img.restore_all().unwrap(), vec![PatchId::PazaakAlternateFirstTurn]);
+        assert!(!partial_img.inspect().has_removable_patches());
+
+        // Conflict-only -> false, restore_all is a no-op
+        let conflict_bytes = with_corrupted_site(synthetic_stock_pe(), PatchId::ResolutionGate);
+        let mut conflict_img = ExeImage::from_bytes(conflict_bytes).unwrap();
+        assert!(!conflict_img.inspect().has_removable_patches());
+        assert!(conflict_img.restore_all().unwrap().is_empty());
+    }
+
+    #[test]
+    fn build_status_classifies_all_six_variants_from_inspected_images_and_stock_hash() {
+        // 1. StockOriginal: exact known stock GOG v1.03 SHA-256
+        let stock_report = ExeReport {
+            sha256: catalog::KNOWN_ORIGINAL_SHA256.to_string(),
+            states: PatchId::ALL.iter().map(|&id| (id, PatchState::Stock)).collect(),
+            checksum_valid: true,
+        };
+        assert_eq!(stock_report.build_status(), ExeBuildStatus::StockOriginal);
+
+        // 2. LegacyPatched: standalone Python reseed-shuffle alone
+        let mut legacy_bytes = synthetic_stock_pe();
+        plant_legacy_python_reseed(&mut legacy_bytes);
+        let legacy_report = ExeImage::from_bytes(legacy_bytes).unwrap().inspect();
+        assert_eq!(
+            legacy_report.build_status(),
+            ExeBuildStatus::LegacyPatched { applied: 0, legacy: 1, partial: 0 }
+        );
+
+        // 3. PartiallyPatched: single Partial patch alone
+        let partial_bytes = with_partial_patch(synthetic_stock_pe(), PatchId::PazaakAlternateFirstTurn);
+        let partial_report = ExeImage::from_bytes(partial_bytes).unwrap().inspect();
+        assert_eq!(
+            partial_report.build_status(),
+            ExeBuildStatus::PartiallyPatched { applied: 0, partial: 1 }
+        );
+
+        // 4. Patched: Applied patches alone
+        let mut patched_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        patched_img.apply(PatchId::WIDESCREEN).unwrap();
+        assert_eq!(
+            patched_img.inspect().build_status(),
+            ExeBuildStatus::Patched { applied: 3 }
+        );
+
+        // 5a. Recognised: all-stock synthetic PE (non-stock SHA-256, intact Widescreen & Pazaak)
+        let synthetic_report = ExeImage::from_bytes(synthetic_stock_pe()).unwrap().inspect();
+        assert!(!synthetic_report.is_known_original());
+        assert_eq!(synthetic_report.build_status(), ExeBuildStatus::Recognised);
+
+        // 5b. Recognised: Stability-only conflict with intact Widescreen & Pazaak
+        let stability_conflict = with_corrupted_site(synthetic_stock_pe(), PatchId::LargeAddressAware);
+        let stability_report = ExeImage::from_bytes(stability_conflict).unwrap().inspect();
+        assert_eq!(stability_report.state(PatchId::LargeAddressAware), PatchState::Conflict);
+        assert_eq!(stability_report.build_status(), ExeBuildStatus::Recognised);
+
+        // 6a. Unrecognised: corrupted Widescreen site
+        let ws_conflict = with_corrupted_site(synthetic_stock_pe(), PatchId::ResolutionGate);
+        assert_eq!(
+            ExeImage::from_bytes(ws_conflict).unwrap().inspect().build_status(),
+            ExeBuildStatus::Unrecognised
+        );
+
+        // 6b. Unrecognised: corrupted Pazaak site
+        let pz_conflict = with_corrupted_site(synthetic_stock_pe(), PatchId::PazaakAlternateFirstTurn);
+        assert_eq!(
+            ExeImage::from_bytes(pz_conflict).unwrap().inspect().build_status(),
+            ExeBuildStatus::Unrecognised
+        );
+    }
+
+    #[test]
+    fn build_status_enforces_strict_precedence_and_separate_counts_on_mixed_patch_states() {
+        // Legacy + Applied + Partial -> LegacyPatched with separate counts (Applied does NOT include Legacy)
+        let mut mixed_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        mixed_img.apply(&[PatchId::ResolutionGate, PatchId::LargeAddressAware]).unwrap();
+        let mut bytes = mixed_img.into_bytes();
+        plant_legacy_python_reseed(&mut bytes);
+        plant_legacy_movies_keep_screen(&mut bytes);
+        let bytes = with_partial_patch(bytes, PatchId::PazaakAlternateFirstTurn);
+        let legacy_mixed = ExeImage::from_bytes(bytes).unwrap().inspect();
+        assert_eq!(legacy_mixed.total_applied(), 4); // 2 Applied + 2 Legacy
+        assert_eq!(
+            legacy_mixed.build_status(),
+            ExeBuildStatus::LegacyPatched { applied: 2, legacy: 2, partial: 1 }
+        );
+
+        // Applied + Partial (no Legacy) -> PartiallyPatched takes precedence over Patched
+        let mut applied_partial_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        applied_partial_img.apply(&[PatchId::ResolutionGate, PatchId::TooltipRouting]).unwrap();
+        let applied_partial_bytes =
+            with_partial_patch(applied_partial_img.into_bytes(), PatchId::HudRouting);
+        let applied_partial = ExeImage::from_bytes(applied_partial_bytes).unwrap().inspect();
+        assert_eq!(
+            applied_partial.build_status(),
+            ExeBuildStatus::PartiallyPatched { applied: 2, partial: 1 }
+        );
+
+        // Applied + unrelated Widescreen Conflict (no Legacy/Partial) -> Patched takes precedence over Unrecognised
+        let mut applied_conflict_img = ExeImage::from_bytes(synthetic_stock_pe()).unwrap();
+        applied_conflict_img.apply(&[PatchId::LargeAddressAware]).unwrap();
+        let applied_conflict_bytes =
+            with_corrupted_site(applied_conflict_img.into_bytes(), PatchId::ResolutionGate);
+        let applied_conflict = ExeImage::from_bytes(applied_conflict_bytes).unwrap().inspect();
+        assert_eq!(applied_conflict.state(PatchId::ResolutionGate), PatchState::Conflict);
+        assert_eq!(
+            applied_conflict.build_status(),
+            ExeBuildStatus::Patched { applied: 1 }
+        );
+
+        // StockOriginal SHA-256 takes top precedence unconditionally
+        let stock_precedence = ExeReport {
+            sha256: catalog::KNOWN_ORIGINAL_SHA256.to_string(),
+            states: vec![(PatchId::PazaakReseedShuffle, PatchState::Legacy)],
+            checksum_valid: true,
+        };
+        assert_eq!(stock_precedence.build_status(), ExeBuildStatus::StockOriginal);
     }
 
     // --- Focused thin disk-seam tests (temp directories only for disk-boundary behavior) ---------

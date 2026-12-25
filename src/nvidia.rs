@@ -84,6 +84,16 @@ pub trait DrsBackend {
     fn write_settings(&self, values: &[(u32, u32)]) -> Result<RawProfile, String>;
 }
 
+impl<B: DrsBackend + ?Sized> DrsBackend for &B {
+    fn read_profile(&self) -> Result<RawProfile, String> {
+        (**self).read_profile()
+    }
+
+    fn write_settings(&self, values: &[(u32, u32)]) -> Result<RawProfile, String> {
+        (**self).write_settings(values)
+    }
+}
+
 /// Production [`DrsBackend`] adapter backed by `nvapi64.dll` / `nvapi.dll` on Windows and a
 /// deterministic platform error elsewhere.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1825,6 +1835,31 @@ mod tests {
             String::from_utf8_lossy(&unavail_out.stderr),
         );
         assert_eq!(fs::read_dir(&workdir).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blanket_ref_impl_forwards_read_and_write_for_concrete_and_dyn_backends() {
+        let dir = temp_dir("drs-ref-blanket");
+        let prefs = UserPrefs::in_dir(&dir);
+        let adapter = MockDrsAdapter::without_profile();
+
+        // Concrete &MockDrsAdapter forwards read_profile and write_settings
+        let prof_ref = NvidiaProfile::with_prefs(&adapter, &prefs);
+        assert!(!prof_ref.status().unwrap().has_profile);
+        assert_eq!(
+            prof_ref.apply_safe().unwrap(),
+            ApplyOutcome { changed: true, undo_warning: None }
+        );
+        assert!(prof_ref.status().unwrap().is_safe());
+
+        // Unsized &dyn DrsBackend exercises the ?Sized bound on the blanket impl
+        let dyn_backend: &dyn DrsBackend = &adapter;
+        let prof_dyn = NvidiaProfile::with_prefs(dyn_backend, &prefs);
+        assert_eq!(prof_dyn.restore().unwrap(), RestoreOutcome { undo_warning: None });
+        assert_eq!(prof_dyn.status().unwrap().undo, UndoState::None);
+        assert_eq!(adapter.write_calls().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
