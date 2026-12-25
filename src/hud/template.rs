@@ -1,7 +1,7 @@
 //! Single-pass KEY/BIF/GFF loader, edge-anchoring **HUD Template**, preview layout engine,
 //! and pure in-memory **Override HUD** payload generator.
 
-use super::has_builtin_hud;
+use crate::display;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
@@ -716,7 +716,7 @@ impl HudTemplate {
 
     /// Computes a resolved HUD layout preview for `(width, height)` purely in memory.
     pub fn preview(&self, width: u32, height: u32, patched: bool) -> HudPreview {
-        if has_builtin_hud(width, height) {
+        if display::has_builtin_hud(width, height) {
             let controls = self
                 .builtin_previews
                 .get(&(width, height))

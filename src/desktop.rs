@@ -5,9 +5,9 @@
 //! Profile** integration beneath the thin `ui` shell.
 
 use crate::diagnose::{self, CrashReport, DiagnosticsSnapshot, HostEnv, SystemHost};
-use crate::display::{self, Mode};
+use crate::display::{self, Mode, ScreenSettings};
 use crate::hud::{self, OverrideHudStatus};
-use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
+use crate::ini::{IniCommit, IniSnapshot};
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
 use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus, UndoState};
 use crate::patch::{ExeBuildStatus, ExeReport, PatchId, PatchState};
@@ -1693,7 +1693,7 @@ mod tests {
 
     #[test]
     fn header_badge_tab_badges_and_quick_actions_reflect_coherent_install_states() {
-        use crate::ini::ScreenSettings;
+        use crate::display::ScreenSettings;
         use crate::install::ApplyRequest;
 
         let dir = temp_dir("badges-and-gating");

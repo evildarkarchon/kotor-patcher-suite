@@ -3,6 +3,7 @@
 //! crash-safe atomic replacement (see ADR-0001 and ADR-0005).
 
 use crate::atomic_fs;
+use crate::display::ScreenSettings;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -19,28 +20,6 @@ const KEYMAPPING_SECTION: &[u8] = b"Keymapping";
 
 const DEFAULT_LOOK_LEFT: &str = "28";
 const DEFAULT_LOOK_RIGHT: &str = "29";
-
-/// Display configuration stored in `swkotor.ini`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ScreenSettings {
-    pub width: u32,
-    pub height: u32,
-    pub refresh: u32,
-    pub fullscreen: bool,
-}
-
-impl fmt::Display for ScreenSettings {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}x{} at {} Hz ({})",
-            self.width,
-            self.height,
-            self.refresh,
-            if self.fullscreen { "full screen" } else { "windowed" },
-        )
-    }
-}
 
 /// Typed state of KotOR's look-about hold key bindings (defaults to Left / Right Ctrl).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

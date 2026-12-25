@@ -6,7 +6,7 @@
 
 use crate::desktop::{DesktopState, PreviewMode};
 use crate::display;
-use crate::hud::{self, ControlKind, PreviewControl};
+use crate::hud::{ControlKind, PreviewControl};
 use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
@@ -96,7 +96,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
                             let size = (m.width, m.height);
                             let is_selected = view.selected_size == size;
                             let is_desktop = view.desktop.is_some_and(|(dw, dh, _)| (dw, dh) == size);
-                            let is_builtin_hud = hud::has_builtin_hud(m.width, m.height);
+                            let is_builtin_hud = m.has_builtin_hud();
 
                             let mut label = format!("{}×{}  {}", m.width, m.height, m.aspect_name());
                             if is_desktop {

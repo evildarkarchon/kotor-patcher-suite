@@ -1,5 +1,29 @@
 //! Monitor display mode enumeration matching the game's Options menu rules (sub_6e0710).
 
+use std::fmt;
+
+/// Display configuration stored in `swkotor.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenSettings {
+    pub width: u32,
+    pub height: u32,
+    pub refresh: u32,
+    pub fullscreen: bool,
+}
+
+impl fmt::Display for ScreenSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}x{} at {} Hz ({})",
+            self.width,
+            self.height,
+            self.refresh,
+            if self.fullscreen { "full screen" } else { "windowed" },
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
@@ -15,6 +39,10 @@ impl Mode {
 
     pub fn is_widescreen(&self) -> bool {
         is_widescreen(self.width, self.height)
+    }
+
+    pub fn has_builtin_hud(&self) -> bool {
+        has_builtin_hud(self.width, self.height)
     }
 }
 
@@ -56,7 +84,8 @@ pub fn game_accepts_refresh(hz: u32) -> bool {
 pub const SAFE_HZ: u32 = 60;
 pub const MAX_HZ_WITHOUT_HIGH_FREQUENCY: u32 = 85;
 
-pub fn allowed_by_original_game(w: u32, h: u32) -> bool {
+/// Sizes the game has its own **Built-in HUD** for; no **Override HUD** is generated for these.
+pub fn has_builtin_hud(w: u32, h: u32) -> bool {
     matches!((w, h), (800, 600) | (1024, 768) | (1280, 960) | (1280, 1024) | (1600, 1200))
 }
 
@@ -215,5 +244,49 @@ mod tests {
         assert!(wide.is_widescreen());
         assert!(!standard.is_widescreen());
         assert!(!zero_height.is_widescreen());
+    }
+
+    #[test]
+    fn formats_screen_settings_for_fullscreen_and_windowed() {
+        let fullscreen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
+        let windowed = ScreenSettings { width: 1920, height: 1080, refresh: 144, fullscreen: false };
+        assert_eq!(fullscreen.to_string(), "2560x1440 at 60 Hz (full screen)");
+        assert_eq!(windowed.to_string(), "1920x1080 at 144 Hz (windowed)");
+    }
+
+    #[test]
+    fn classifies_builtin_hud_resolutions_for_function_and_mode() {
+        let builtin = [
+            (800, 600),
+            (1024, 768),
+            (1280, 960),
+            (1280, 1024),
+            (1600, 1200),
+        ];
+        for (w, h) in builtin {
+            assert!(has_builtin_hud(w, h), "expected {w}x{h} to have a Built-in HUD");
+            let mode = Mode { width: w, height: h, refresh_rates: vec![60] };
+            assert!(mode.has_builtin_hud(), "expected Mode {w}x{h} to have a Built-in HUD");
+        }
+
+        let custom = [
+            // Widescreen resolutions
+            (1280, 720),
+            (1280, 800),
+            (1920, 1080),
+            (2560, 1440),
+            (3440, 1440),
+            // Non-standard 4:3, swapped, and boundary sizes
+            (640, 480),
+            (1152, 864),
+            (1400, 1050),
+            (600, 800),
+            (0, 0),
+        ];
+        for (w, h) in custom {
+            assert!(!has_builtin_hud(w, h), "expected {w}x{h} to require an Override HUD");
+            let mode = Mode { width: w, height: h, refresh_rates: vec![60] };
+            assert!(!mode.has_builtin_hud(), "expected Mode {w}x{h} to require an Override HUD");
+        }
     }
 }

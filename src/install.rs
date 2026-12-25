@@ -5,8 +5,9 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
+use crate::display::ScreenSettings;
 use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
-use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot, ScreenSettings};
+use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot};
 use crate::patch::{self, ExeReport, PatchId};
 use crate::prefs::{PatchHistory, UserPrefs};
 use std::path::{Path, PathBuf};
