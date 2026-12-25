@@ -2,11 +2,11 @@
 //! editing, UTF-8 BOM stripping, no-op discipline, one-time **Stock Backup** creation, and
 //! crash-safe atomic replacement (see ADR-0001 and ADR-0005).
 
+use crate::atomic_fs;
 use std::fmt;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const INI_FILE_NAME: &str = "swkotor.ini";
 const BACKUP_FILE_NAME: &str = "swkotor.ini.suite-backup";
@@ -19,8 +19,6 @@ const KEYMAPPING_SECTION: &[u8] = b"Keymapping";
 
 const DEFAULT_LOOK_LEFT: &str = "28";
 const DEFAULT_LOOK_RIGHT: &str = "29";
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Display configuration stored in `swkotor.ini`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,14 +175,13 @@ impl IniPlan {
                 if let Some(orig) = backup_bytes
                     && existing_backup_for_write(&dir)?.is_none()
                 {
-                    write_atomic_in_dir(&dir, BACKUP_FILE_NAME, &orig, |e| {
-                        format!("Couldn't back up {INI_FILE_NAME}: {e}")
-                    })?;
+                    let backup_dst = dir.join(BACKUP_FILE_NAME);
+                    atomic_fs::write_atomic(&backup_dst, &orig)
+                        .map_err(|e| format!("Couldn't back up {INI_FILE_NAME}: {}", e.io_error()))?;
                 }
                 let dst = dir.join(INI_FILE_NAME);
-                write_atomic_in_dir(&dir, INI_FILE_NAME, &planned_bytes, |e| {
-                    format!("Couldn't write {}: {e}", dst.display())
-                })?;
+                atomic_fs::write_atomic(&dst, &planned_bytes)
+                    .map_err(|e| format!("Couldn't write {}: {}", dst.display(), e.io_error()))?;
                 Ok(IniCommit::Written)
             }
         }
@@ -572,49 +569,10 @@ fn parse_ascii_i32(bytes: &[u8]) -> Option<i32> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-// --- Crash-safe atomic persistence --------------------------------------------------------------
-
-fn write_atomic_in_dir(
-    dir: &Path,
-    target_name: &str,
-    bytes: &[u8],
-    format_err: impl FnOnce(std::io::Error) -> String,
-) -> Result<(), String> {
-    let pid = std::process::id();
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{target_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format_err(e)),
-        }
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format_err(e));
-    }
-
-    let dst = dir.join(target_name);
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format_err(e));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 

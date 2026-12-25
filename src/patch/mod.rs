@@ -39,6 +39,7 @@ mod pe;
 mod x86;
 
 use self::pe::PeImage;
+use crate::atomic_fs::{self, AtomicWriteError};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -563,7 +564,7 @@ pub fn commit_patches(exe: &Path, plan: PatchPlan) -> Result<Vec<PatchId>, Strin
         fs::copy(exe, &bpath)
             .map_err(|e| format!("Couldn't create backup {}: {e}", bpath.display()))?;
     }
-    pe::write_atomic(exe, &bytes)?;
+    write_exe_atomic(exe, &bytes)?;
     Ok(plan.changed)
 }
 
@@ -574,9 +575,21 @@ pub fn restore_all(exe: &Path) -> Result<Vec<PatchId>, String> {
     let mut image = ExeImage::from_bytes(bytes)?;
     let restored = image.restore_all()?;
     if !restored.is_empty() {
-        pe::write_atomic(exe, image.as_bytes())?;
+        write_exe_atomic(exe, image.as_bytes())?;
     }
     Ok(restored)
+}
+
+fn write_exe_atomic(exe: &Path, bytes: &[u8]) -> Result<(), String> {
+    atomic_fs::write_atomic(exe, bytes).map_err(|err| match err {
+        AtomicWriteError::Stage(e) => {
+            format!("Couldn't write temporary file for {}: {e}", exe.display())
+        }
+        AtomicWriteError::Commit(e) => format!(
+            "Couldn't update {} (is the game still running, or is the folder read-only?): {e}",
+            exe.display()
+        ),
+    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1524,5 +1537,73 @@ pub(crate) mod tests {
         assert_eq!(fs::read(&exe).unwrap(), stale);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_commit_and_restore_preserve_stage_vs_commit_error_copy_with_zero_tmp_leftovers() {
+        let dir = temp_dir("error-copy");
+        let exe = fake_stock_exe(&dir);
+        // Pre-create Stock Backup so commit_patches goes straight to atomic replacement.
+        fs::write(backup_path(&exe), fs::read(&exe).unwrap()).unwrap();
+
+        // 1. Commit error (obstructed target) preserves the game-running / read-only hint and cleans up .tmp.
+        let plan_obstructed = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
+        fs::remove_file(&exe).unwrap();
+        fs::create_dir(&exe).unwrap();
+        let commit_err = commit_patches(&exe, plan_obstructed).unwrap_err();
+        assert!(
+            commit_err.contains("Couldn't update")
+                && commit_err.contains("is the game still running, or is the folder read-only?"),
+            "unexpected commit error: {commit_err}"
+        );
+        let tmp_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmp_count, 0);
+
+        // 2. Stage error (missing parent directory) preserves temporary-file copy without recreating dir.
+        fs::remove_dir(&exe).unwrap();
+        fake_stock_exe(&dir);
+        let plan_missing_dir = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        let stage_err = commit_patches(&exe, plan_missing_dir).unwrap_err();
+        assert!(
+            stage_err.contains("Couldn't write temporary file for"),
+            "unexpected stage error: {stage_err}"
+        );
+        assert!(!dir.exists(), "failed commit must not recreate a deleted Game Installation dir");
+
+        // 3. On Windows, restore_all against a read-only-shared open swkotor.exe surfaces the commit hint
+        //    and leaves zero .tmp files.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let lock_dir = temp_dir("restore-locked");
+            let lock_exe = fake_stock_exe(&lock_dir);
+            let plan = plan_patches(&lock_exe, &[PatchId::ResolutionGate], true).unwrap();
+            commit_patches(&lock_exe, plan).unwrap();
+
+            // Hold swkotor.exe open with FILE_SHARE_READ (1) only so fs::read succeeds while rename fails.
+            let _running_handle = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(&lock_exe)
+                .unwrap();
+            let err = restore_all(&lock_exe).unwrap_err();
+            assert!(
+                err.contains("Couldn't update")
+                    && err.contains("is the game still running, or is the folder read-only?"),
+                "unexpected restore_all commit error: {err}"
+            );
+            let tmp_count = fs::read_dir(&lock_dir)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
+                .count();
+            assert_eq!(tmp_count, 0);
+            drop(_running_handle);
+            let _ = fs::remove_dir_all(&lock_dir);
+        }
     }
 }
