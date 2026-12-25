@@ -3,8 +3,8 @@
 //! Widescreen + Pazaak + Stability apply, PE checksum, Override HUD, `swkotor.ini`,
 //! native-size HUD cleanup, and Full Undo back to byte-identical stock `swkotor.exe`.
 
+use crate::display::ScreenSettings;
 use crate::hud::OverrideHudStatus;
-use crate::ini::ScreenSettings;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
 use crate::patch::PatchId;
 use std::path::Path;

@@ -5,9 +5,9 @@
 //! `--tab`, `--screenshot`) with injectable [`UserPrefs`], [`DrsBackend`], `stdout`, and `stderr`.
 
 use crate::desktop::Tab;
-use crate::display;
+use crate::display::{self, ScreenSettings};
 use crate::hud::OverrideHudStatus;
-use crate::ini::{IniSnapshot, ScreenSettings};
+use crate::ini::IniSnapshot;
 use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
 use crate::nvidia::{DrsBackend, NvidiaProfile, UndoState};
 use crate::patch::{self, ExeBuildStatus, ExeReport, PatchId};

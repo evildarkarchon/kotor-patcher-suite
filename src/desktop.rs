@@ -5,9 +5,10 @@
 //! Profile** integration beneath the thin `ui` shell.
 
 use crate::diagnose::{self, CrashReport, DiagnosticsSnapshot, HostEnv, SystemHost};
-use crate::display::{self, Mode};
+pub use crate::display::RefreshSafety;
+use crate::display::{self, DisplaySelection};
 use crate::hud::{self, OverrideHudStatus};
-use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
+use crate::ini::IniCommit;
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
 use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus, UndoState};
 use crate::patch::{ExeBuildStatus, ExeReport, PatchId, PatchState};
@@ -15,7 +16,6 @@ use crate::prefs::UserPrefs;
 use std::path::Path;
 
 const NO_INSTALL_ERROR: &str = "Select a valid Game Installation first.";
-const FALLBACK_REFRESH_RATES: &[u32] = &[display::SAFE_HZ];
 const LEGACY_PAZAAK_RESEED_BANNER: &str = "Detected standalone Python pazaak_patcher.py cave at 0x73cf00. Click Upgrade & Apply Pazaak Fixes to relocate its helper to 0x73cfa0 so it coexists cleanly with Stability patches.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,13 +108,6 @@ pub struct OverrideHudDisplay {
 /// Derived view model for the Widescreen & HUD tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WidescreenView {
-    pub desktop: Option<(u32, u32, u32)>,
-    pub selected_size: (u32, u32),
-    pub refresh_hz: u32,
-    pub high_refresh_warning: bool,
-    pub effective_fullscreen: bool,
-    pub windowed_ok: bool,
-    pub only_wide: bool,
     pub preview_mode: PreviewMode,
     pub override_hud: OverrideHudDisplay,
     pub patches: Option<[(PatchId, PatchState); 3]>,
@@ -180,8 +173,7 @@ enum OpenedInstall {
 #[derive(Clone, Debug, Default)]
 pub struct DesktopStartup {
     pub detected_dirs: Vec<String>,
-    pub modes: Vec<Mode>,
-    pub desktop: Option<(u32, u32, u32)>,
+    pub display: DisplaySelection,
     pub initial_game: Option<String>,
     pub initial_tab: Option<Tab>,
 }
@@ -201,12 +193,7 @@ pub struct DesktopState<H = SystemHost, B = NvapiAdapter> {
     activity_notes: Vec<Note>,
     include_pazaak_in_suite: bool,
     suite_stability_patches: Vec<PatchId>,
-    modes: Vec<Mode>,
-    desktop: Option<(u32, u32, u32)>,
-    selected: (u32, u32),
-    refresh: u32,
-    fullscreen_intent: bool,
-    only_wide: bool,
+    display: DisplaySelection,
     preview: PreviewMode,
     hud_preview: Option<ActiveHudPreview>,
 }
@@ -221,8 +208,7 @@ impl DesktopState<SystemHost, NvapiAdapter> {
             .collect();
         let startup = DesktopStartup {
             detected_dirs,
-            modes: display::list_modes(),
-            desktop: display::current_mode(),
+            display: DisplaySelection::detect(),
             initial_game,
             initial_tab,
         };
@@ -252,7 +238,6 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             .or_else(|| startup.detected_dirs.first().cloned())
             .unwrap_or_default();
 
-        let has_wide = startup.modes.iter().any(Mode::is_widescreen);
         let suite_stability_patches = prefs.load_suite_stability_patches();
         let nvidia_profile = NvidiaProfile::with_prefs(drs_backend, &prefs);
 
@@ -270,18 +255,13 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             activity_notes: Vec::new(),
             include_pazaak_in_suite: true,
             suite_stability_patches,
-            modes: startup.modes,
-            desktop: startup.desktop,
-            selected: (1920, 1080),
-            refresh: display::SAFE_HZ,
-            fullscreen_intent: true,
-            only_wide: has_wide,
+            display: startup.display,
             preview: PreviewMode::After,
             hud_preview: None,
         };
         state.open_install(&initial_path);
         state.refresh_nvidia();
-        state.pick_default_size();
+        state.apply_display_defaults();
         state
     }
 
@@ -325,60 +305,6 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         self.nvidia_status = Some(self.nvidia_profile.status());
     }
 
-    fn pick_default_size(&mut self) {
-        let ini_screen = self.install_status().and_then(|st| IniSnapshot::screen(&st.ini));
-        if let Some(s) = ini_screen
-            && self.modes.iter().any(|m| (m.width, m.height) == (s.width, s.height))
-        {
-            self.selected = (s.width, s.height);
-            self.refresh = s.refresh;
-            self.fullscreen_intent = s.fullscreen;
-            if !display::is_widescreen(s.width, s.height) {
-                self.only_wide = false;
-            }
-            self.fix_refresh();
-            return;
-        }
-        self.fullscreen_intent = true;
-        if let Some((w, h, _)) = self.desktop {
-            self.selected = (w, h);
-            self.refresh = display::SAFE_HZ;
-            if !display::is_widescreen(w, h) {
-                self.only_wide = false;
-            }
-        } else if let Some(m) = self.modes.iter().find(|m| m.is_widescreen()) {
-            self.selected = (m.width, m.height);
-        } else if let Some(m) = self.modes.first() {
-            self.selected = (m.width, m.height);
-            if !m.is_widescreen() {
-                self.only_wide = false;
-            }
-        }
-        self.fix_refresh();
-    }
-
-    fn fix_refresh(&mut self) {
-        if let Some(m) = self.mode(self.selected)
-            && !m.refresh_rates.contains(&self.refresh)
-        {
-            self.refresh = if m.refresh_rates.contains(&display::SAFE_HZ) {
-                display::SAFE_HZ
-            } else {
-                m.refresh_rates
-                    .iter()
-                    .copied()
-                    .filter(|r| *r <= display::SAFE_HZ)
-                    .max()
-                    .or_else(|| m.refresh_rates.iter().copied().min())
-                    .unwrap_or(display::SAFE_HZ)
-            };
-        }
-    }
-
-    fn mode(&self, size: (u32, u32)) -> Option<&Mode> {
-        self.modes.iter().find(|m| (m.width, m.height) == size)
-    }
-
     fn opened_install(&self) -> Option<&GameInstall> {
         match &self.install {
             OpenedInstall::Opened { install, .. } => Some(install),
@@ -397,11 +323,16 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         self.opened_install().map(GameInstall::root)
     }
 
+    fn apply_display_defaults(&mut self) {
+        let ini_screen = self.install_status().and_then(|st| st.ini.screen());
+        self.display.apply_defaults(ini_screen);
+    }
+
     /// Opens a **Game Installation** explicitly (Browse, Detected dropdown, or pressing Enter),
     /// discarding cached **HUD Template** / preview state and picking default display settings.
     pub fn open_game_dir(&mut self, path: &str) {
         self.open_install(path);
-        self.pick_default_size();
+        self.apply_display_defaults();
     }
 
     /// Re-reads the **Game Installation** (reloading base GUI archives and **HUD Template**) and
@@ -425,7 +356,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                 (_, None) => false,
             };
             if root_changed {
-                self.pick_default_size();
+                self.apply_display_defaults();
             }
         }
         self.refresh_nvidia();
@@ -442,10 +373,11 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     }
 
     pub fn active_hud_preview(&mut self) -> Option<&ActiveHudPreview> {
-        let key = (self.selected, self.preview);
+        let selected = self.display.selected_size();
+        let key = (selected, self.preview);
         if self.hud_preview.as_ref().is_none_or(|active| active.key != key) {
             let inst = self.opened_install()?;
-            let (w, h) = self.selected;
+            let (w, h) = selected;
             let patched = self.preview == PreviewMode::After;
             let result = inst.preview_hud(w, h, patched);
             let caption = match &result {
@@ -691,7 +623,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         QuickActions {
             summary,
             include_pazaak_in_suite: self.include_pazaak_in_suite,
-            selected_size: self.selected,
+            selected_size: self.display.selected_size(),
             can_apply_suite,
             can_undo,
         }
@@ -766,7 +698,6 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             self.activity_notes.push(Note { ok: false, text: NO_INSTALL_ERROR.into() });
             return;
         };
-        let (w, h) = self.selected;
 
         let mut batch: Vec<PatchId> = PatchId::WIDESCREEN.to_vec();
         if include_apply_suite_patches {
@@ -780,8 +711,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             }
         }
 
-        let fullscreen = self.effective_fullscreen();
-        let settings = ScreenSettings { width: w, height: h, refresh: self.refresh, fullscreen };
+        let settings = self.display.screen_settings();
         match inst.apply(&ApplyRequest::with_screen(batch, settings)) {
             Ok(out) => self.push_apply_outcome_notes(out),
             Err(e) => self.activity_notes.push(Note { ok: false, text: e }),
@@ -877,7 +807,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         };
         let meta = id.meta();
         if enable {
-            let (w, h) = self.selected;
+            let (w, h) = self.display.selected_size();
             let req = if id == PatchId::HudRouting {
                 ApplyRequest::with_hud_size(vec![id], w, h)
             } else {
@@ -1077,13 +1007,6 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             ]
         });
         WidescreenView {
-            desktop: self.desktop,
-            selected_size: self.selected,
-            refresh_hz: self.refresh,
-            high_refresh_warning: self.refresh > display::SAFE_HZ,
-            effective_fullscreen: self.effective_fullscreen(),
-            windowed_ok: self.windowed_ok(),
-            only_wide: self.only_wide,
             preview_mode: self.preview,
             override_hud: override_hud_display(self.hud_status()),
             patches,
@@ -1120,52 +1043,32 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         }
     }
 
-    pub fn select_resolution(&mut self, width: u32, height: u32) {
-        self.selected = (width, height);
-        self.fix_refresh();
+    pub fn display(&self) -> &DisplaySelection {
+        &self.display
     }
 
-    pub fn available_refresh_rates(&self) -> &[u32] {
-        self.mode(self.selected)
-            .map(|m| m.refresh_rates.as_slice())
-            .filter(|rates| !rates.is_empty())
-            .unwrap_or(FALLBACK_REFRESH_RATES)
+    pub fn select_resolution(&mut self, width: u32, height: u32) {
+        self.display.select_resolution(width, height);
     }
 
     pub fn set_refresh(&mut self, hz: u32) {
-        self.refresh = hz;
-        self.fix_refresh();
+        self.display.set_refresh(hz);
     }
 
     pub fn reset_safe_refresh(&mut self) {
-        self.refresh = display::SAFE_HZ;
-        self.fix_refresh();
+        self.display.reset_safe_refresh();
     }
 
     pub fn set_fullscreen(&mut self, fullscreen: bool) {
-        self.fullscreen_intent = fullscreen;
-    }
-
-    pub fn effective_fullscreen(&self) -> bool {
-        self.fullscreen_intent || !self.windowed_ok()
+        self.display.set_fullscreen(fullscreen);
     }
 
     pub fn set_only_wide(&mut self, only_wide: bool) {
-        self.only_wide = only_wide;
+        self.display.set_only_wide(only_wide);
     }
 
     pub fn set_preview_mode(&mut self, mode: PreviewMode) {
         self.preview = mode;
-    }
-
-    /// Borrows monitor modes matching the current widescreen filter without cloning.
-    pub fn visible_modes(&self) -> impl Iterator<Item = &Mode> {
-        let only_wide = self.only_wide;
-        self.modes.iter().filter(move |m| !only_wide || m.is_widescreen())
-    }
-
-    pub fn windowed_ok(&self) -> bool {
-        display::windowed_possible(self.selected, self.desktop.map(|(w, h, _)| (w, h)))
     }
 
     pub fn exe_report(&self) -> Option<&ExeReport> {
@@ -1268,6 +1171,7 @@ fn same_install_root(a: &Path, b: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::diagnose::MockHost;
+    use crate::display::Mode;
     use crate::hud;
     use crate::nvidia::MockDrsAdapter;
     use crate::patch;
@@ -1297,14 +1201,17 @@ mod tests {
         root.to_path_buf()
     }
 
-    fn standard_modes() -> Vec<Mode> {
-        vec![
-            Mode { width: 2560, height: 1440, refresh_rates: vec![144, 60] },
-            Mode { width: 1920, height: 1080, refresh_rates: vec![144, 60] },
-            Mode { width: 1280, height: 720, refresh_rates: vec![60] },
-            Mode { width: 1024, height: 768, refresh_rates: vec![60] },
-            Mode { width: 800, height: 600, refresh_rates: vec![60] },
-        ]
+    fn standard_display() -> DisplaySelection {
+        DisplaySelection::new(
+            vec![
+                Mode { width: 2560, height: 1440, refresh_rates: vec![144, 60] },
+                Mode { width: 1920, height: 1080, refresh_rates: vec![144, 60] },
+                Mode { width: 1280, height: 720, refresh_rates: vec![60] },
+                Mode { width: 1024, height: 768, refresh_rates: vec![60] },
+                Mode { width: 800, height: 600, refresh_rates: vec![60] },
+            ],
+            Some((2560, 1440, 60)),
+        )
     }
 
     fn test_drs() -> MockDrsAdapter {
@@ -1326,8 +1233,7 @@ mod tests {
         let s1 = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(explicit_dir.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Pazaak),
             },
@@ -1345,8 +1251,7 @@ mod tests {
         let s2 = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(missing_dir.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -1368,8 +1273,7 @@ mod tests {
         let s3 = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -1385,8 +1289,7 @@ mod tests {
         let s4 = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: vec![detected_dir.to_string_lossy().into_owned()],
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -1402,8 +1305,7 @@ mod tests {
         let s5 = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -1426,8 +1328,7 @@ mod tests {
             let mut state = DesktopState::with_env(
                 DesktopStartup {
                     detected_dirs: Vec::new(),
-                    modes: standard_modes(),
-                    desktop: Some((2560, 1440, 60)),
+                    display: standard_display(),
                     initial_game: None,
                     initial_tab: None,
                 },
@@ -1455,8 +1356,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game_a.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -1483,8 +1383,7 @@ mod tests {
         let blocked_state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game_a.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -1541,8 +1440,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game_a.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -1550,7 +1448,7 @@ mod tests {
             MockHost::default(),
             adapter.clone(),
         );
-        assert_eq!(state.widescreen_view().selected_size, (1920, 1080));
+        assert_eq!(state.display().selected_size(), (1920, 1080));
         assert!(!state.nvidia_status().unwrap().as_ref().unwrap().is_safe());
 
         // Populate HUD Template + preview cache for 1920x1080.
@@ -1581,8 +1479,8 @@ mod tests {
         adapter.write_settings(&[(0x20C1_221E, 2), (0x20D6_90F8, 0)]).unwrap();
 
         state.refresh_all(&game_a.to_string_lossy());
-        assert_eq!(state.widescreen_view().selected_size, (1280, 720));
-        assert!(!state.effective_fullscreen());
+        assert_eq!(state.display().selected_size(), (1280, 720));
+        assert!(!state.display().effective_fullscreen());
         assert!(
             state.active_hud_preview().expect("preview error cached").result.is_err(),
             "refresh_all must discard cached HUD Template and reload archives"
@@ -1597,24 +1495,24 @@ mod tests {
         hud::tests::write_synthetic_gui_archives(&game_a);
         state.refresh_all(&game_a.join("swkotor.exe").to_string_lossy());
         assert_eq!(state.game_dir(), game_a.to_string_lossy());
-        assert_eq!(state.widescreen_view().selected_size, (1280, 720));
-        assert!(!state.effective_fullscreen());
+        assert_eq!(state.display().selected_size(), (1280, 720));
+        assert!(!state.display().effective_fullscreen());
         assert!(state.active_hud_preview().expect("preview reloaded").result.is_ok());
 
         // Edited draft path pointing to a DIFFERENT Game Installation root must re-pick defaults.
         state.refresh_all(&game_b.to_string_lossy());
         assert_eq!(state.game_dir(), game_b.to_string_lossy());
-        let b_view = state.widescreen_view();
-        assert_eq!(b_view.selected_size, (2560, 1440));
-        assert_eq!(b_view.refresh_hz, 144);
-        assert!(b_view.effective_fullscreen);
+        let b_disp = state.display();
+        assert_eq!(b_disp.selected_size(), (2560, 1440));
+        assert_eq!(b_disp.refresh_hz(), 144);
+        assert!(b_disp.effective_fullscreen());
 
         // Explicit open_game_dir always re-picks default display settings even for the same root.
         state.select_resolution(1280, 720);
         state.open_game_dir(&game_b.to_string_lossy());
-        let reopened_view = state.widescreen_view();
-        assert_eq!(reopened_view.selected_size, (2560, 1440));
-        assert_eq!(reopened_view.refresh_hz, 144);
+        let reopened_disp = state.display();
+        assert_eq!(reopened_disp.selected_size(), (2560, 1440));
+        assert_eq!(reopened_disp.refresh_hz(), 144);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1628,8 +1526,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Widescreen),
             },
@@ -1693,7 +1590,7 @@ mod tests {
 
     #[test]
     fn header_badge_tab_badges_and_quick_actions_reflect_coherent_install_states() {
-        use crate::ini::ScreenSettings;
+        use crate::display::ScreenSettings;
         use crate::install::ApplyRequest;
 
         let dir = temp_dir("badges-and-gating");
@@ -1702,8 +1599,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -1860,8 +1756,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -1949,8 +1844,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -2030,8 +1924,7 @@ mod tests {
         let mut empty = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -2061,8 +1954,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -2415,8 +2307,7 @@ mod tests {
             let mut state = DesktopState::with_env(
                 DesktopStartup {
                     detected_dirs: Vec::new(),
-                    modes: standard_modes(),
-                    desktop: Some((2560, 1440, 60)),
+                    display: standard_display(),
                     initial_game: Some(game_dir),
                     initial_tab: Some(Tab::Stability),
                 },
@@ -2538,8 +2429,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Stability),
             },
@@ -2635,8 +2525,7 @@ mod tests {
             let mut state = DesktopState::with_env(
                 DesktopStartup {
                     detected_dirs: Vec::new(),
-                    modes: standard_modes(),
-                    desktop: Some((2560, 1440, 60)),
+                    display: standard_display(),
                     initial_game: Some(game_dir),
                     initial_tab: Some(Tab::Stability),
                 },
@@ -2673,8 +2562,7 @@ mod tests {
         let mut blocked = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Stability),
             },
@@ -2706,8 +2594,7 @@ mod tests {
         let mut existing = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Stability),
             },
@@ -2774,8 +2661,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -2837,8 +2723,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Widescreen),
             },
@@ -2973,8 +2858,7 @@ mod tests {
         let mut unopened = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -3009,8 +2893,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Diagnostics),
             },
@@ -3192,8 +3075,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: Some(Tab::Diagnostics),
             },
@@ -3272,8 +3154,7 @@ mod tests {
         let mut ephemeral = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: Some(Tab::Diagnostics),
             },
@@ -3294,15 +3175,14 @@ mod tests {
     }
 
     #[test]
-    fn windowed_intent_survives_desktop_sized_chip_visit_while_apply_enforces_effective_fullscreen() {
-        let dir = temp_dir("windowed-intent");
+    fn apply_widescreen_wires_display_selection_and_persists_effective_fullscreen_to_swkotor_ini() {
+        let dir = temp_dir("display-selection-apply");
         let game = make_game_dir(&dir.join("game"));
 
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: Some(game.to_string_lossy().into_owned()),
                 initial_tab: None,
             },
@@ -3311,27 +3191,23 @@ mod tests {
             test_drs(),
         );
 
-        // Start at 1920x1080 (smaller than 2560x1440 desktop) and choose Windowed mode.
+        // Choose Windowed on 1920x1080, then visit desktop-sized 2560x1440 where DisplaySelection
+        // enforces FullScreen=1 in swkotor.ini.
         state.select_resolution(1920, 1080);
         state.set_fullscreen(false);
-        assert!(state.windowed_ok());
-        assert!(!state.effective_fullscreen());
-
-        // Temporarily click desktop-sized 2560x1440 chip: windowed is impossible so effective
-        // fullscreen becomes true, and Apply enforces FullScreen=1 in swkotor.ini.
         state.select_resolution(2560, 1440);
-        assert!(!state.windowed_ok());
-        assert!(state.effective_fullscreen());
+        assert_eq!(state.quick_actions().selected_size, (2560, 1440));
+        assert!(state.display().effective_fullscreen());
 
         state.apply_widescreen();
         let ini_desktop = state.install_status().unwrap().ini.screen().unwrap();
         assert_eq!((ini_desktop.width, ini_desktop.height), (2560, 1440));
         assert!(ini_desktop.fullscreen, "desktop-sized resolution must write FullScreen=1");
 
-        // Returning to a smaller resolution restores the user's Windowed intent automatically.
+        // Returning to 1920x1080 restores preserved Windowed intent and persists FullScreen=0.
         state.select_resolution(1920, 1080);
-        assert!(state.windowed_ok());
-        assert!(!state.effective_fullscreen(), "Windowed intent must be preserved after visiting desktop size");
+        assert_eq!(state.quick_actions().selected_size, (1920, 1080));
+        assert!(!state.display().effective_fullscreen());
 
         state.apply_widescreen();
         let ini_windowed = state.install_status().unwrap().ini.screen().unwrap();
@@ -3342,163 +3218,6 @@ mod tests {
     }
 
     #[test]
-    fn non_widescreen_desktop_and_ini_defaults_clear_filter_while_manual_toggle_preserves_selection() {
-        let dir = temp_dir("display-filter");
-
-        // 1. 4:3 desktop (1024x768) on a monitor that also reports widescreen modes (no INI).
-        let game_no_ini = dir.join("no-ini");
-        fs::create_dir_all(&game_no_ini).unwrap();
-        patch::tests::fake_stock_exe(&game_no_ini);
-        let modes_with_4_3 = vec![
-            Mode { width: 1280, height: 720, refresh_rates: vec![60] },
-            Mode { width: 1280, height: 1024, refresh_rates: vec![60] },
-            Mode { width: 1024, height: 768, refresh_rates: vec![60] },
-            Mode { width: 800, height: 600, refresh_rates: vec![60] },
-        ];
-        let mut s_4_3 = DesktopState::with_env(
-            DesktopStartup {
-                detected_dirs: Vec::new(),
-                modes: modes_with_4_3.clone(),
-                desktop: Some((1024, 768, 60)),
-                initial_game: Some(game_no_ini.to_string_lossy().into_owned()),
-                initial_tab: None,
-            },
-            UserPrefs::ephemeral(),
-            MockHost::default(),
-            test_drs(),
-        );
-        assert_eq!(s_4_3.widescreen_view().selected_size, (1024, 768));
-        assert!(!s_4_3.widescreen_view().only_wide, "4:3 fallback desktop must clear only_wide filter");
-        let visible: Vec<(u32, u32)> = s_4_3.visible_modes().map(|m| (m.width, m.height)).collect();
-        assert_eq!(visible, vec![(1280, 720), (1280, 1024), (1024, 768), (800, 600)]);
-
-        // Manually enabling Widescreen filter hides 4:3 modes from visible_modes() without altering selected_size.
-        s_4_3.set_only_wide(true);
-        assert!(s_4_3.widescreen_view().only_wide);
-        assert_eq!(
-            s_4_3.widescreen_view().selected_size,
-            (1024, 768),
-            "manual filter toggle must keep selected resolution"
-        );
-        let wide_only: Vec<(u32, u32)> = s_4_3.visible_modes().map(|m| (m.width, m.height)).collect();
-        assert_eq!(wide_only, vec![(1280, 720)]);
-
-        s_4_3.set_only_wide(false);
-        assert!(!s_4_3.widescreen_view().only_wide);
-        assert_eq!(s_4_3.widescreen_view().selected_size, (1024, 768));
-
-        // 2. 5:4 desktop (1280x1024) with widescreen modes present also clears only_wide.
-        let s_5_4 = DesktopState::with_env(
-            DesktopStartup {
-                detected_dirs: Vec::new(),
-                modes: modes_with_4_3,
-                desktop: Some((1280, 1024, 60)),
-                initial_game: Some(game_no_ini.to_string_lossy().into_owned()),
-                initial_tab: None,
-            },
-            UserPrefs::ephemeral(),
-            MockHost::default(),
-            test_drs(),
-        );
-        assert_eq!(s_5_4.widescreen_view().selected_size, (1280, 1024));
-        assert!(!s_5_4.widescreen_view().only_wide, "5:4 fallback desktop must clear only_wide filter");
-        assert!(s_5_4.visible_modes().any(|m| (m.width, m.height) == (1280, 1024)));
-
-        // 3. Valid non-widescreen swkotor.ini screen size on a widescreen desktop clears only_wide.
-        let game_ini_4_3 = make_game_dir(&dir.join("ini-4-3"));
-        fs::write(
-            game_ini_4_3.join("swkotor.ini"),
-            "[Graphics Options]\r\nWidth=1024\r\nHeight=768\r\nRefreshRate=60\r\nFullScreen=0\r\n",
-        )
-        .unwrap();
-        let s_ini = DesktopState::with_env(
-            DesktopStartup {
-                detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
-                initial_game: Some(game_ini_4_3.to_string_lossy().into_owned()),
-                initial_tab: None,
-            },
-            UserPrefs::ephemeral(),
-            MockHost::default(),
-            test_drs(),
-        );
-        let ini_view = s_ini.widescreen_view();
-        assert_eq!(ini_view.selected_size, (1024, 768));
-        assert!(!ini_view.only_wide, "non-widescreen swkotor.ini size must clear only_wide filter");
-        assert!(!ini_view.effective_fullscreen);
-        assert!(s_ini.visible_modes().any(|m| (m.width, m.height) == (1024, 768)));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn refresh_clamping_picks_safe_rates_and_reset_command_returns_to_60_hz() {
-        let modes = vec![
-            Mode { width: 2560, height: 1440, refresh_rates: vec![144, 60] },
-            Mode { width: 1920, height: 1080, refresh_rates: vec![120, 60] },
-            Mode { width: 1600, height: 900, refresh_rates: vec![144, 50, 30] },
-            // Unsorted rates with no rate <= 60 Hz: fallback must pick the lowest (75 Hz).
-            Mode { width: 1280, height: 720, refresh_rates: vec![75, 144] },
-        ];
-        let mut state = DesktopState::with_env(
-            DesktopStartup {
-                detected_dirs: Vec::new(),
-                modes,
-                desktop: Some((2560, 1440, 60)),
-                initial_game: None,
-                initial_tab: None,
-            },
-            UserPrefs::ephemeral(),
-            MockHost::default(),
-            test_drs(),
-        );
-
-        assert_eq!(state.available_refresh_rates(), &[144, 60]);
-        state.set_refresh(144);
-        assert_eq!(state.widescreen_view().refresh_hz, 144);
-        assert!(state.widescreen_view().high_refresh_warning);
-
-        // Mode without 144 Hz but with 60 Hz clamps to 60 Hz.
-        state.select_resolution(1920, 1080);
-        assert_eq!(state.widescreen_view().refresh_hz, 60);
-        assert!(!state.widescreen_view().high_refresh_warning);
-        assert_eq!(state.available_refresh_rates(), &[120, 60]);
-
-        // Mode without prior 120 Hz and without 60 Hz picks highest safe rate <= 60 Hz (50 Hz).
-        state.set_refresh(120);
-        assert_eq!(state.widescreen_view().refresh_hz, 120);
-        state.select_resolution(1600, 900);
-        assert_eq!(state.widescreen_view().refresh_hz, 50);
-
-        // Mode without 50 Hz and without any rate <= 60 Hz falls back to lowest available (75 Hz).
-        state.select_resolution(1280, 720);
-        assert_eq!(state.widescreen_view().refresh_hz, 75);
-        assert!(state.widescreen_view().high_refresh_warning);
-
-        // reset_safe_refresh clamps to lowest available if 60 Hz is absent, and returns to 60 Hz when offered.
-        state.set_refresh(144);
-        assert_eq!(state.widescreen_view().refresh_hz, 144);
-        state.reset_safe_refresh();
-        assert_eq!(state.widescreen_view().refresh_hz, 75);
-
-        state.select_resolution(2560, 1440);
-        state.set_refresh(144);
-        assert_eq!(state.widescreen_view().refresh_hz, 144);
-        state.reset_safe_refresh();
-        assert_eq!(state.widescreen_view().refresh_hz, 60);
-        assert!(!state.widescreen_view().high_refresh_warning);
-
-        // Unsupported explicit refresh clamps to safe rate for the selected mode.
-        state.set_refresh(240);
-        assert_eq!(state.widescreen_view().refresh_hz, 60);
-
-        // Unknown resolution falls back to &[60] available refresh rates.
-        state.select_resolution(640, 480);
-        assert_eq!(state.available_refresh_rates(), &[display::SAFE_HZ]);
-    }
-
-    #[test]
     fn active_hud_preview_caches_layouts_and_captions_across_status_refresh_and_reloads_on_reopen() {
         let dir = temp_dir("hud-preview-cache");
 
@@ -3506,8 +3225,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -3613,8 +3331,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: None,
             },
@@ -3788,8 +3505,7 @@ mod tests {
         let mut state = DesktopState::with_env(
             DesktopStartup {
                 detected_dirs: Vec::new(),
-                modes: standard_modes(),
-                desktop: Some((2560, 1440, 60)),
+                display: standard_display(),
                 initial_game: None,
                 initial_tab: Some(Tab::Pazaak),
             },

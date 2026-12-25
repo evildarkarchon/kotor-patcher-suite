@@ -13,11 +13,6 @@ pub use self::template::{
     ControlKind, GeneratedHud, HudPreview, HudTemplate, PreviewControl, PreviewLayoutKind,
 };
 
-/// Sizes the game has its own **Built-in HUD** for; no **Override HUD** is generated for these.
-pub fn has_builtin_hud(w: u32, h: u32) -> bool {
-    crate::display::allowed_by_original_game(w, h)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;

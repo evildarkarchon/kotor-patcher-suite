@@ -1,8 +1,9 @@
 //! Crash-safe `Override/` store scoped to a **Game Installation**, owning structured SHA-256
 //! marker persistence, legacy prose marker compatibility, and atomic `.gui` replacement (ADR-0003).
 
-use super::{has_builtin_hud, GeneratedHud};
+use super::GeneratedHud;
 use crate::atomic_fs::{self, AtomicWriteError, StagedFile};
+use crate::display;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -263,7 +264,7 @@ impl OverrideStore {
         height: u32,
         generate_hud: impl FnOnce() -> Result<GeneratedHud, String>,
     ) -> Result<HudPlan, String> {
-        if has_builtin_hud(width, height) {
+        if display::has_builtin_hud(width, height) {
             return Ok(HudPlan { kind: HudPlanKind::RemoveBuiltin { width, height } });
         }
         let marker_state = self.read_marker();
