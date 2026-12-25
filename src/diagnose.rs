@@ -2,7 +2,6 @@
 
 use crate::ini::{IniSnapshot, LookAboutKeys};
 use crate::prefs::{DateTime, PatchHistory};
-use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -17,11 +16,11 @@ pub enum AccessibilityKey {
     StickyKeys,
 }
 
-/// Read-only seam for external operating-system diagnostic queries.
+/// Unified operating-system host seam for Diagnostics (host queries and OS settings launches).
 ///
-/// Local **Game Installation** write-access probes and standalone shell launches
-/// (`open_keyboard_settings`) stay outside this seam; `swkotor.ini` settings cross into
-/// [`DiagnosticsSnapshot::capture`] as an already-inspected [`IniSnapshot`].
+/// Local **Game Installation** write-access probes live on [`crate::install::GameInstall`];
+/// `swkotor.ini` settings cross into [`DiagnosticsSnapshot::capture`] as an already-inspected
+/// [`IniSnapshot`].
 pub trait HostEnv {
     /// Returns executable names of currently running host processes.
     fn process_names(&self) -> Vec<String>;
@@ -31,6 +30,8 @@ pub trait HostEnv {
     fn print_screen_opens_snipping(&self) -> Option<bool>;
     /// Queries recent Windows Application Event Log `Application Error` (EventID 1000) XML entries.
     fn query_app_error_events_xml(&self, max_events: usize) -> Result<String, String>;
+    /// Opens OS keyboard accessibility settings (Windows Settings → Accessibility → Keyboard).
+    fn open_keyboard_settings(&self) -> Result<(), String>;
     /// Converts a host-local wall-clock [`DateTime`] into a UTC [`DateTime`].
     fn local_to_utc(&self, local: DateTime) -> Option<DateTime>;
     /// Converts a UTC [`DateTime`] into a host-local wall-clock [`DateTime`] for display.
@@ -57,6 +58,10 @@ impl HostEnv for SystemHost {
         imp::query_app_error_events_xml(max_events)
     }
 
+    fn open_keyboard_settings(&self) -> Result<(), String> {
+        imp::open_keyboard_settings()
+    }
+
     fn local_to_utc(&self, local: DateTime) -> Option<DateTime> {
         imp::local_to_utc(local)
     }
@@ -76,6 +81,8 @@ pub struct MockHost {
     pub sticky_keys_flags: Option<u32>,
     pub print_screen_opens_snipping: Option<bool>,
     pub event_log_xml: Result<String, String>,
+    pub open_keyboard_settings_result: Result<(), String>,
+    pub open_keyboard_settings_calls: std::sync::atomic::AtomicUsize,
     /// Fixed local offset from UTC in minutes (e.g. `Some(-480)` for UTC-8, `Some(540)` for UTC+9),
     /// or `None` when local timezone conversion is unavailable.
     pub utc_offset_minutes: Option<i32>,
@@ -85,6 +92,11 @@ pub struct MockHost {
 impl MockHost {
     pub fn process_names_call_count(&self) -> usize {
         self.process_names_calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn open_keyboard_settings_call_count(&self) -> usize {
+        self.open_keyboard_settings_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -98,6 +110,8 @@ impl Default for MockHost {
             sticky_keys_flags: None,
             print_screen_opens_snipping: Some(false),
             event_log_xml: Ok(String::new()),
+            open_keyboard_settings_result: Ok(()),
+            open_keyboard_settings_calls: std::sync::atomic::AtomicUsize::new(0),
             utc_offset_minutes: Some(0),
         }
     }
@@ -123,6 +137,12 @@ impl HostEnv for MockHost {
 
     fn query_app_error_events_xml(&self, _max_events: usize) -> Result<String, String> {
         self.event_log_xml.clone()
+    }
+
+    fn open_keyboard_settings(&self) -> Result<(), String> {
+        self.open_keyboard_settings_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.open_keyboard_settings_result.clone()
     }
 
     fn local_to_utc(&self, local: DateTime) -> Option<DateTime> {
@@ -319,14 +339,6 @@ fn push_install_screenshot_checks(items: &mut Vec<Item>, game: &GameDiagnosticsI
             text: "Suite patches do not alter screenshot code; only buffer size scales with resolution.".into(),
         });
     }
-}
-
-pub fn open_keyboard_settings() -> Result<(), String> {
-    std::process::Command::new("explorer")
-        .arg("ms-settings:easeofaccess-keyboard")
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Couldn't open Windows Settings: {e}"))
 }
 
 /// Number of recent `Application Error` (EventID 1000) events requested from Windows Event Log
@@ -698,12 +710,6 @@ fn unescape_xml(s: &str) -> String {
     out
 }
 
-pub fn folder_writable(game: &Path) -> Result<(), String> {
-    let probe = game.join("kotor-suite-write-test.tmp");
-    std::fs::write(&probe, b"test").map_err(|e| e.to_string())?;
-    std::fs::remove_file(&probe).map_err(|e| e.to_string())
-}
-
 #[cfg(windows)]
 mod imp {
     use super::AccessibilityKey;
@@ -848,6 +854,14 @@ mod imp {
         };
         (r == 0).then_some(value != 0)
     }
+
+    pub fn open_keyboard_settings() -> Result<(), String> {
+        std::process::Command::new("explorer")
+            .arg("ms-settings:easeofaccess-keyboard")
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Couldn't open Windows Settings: {e}"))
+    }
 }
 
 #[cfg(not(windows))]
@@ -866,6 +880,9 @@ mod imp {
     }
     pub fn query_app_error_events_xml(_max_events: usize) -> Result<String, String> {
         Err("Windows Event Log crash inspection is only available on Windows.".into())
+    }
+    pub fn open_keyboard_settings() -> Result<(), String> {
+        Err("Windows Keyboard Settings is only available on Windows.".into())
     }
     pub fn local_to_utc(local: DateTime) -> Option<DateTime> {
         Some(local)
@@ -1354,18 +1371,31 @@ mod tests {
     }
 
     #[test]
-    fn folder_writable_probes_and_cleans_up_temp_dir() {
-        let dir = temp_dir("writable");
+    fn mock_host_open_keyboard_settings_returns_configured_outcome_and_counts_calls() {
+        let ok_host = MockHost::default();
+        assert_eq!(ok_host.open_keyboard_settings_call_count(), 0);
+        let host_ref: &dyn HostEnv = &ok_host;
+        assert_eq!(host_ref.open_keyboard_settings(), Ok(()));
+        assert_eq!(ok_host.open_keyboard_settings_call_count(), 1);
 
-        assert_eq!(folder_writable(&dir), Ok(()));
-        assert!(
-            fs::read_dir(&dir).unwrap().next().is_none(),
-            "write-access probe should clean up its temporary file"
+        let err_host = MockHost {
+            open_keyboard_settings_result: Err("Couldn't open Windows Settings: blocked".into()),
+            ..MockHost::default()
+        };
+        let err_ref: &dyn HostEnv = &err_host;
+        assert_eq!(
+            err_ref.open_keyboard_settings(),
+            Err("Couldn't open Windows Settings: blocked".into())
         );
+        assert_eq!(err_host.open_keyboard_settings_call_count(), 1);
+    }
 
-        let missing = dir.join("does-not-exist");
-        assert!(folder_writable(&missing).is_err());
-
-        let _ = fs::remove_dir_all(&dir);
+    #[cfg(not(windows))]
+    #[test]
+    fn system_host_open_keyboard_settings_returns_platform_error_on_non_windows() {
+        assert_eq!(
+            SystemHost.open_keyboard_settings(),
+            Err("Windows Keyboard Settings is only available on Windows.".into())
+        );
     }
 }

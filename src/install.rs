@@ -5,11 +5,13 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
+use crate::atomic_fs::{self, ProbeWriteError};
 use crate::display::ScreenSettings;
 use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
 use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot};
 use crate::patch::{ExeCommit, ExeEdit, ExePlan, ExeSnapshot, GameExe, PatchId, PatchState};
 use crate::prefs::{PatchHistory, UserPrefs};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -143,6 +145,28 @@ pub struct RestoreOutcome {
     pub hud_removed: bool,
     pub history_warning: Option<String>,
 }
+
+/// Domain failure returned by [`GameInstall::check_writable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteProbeError {
+    /// Creating, writing, or syncing a probe temporary file in the **Game Installation** failed.
+    Write(String),
+    /// A probe temporary file was written, but deleting it afterwards failed.
+    Cleanup { path: PathBuf, reason: String },
+}
+
+impl fmt::Display for WriteProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(reason) => f.write_str(reason),
+            Self::Cleanup { path, reason } => {
+                write!(f, "could not delete temporary file {} ({reason})", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for WriteProbeError {}
 
 impl GameInstall {
     /// Opens a KotOR **Game Installation** from either its directory or direct path to `swkotor.exe`.
@@ -351,6 +375,19 @@ impl GameInstall {
     /// needed, or skipping writes when already set).
     pub fn enable_hud_in_screenshots(&self) -> Result<IniCommit, String> {
         self.ini.plan(IniEdit::EnableHudInScreenshots)?.commit()
+    }
+
+    /// Probes write and delete permissions in the **Game Installation** directory (where KotOR
+    /// saves TGA screenshots) via an exclusive temporary file, without probing or creating
+    /// `Override/`.
+    pub fn check_writable(&self) -> Result<(), WriteProbeError> {
+        atomic_fs::probe_writable(&self.root).map_err(|err| match err {
+            ProbeWriteError::Write(source) => WriteProbeError::Write(source.to_string()),
+            ProbeWriteError::Cleanup { path, source } => WriteProbeError::Cleanup {
+                path,
+                reason: source.to_string(),
+            },
+        })
     }
 
     fn record_after_mutation(&self, exe: &ExeCommit) -> Option<String> {
@@ -1157,5 +1194,75 @@ mod tests {
         assert!(hist_text.contains("nothing on (original game)"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_writable_probes_only_game_installation_preserves_existing_files_and_handles_missing_or_file_root() {
+        let (dir, _) = make_synthetic_install_without_archives("check-writable");
+        let existing_tmp = dir.join("kotor-suite-write-test.tmp");
+        let existing_note = dir.join("notes.txt");
+        fs::write(&existing_tmp, b"player-temp-bytes").unwrap();
+        fs::write(&existing_note, b"keep-untouched").unwrap();
+        assert!(!dir.join("Override").exists());
+
+        let install = GameInstall::open(&dir).unwrap();
+        let entries_before: Vec<PathBuf> = {
+            let mut v: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            v.sort();
+            v
+        };
+
+        // 1. Writable Game Installation succeeds with zero leftovers, no Override/ creation,
+        //    and all pre-existing files (including kotor-suite-write-test.tmp) untouched.
+        assert_eq!(install.check_writable(), Ok(()));
+        assert!(!dir.join("Override").exists(), "check_writable must not create Override/");
+        assert_eq!(fs::read(&existing_tmp).unwrap(), b"player-temp-bytes");
+        assert_eq!(fs::read(&existing_note).unwrap(), b"keep-untouched");
+        let entries_after: Vec<PathBuf> = {
+            let mut v: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(entries_after, entries_before);
+
+        // 2. Deleted installation root fails with WriteProbeError::Write.
+        fs::remove_dir_all(&dir).unwrap();
+        let missing_err = install.check_writable().unwrap_err();
+        assert!(
+            matches!(&missing_err, WriteProbeError::Write(msg) if !msg.is_empty()),
+            "expected WriteProbeError::Write for deleted root, got {:?}",
+            missing_err
+        );
+        assert_eq!(missing_err.to_string(), match &missing_err {
+            WriteProbeError::Write(msg) => msg.clone(),
+            WriteProbeError::Cleanup { .. } => unreachable!(),
+        });
+
+        // 3. Non-directory file at installation root fails with WriteProbeError::Write.
+        fs::write(&dir, b"not-a-directory").unwrap();
+        let file_err = install.check_writable().unwrap_err();
+        assert!(
+            matches!(&file_err, WriteProbeError::Write(msg) if !msg.is_empty()),
+            "expected WriteProbeError::Write for file root, got {:?}",
+            file_err
+        );
+        assert_eq!(fs::read(&dir).unwrap(), b"not-a-directory");
+
+        // 4. Cleanup variant Display surfaces both the stranded temp file path and reason.
+        let cleanup_err = WriteProbeError::Cleanup {
+            path: PathBuf::from("C:/KotOR/.kotor-suite-write-test.1.0.tmp"),
+            reason: "sharing violation".into(),
+        };
+        let cleanup_display = cleanup_err.to_string();
+        assert!(cleanup_display.contains(".kotor-suite-write-test.1.0.tmp"));
+        assert!(cleanup_display.contains("sharing violation"));
+
+        let _ = fs::remove_file(&dir);
     }
 }

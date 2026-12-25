@@ -54,6 +54,41 @@ impl std::error::Error for AtomicWriteError {
     }
 }
 
+/// Phase-tagged error returned by [`probe_writable`].
+#[derive(Debug)]
+pub enum ProbeWriteError {
+    /// Failed while validating the target directory or creating, writing, or syncing the probe temporary file.
+    Write(io::Error),
+    /// The probe temporary file was written and synced, but deleting it afterwards failed.
+    Cleanup { path: PathBuf, source: io::Error },
+}
+
+impl ProbeWriteError {
+    /// Returns the underlying [`io::Error`] regardless of whether writing or cleanup failed.
+    pub fn io_error(&self) -> &io::Error {
+        match self {
+            Self::Write(err) | Self::Cleanup { source: err, .. } => err,
+        }
+    }
+}
+
+impl fmt::Display for ProbeWriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Write(err) => err.fmt(f),
+            Self::Cleanup { path, source } => {
+                write!(f, "could not delete temporary file {}: {source}", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProbeWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.io_error())
+    }
+}
+
 impl CommitError {
     /// Borrows the underlying rename [`io::Error`].
     pub fn io_error(&self) -> &io::Error {
@@ -149,6 +184,19 @@ impl StagedFile {
             Err(source) => Err(CommitError { source, staged: self }),
         }
     }
+
+    /// Disarms automatic [`Drop`] cleanup and explicitly deletes the staged temporary file,
+    /// returning the leftover path and [`io::Error`] if deletion fails.
+    fn discard(mut self) -> Result<(), (PathBuf, io::Error)> {
+        let tmp_path = self
+            .tmp_path
+            .take()
+            .expect("live StagedFile always holds a temp path");
+        match fs::remove_file(&tmp_path) {
+            Ok(()) => Ok(()),
+            Err(source) => Err((tmp_path, source)),
+        }
+    }
 }
 
 impl Drop for StagedFile {
@@ -172,6 +220,28 @@ pub fn write_atomic(dst: impl AsRef<Path>, bytes: &[u8]) -> Result<(), AtomicWri
     staged
         .commit()
         .map_err(|err| AtomicWriteError::Commit(err.into_io_error()))
+}
+
+const WRITE_PROBE_STEM: &str = "kotor-suite-write-test";
+
+fn finish_probe(staged: StagedFile) -> Result<(), ProbeWriteError> {
+    staged
+        .discard()
+        .map_err(|(path, source)| ProbeWriteError::Cleanup { path, source })
+}
+
+/// Verifies that `dir` permits creating, syncing, and deleting an exclusive temporary file.
+pub fn probe_writable(dir: impl AsRef<Path>) -> Result<(), ProbeWriteError> {
+    let dir = dir.as_ref();
+    if dir.as_os_str().is_empty() {
+        return Err(ProbeWriteError::Write(io::Error::new(
+            ErrorKind::InvalidInput,
+            "Target directory path is empty",
+        )));
+    }
+    let staged =
+        StagedFile::stage(dir.join(WRITE_PROBE_STEM), b"test").map_err(ProbeWriteError::Write)?;
+    finish_probe(staged)
 }
 
 #[cfg(test)]
@@ -511,6 +581,185 @@ mod tests {
         assert_eq!(fs::read(&dst).unwrap(), b"osstr-payload");
         assert!(tmp_files_in(&dir).is_empty());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_writable_succeeds_in_writable_dir_and_rejects_empty_missing_and_file_paths() {
+        use std::error::Error;
+
+        let dir = temp_dir("probe-basic");
+
+        // 1. Writable directory succeeds with zero .tmp leftovers.
+        probe_writable(&dir).unwrap();
+        assert!(
+            fs::read_dir(&dir).unwrap().next().is_none(),
+            "probe_writable must leave zero files behind"
+        );
+
+        // 2. Empty path fails with ProbeWriteError::Write(InvalidInput).
+        let empty_err = probe_writable(Path::new("")).unwrap_err();
+        assert!(
+            matches!(&empty_err, ProbeWriteError::Write(e) if e.kind() == ErrorKind::InvalidInput),
+            "expected Write(InvalidInput) for empty path, got {:?}",
+            empty_err
+        );
+        assert_eq!(empty_err.io_error().kind(), ErrorKind::InvalidInput);
+        assert_eq!(empty_err.to_string(), empty_err.io_error().to_string());
+        assert!(empty_err.source().is_some());
+
+        // 3. Missing directory fails with ProbeWriteError::Write(NotFound) without creating dirs.
+        let missing_root = dir.join("does-not-exist");
+        let missing_nested = missing_root.join("nested");
+        let missing_err = probe_writable(&missing_nested).unwrap_err();
+        assert!(
+            matches!(&missing_err, ProbeWriteError::Write(e) if e.kind() == ErrorKind::NotFound),
+            "expected Write(NotFound) for missing dir, got {:?}",
+            missing_err
+        );
+        assert_eq!(missing_err.io_error().kind(), ErrorKind::NotFound);
+        assert!(!missing_root.exists(), "probe_writable must never create missing directories");
+
+        // 4. Non-directory file path fails with ProbeWriteError::Write and leaves file untouched.
+        let regular_file = dir.join("not-a-dir.txt");
+        fs::write(&regular_file, b"keep-me").unwrap();
+        let file_err = probe_writable(&regular_file).unwrap_err();
+        assert!(
+            matches!(&file_err, ProbeWriteError::Write(_)),
+            "expected Write error for non-directory path, got {:?}",
+            file_err
+        );
+        assert_eq!(fs::read(&regular_file).unwrap(), b"keep-me");
+        assert!(tmp_files_in(&dir).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_writable_skips_tmp_collisions_and_empty_path_never_touches_cwd() {
+        const CHILD_ENV: &str = "KOTOR_ATOMIC_FS_PROBE_COLLISION_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // 1. Empty path must fail before touching CWD (which starts completely empty).
+            let empty_err = probe_writable(Path::new("")).unwrap_err();
+            assert!(matches!(&empty_err, ProbeWriteError::Write(e) if e.kind() == ErrorKind::InvalidInput));
+            assert!(
+                fs::read_dir(".").unwrap().next().is_none(),
+                "empty path probe must not touch CWD"
+            );
+
+            // 2. Fresh child starts at TMP_SEQ = 0: pre-create seq 0 and seq 1 collisions plus
+            //    the legacy fixed probe filename; probe_writable must skip them via create_new(true)
+            //    and leave every pre-existing file byte-identically intact.
+            let pid = std::process::id();
+            let collide_0 = PathBuf::from(format!(".{WRITE_PROBE_STEM}.{pid}.0.tmp"));
+            let collide_1 = PathBuf::from(format!(".{WRITE_PROBE_STEM}.{pid}.1.tmp"));
+            let legacy_probe = PathBuf::from("kotor-suite-write-test.tmp");
+            fs::write(&collide_0, b"pre-existing-probe-0").unwrap();
+            fs::write(&collide_1, b"pre-existing-probe-1").unwrap();
+            fs::write(&legacy_probe, b"user-file-do-not-clobber").unwrap();
+
+            probe_writable(Path::new(".")).unwrap();
+
+            assert_eq!(fs::read(&collide_0).unwrap(), b"pre-existing-probe-0");
+            assert_eq!(fs::read(&collide_1).unwrap(), b"pre-existing-probe-1");
+            assert_eq!(fs::read(&legacy_probe).unwrap(), b"user-file-do-not-clobber");
+            let mut remaining = tmp_files_in(Path::new("."));
+            remaining.sort();
+            let mut expected = vec![
+                Path::new(".").join(&collide_0),
+                Path::new(".").join(&collide_1),
+                Path::new(".").join(&legacy_probe),
+            ];
+            expected.sort();
+            assert_eq!(remaining, expected);
+            return;
+        }
+
+        let dir = temp_dir("probe-collision");
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "atomic_fs::tests::probe_writable_skips_tmp_collisions_and_empty_path_never_touches_cwd",
+            ])
+            .env(CHILD_ENV, "1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "isolated probe collision child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn discard_delete_failure_propagates_probe_cleanup_error_with_exact_tmp_path() {
+        use std::error::Error;
+
+        let dir = temp_dir("probe-cleanup-err");
+        let staged = StagedFile::stage(dir.join(WRITE_PROBE_STEM), b"test").unwrap();
+        let tmps = tmp_files_in(&dir);
+        assert_eq!(tmps.len(), 1, "expected exactly one staged probe .tmp, got {tmps:?}");
+        let expected_tmp = tmps[0].clone();
+
+        #[cfg(windows)]
+        let lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&expected_tmp)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let res = finish_probe(staged);
+        let still_exists = expected_tmp.is_file();
+
+        // Release lock / restore permissions before asserting so cleanup always succeeds.
+        #[cfg(windows)]
+        drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+
+        let err = res.expect_err("locked or read-only directory must fail probe cleanup");
+        assert!(still_exists, "failed cleanup must leave the staged .tmp on disk");
+        let display = err.to_string();
+        let io_kind = err.io_error().kind();
+        let io_msg = err.io_error().to_string();
+        assert!(err.source().is_some());
+        match err {
+            ProbeWriteError::Cleanup { path, source } => {
+                assert_eq!(path, expected_tmp);
+                assert_eq!(source.kind(), io_kind);
+                assert!(
+                    display.contains(&expected_tmp.to_string_lossy().into_owned()),
+                    "Display should include leftover temp path: {display}"
+                );
+                assert!(
+                    display.contains(&io_msg),
+                    "Display should include underlying IO error: {display}"
+                );
+            }
+            ProbeWriteError::Write(other) => {
+                panic!("expected ProbeWriteError::Cleanup, got Write({other:?})");
+            }
+        }
+
+        fs::remove_file(&expected_tmp).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
