@@ -56,7 +56,6 @@ impl std::error::Error for AtomicWriteError {
 
 impl CommitError {
     /// Borrows the underlying rename [`io::Error`].
-    #[allow(dead_code)] // Consumed by tests and upcoming two-phase callers (#36)
     pub fn io_error(&self) -> &io::Error {
         &self.source
     }
@@ -69,7 +68,6 @@ impl CommitError {
     }
 
     /// Disarms automatic `.tmp` cleanup and returns the preserved temporary file path and rename [`io::Error`].
-    #[allow(dead_code)] // Consumed by tests and upcoming two-phase callers (#36)
     pub fn retain_temp(mut self) -> (PathBuf, io::Error) {
         let tmp_path = self
             .staged

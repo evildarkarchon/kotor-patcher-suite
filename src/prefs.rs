@@ -33,7 +33,7 @@ const LEGACY_DIR_NAME: &str = "kotor-widescreen";
 const LAST_GAME_DIR_FILE: &str = "last-game-dir.txt";
 const SUITE_STABILITY_FILE: &str = "play-with.txt";
 const HISTORY_FILE: &str = "history.txt";
-pub(crate) const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
+const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
 
 /// Primary and optional legacy file paths for the **Driver Undo Snapshot** (`nvidia-undo.txt`).
 #[derive(Clone, Debug, PartialEq, Eq)]
