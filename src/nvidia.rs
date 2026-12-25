@@ -485,6 +485,7 @@ fn format_undo_snapshot(raw: &RawProfile) -> String {
 
 fn stage_undo_snapshot(primary: &Path, bytes: &[u8]) -> Result<StagedFile, String> {
     let non_empty_parent = primary.parent().filter(|p| !p.as_os_str().is_empty());
+    // Gate create_dir_all so invalid filename-less paths never create directories before StagedFile::stage rejects them.
     if primary.file_name().is_some()
         && let Some(dir) = non_empty_parent
     {

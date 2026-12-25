@@ -354,30 +354,28 @@ impl OverrideStore {
     fn stage_gui_files(
         &self,
         generated: &GeneratedHud,
-    ) -> Result<[(&'static str, PathBuf, StagedFile); 2], String> {
-        let hud_dst = self.override_dir.join(HUD_FILE);
-        let hud = StagedFile::stage(&hud_dst, &generated.hud_bytes)
+    ) -> Result<[(&'static str, StagedFile); 2], String> {
+        let hud = StagedFile::stage(self.override_dir.join(HUD_FILE), &generated.hud_bytes)
             .map_err(|e| format!("Couldn't write temporary file for {HUD_FILE}: {e}"))?;
-        let tip_dst = self.override_dir.join(TOOLTIP_FILE);
-        let tip = StagedFile::stage(&tip_dst, &generated.tooltip_bytes)
+        let tip = StagedFile::stage(self.override_dir.join(TOOLTIP_FILE), &generated.tooltip_bytes)
             .map_err(|e| format!("Couldn't write temporary file for {TOOLTIP_FILE}: {e}"))?;
-        Ok([(HUD_FILE, hud_dst, hud), (TOOLTIP_FILE, tip_dst, tip)])
+        Ok([(HUD_FILE, hud), (TOOLTIP_FILE, tip)])
     }
 
     fn commit_marker_and_staged_files(
         &self,
         marker_bytes: &[u8],
-        staged: [(&'static str, PathBuf, StagedFile); 2],
+        staged: [(&'static str, StagedFile); 2],
         rollback_on_error: bool,
     ) -> Result<(), String> {
         self.write_marker(marker_bytes)?;
-        let mut placed: Vec<PathBuf> = Vec::with_capacity(staged.len());
-        for (target_name, dst_path, file) in staged {
+        let mut placed: Vec<&'static str> = Vec::with_capacity(staged.len());
+        for (target_name, file) in staged {
             if let Err(err) = file.commit() {
                 if rollback_on_error {
                     let mut rolled_back_all = true;
-                    for dst in placed {
-                        match fs::remove_file(&dst) {
+                    for name in placed {
+                        match fs::remove_file(self.override_dir.join(name)) {
                             Ok(()) => {}
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(_) => rolled_back_all = false,
@@ -389,7 +387,7 @@ impl OverrideStore {
                 }
                 return Err(format!("Couldn't write {target_name}: {}", err.io_error()));
             }
-            placed.push(dst_path);
+            placed.push(target_name);
         }
         Ok(())
     }
