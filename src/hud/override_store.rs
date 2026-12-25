@@ -2,11 +2,10 @@
 //! marker persistence, legacy prose marker compatibility, and atomic `.gui` replacement (ADR-0003).
 
 use super::{has_builtin_hud, GeneratedHud};
+use crate::atomic_fs::{self, AtomicWriteError, StagedFile};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const HUD_FILE: &str = "mipc28x6.gui";
 const TOOLTIP_FILE: &str = "tooltip6X4.gui";
@@ -128,14 +127,6 @@ enum MarkerState {
     Legacy(LegacyMarker),
     V1(V1Marker),
 }
-
-struct StagedGuiFile {
-    target_name: &'static str,
-    tmp_path: PathBuf,
-    dst_path: PathBuf,
-}
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl OverrideStore {
     /// Creates an [`OverrideStore`] scoped to a **Game Installation** directory.
@@ -342,7 +333,7 @@ impl OverrideStore {
                         let transitional_marker =
                             format_v1_marker(*width, *height, &hud_hash, &tip_hash, &transitional_prev);
                         self.commit_marker_and_staged_files(transitional_marker.as_bytes(), staged, false)?;
-                        write_atomic_in_dir(&self.override_dir, MARKER_FILE, final_marker.as_bytes())?;
+                        self.write_marker(final_marker.as_bytes())?;
                     }
                 }
 
@@ -351,53 +342,42 @@ impl OverrideStore {
         }
     }
 
-    fn stage_gui_files(&self, generated: &GeneratedHud) -> Result<[StagedGuiFile; 2], String> {
-        let hud_tmp = stage_temp_file(&self.override_dir, HUD_FILE, &generated.hud_bytes)?;
-        let tip_tmp = match stage_temp_file(&self.override_dir, TOOLTIP_FILE, &generated.tooltip_bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = fs::remove_file(&hud_tmp);
-                return Err(e);
+    fn write_marker(&self, marker_bytes: &[u8]) -> Result<(), String> {
+        atomic_fs::write_atomic(self.marker_path(), marker_bytes).map_err(|err| match err {
+            AtomicWriteError::Stage(e) => {
+                format!("Couldn't write temporary file for {MARKER_FILE}: {e}")
             }
-        };
-        Ok([
-            StagedGuiFile {
-                target_name: HUD_FILE,
-                tmp_path: hud_tmp,
-                dst_path: self.override_dir.join(HUD_FILE),
-            },
-            StagedGuiFile {
-                target_name: TOOLTIP_FILE,
-                tmp_path: tip_tmp,
-                dst_path: self.override_dir.join(TOOLTIP_FILE),
-            },
-        ])
+            AtomicWriteError::Commit(e) => format!("Couldn't write {MARKER_FILE}: {e}"),
+        })
+    }
+
+    fn stage_gui_files(
+        &self,
+        generated: &GeneratedHud,
+    ) -> Result<[(&'static str, StagedFile); 2], String> {
+        let hud = StagedFile::stage(self.override_dir.join(HUD_FILE), &generated.hud_bytes)
+            .map_err(|e| format!("Couldn't write temporary file for {HUD_FILE}: {e}"))?;
+        let tip = StagedFile::stage(self.override_dir.join(TOOLTIP_FILE), &generated.tooltip_bytes)
+            .map_err(|e| format!("Couldn't write temporary file for {TOOLTIP_FILE}: {e}"))?;
+        Ok([(HUD_FILE, hud), (TOOLTIP_FILE, tip)])
     }
 
     fn commit_marker_and_staged_files(
         &self,
         marker_bytes: &[u8],
-        staged: [StagedGuiFile; 2],
+        staged: [(&'static str, StagedFile); 2],
         rollback_on_error: bool,
     ) -> Result<(), String> {
-        if let Err(e) = write_atomic_in_dir(&self.override_dir, MARKER_FILE, marker_bytes) {
-            cleanup_staged_gui_files(&staged);
-            return Err(e);
-        }
-        let mut placed: Vec<PathBuf> = Vec::with_capacity(staged.len());
-        let mut iter = staged.into_iter();
-        while let Some(file) = iter.next() {
-            if let Err(e) = fs::rename(&file.tmp_path, &file.dst_path) {
-                let _ = fs::remove_file(&file.tmp_path);
-                for remaining in iter {
-                    let _ = fs::remove_file(&remaining.tmp_path);
-                }
+        self.write_marker(marker_bytes)?;
+        let mut placed: Vec<&'static str> = Vec::with_capacity(staged.len());
+        for (target_name, file) in staged {
+            if let Err(err) = file.commit() {
                 if rollback_on_error {
                     let mut rolled_back_all = true;
-                    for dst in placed {
-                        match fs::remove_file(&dst) {
+                    for name in placed {
+                        match fs::remove_file(self.override_dir.join(name)) {
                             Ok(()) => {}
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                             Err(_) => rolled_back_all = false,
                         }
                     }
@@ -405,9 +385,9 @@ impl OverrideStore {
                         let _ = fs::remove_file(self.marker_path());
                     }
                 }
-                return Err(format!("Couldn't write {}: {e}", file.target_name));
+                return Err(format!("Couldn't write {target_name}: {}", err.io_error()));
             }
-            placed.push(file.dst_path);
+            placed.push(target_name);
         }
         Ok(())
     }
@@ -466,12 +446,6 @@ impl OverrideStore {
                 Ok(removed_any)
             }
         }
-    }
-}
-
-fn cleanup_staged_gui_files(staged: &[StagedGuiFile]) {
-    for file in staged {
-        let _ = fs::remove_file(&file.tmp_path);
     }
 }
 
@@ -676,42 +650,6 @@ fn parse_v1_marker(text: &str) -> MarkerState {
         }
         _ => MarkerState::Corrupt,
     }
-}
-
-fn stage_temp_file(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
-    let pid = std::process::id();
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{target_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Couldn't create temporary file for {target_name}: {e}")),
-        }
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write temporary file for {target_name}: {e}"));
-    }
-    Ok(tmp)
-}
-
-fn write_atomic_in_dir(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<(), String> {
-    let tmp = stage_temp_file(dir, target_name, bytes)?;
-    let dst = dir.join(target_name);
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write {target_name}: {e}"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1203,5 +1141,84 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_store_cleans_up_all_staged_tmp_files_on_marker_or_first_gui_commit_failure() {
+        let hud_a = GeneratedHud {
+            hud_bytes: b"HUD_1920x1080_BYTES".to_vec(),
+            tooltip_bytes: b"TIP_1920x1080_BYTES".to_vec(),
+        };
+        let hud_b = GeneratedHud {
+            hud_bytes: b"HUD_2560x1440_BYTES".to_vec(),
+            tooltip_bytes: b"TIP_2560x1440_BYTES".to_vec(),
+        };
+        let tmp_files = |ov: &Path| -> Vec<String> {
+            fs::read_dir(ov)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|n| n.ends_with(".tmp"))
+                .collect()
+        };
+
+        // 1. Marker commit failure (obstructed by directory) cleans up both staged .gui .tmp files
+        //    and the marker .tmp file without placing either .gui file.
+        let dir_marker = temp_hud_dir("override-marker-commit-fail");
+        let ov_marker = dir_marker.join("Override");
+        let store_marker = OverrideStore::new(&dir_marker);
+        let plan_marker = store_marker.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
+        fs::create_dir_all(ov_marker.join("kotor-widescreen-files.txt")).unwrap();
+        let err = store_marker.commit_install(&plan_marker).unwrap_err();
+        assert!(
+            err.contains("Couldn't write kotor-widescreen-files.txt"),
+            "unexpected marker commit error: {err}"
+        );
+        assert!(!ov_marker.join("mipc28x6.gui").exists());
+        assert!(!ov_marker.join("tooltip6X4.gui").exists());
+        assert!(tmp_files(&ov_marker).is_empty(), "leftover .tmp files: {:?}", tmp_files(&ov_marker));
+        let _ = fs::remove_dir_all(&dir_marker);
+
+        // 2. Fresh-install commit failure on the FIRST .gui file rolls back the fresh marker and
+        //    deletes both the failing file's .tmp and the second uncommitted .gui .tmp.
+        let dir_first = temp_hud_dir("override-first-gui-fresh-fail");
+        let ov_first = dir_first.join("Override");
+        let store_first = OverrideStore::new(&dir_first);
+        let plan_first = store_first.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
+        fs::create_dir_all(ov_first.join("mipc28x6.gui")).unwrap();
+        let err = store_first.commit_install(&plan_first).unwrap_err();
+        assert!(
+            err.contains("Couldn't write mipc28x6.gui"),
+            "unexpected first-gui commit error: {err}"
+        );
+        assert!(!ov_first.join("kotor-widescreen-files.txt").exists(), "fresh marker must be rolled back");
+        assert!(!ov_first.join("tooltip6X4.gui").exists());
+        assert!(tmp_files(&ov_first).is_empty(), "leftover .tmp files: {:?}", tmp_files(&ov_first));
+        let _ = fs::remove_dir_all(&dir_first);
+
+        // 3. Update commit failure on the FIRST .gui file preserves the transitional marker and
+        //    existing tooltip6X4.gui while deleting both uncommitted .gui .tmp files.
+        let dir_upd = temp_hud_dir("override-first-gui-update-fail");
+        let ov_upd = dir_upd.join("Override");
+        let store_upd = OverrideStore::new(&dir_upd);
+        let init_plan = store_upd.plan_install(1920, 1080, || Ok(hud_a.clone())).unwrap();
+        store_upd.commit_install(&init_plan).unwrap();
+
+        let upd_plan = store_upd.plan_install(2560, 1440, || Ok(hud_b.clone())).unwrap();
+        fs::remove_file(ov_upd.join("mipc28x6.gui")).unwrap();
+        fs::create_dir_all(ov_upd.join("mipc28x6.gui")).unwrap();
+        let err = store_upd.commit_install(&upd_plan).unwrap_err();
+        assert!(
+            err.contains("Couldn't write mipc28x6.gui"),
+            "unexpected update first-gui commit error: {err}"
+        );
+        assert!(
+            fs::read_to_string(ov_upd.join("kotor-widescreen-files.txt"))
+                .unwrap()
+                .contains("prev_file="),
+            "transitional marker must remain on update commit failure"
+        );
+        assert_eq!(fs::read(ov_upd.join("tooltip6X4.gui")).unwrap(), hud_a.tooltip_bytes);
+        assert!(tmp_files(&ov_upd).is_empty(), "leftover .tmp files: {:?}", tmp_files(&ov_upd));
+        let _ = fs::remove_dir_all(&dir_upd);
     }
 }
