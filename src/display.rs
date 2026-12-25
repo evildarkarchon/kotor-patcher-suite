@@ -217,15 +217,13 @@ impl DisplaySelection {
     }
 
     pub fn refresh_options(&self) -> impl Iterator<Item = RefreshOption> {
-        let rates = self
-            .mode(self.selected)
-            .map(|m| m.refresh_rates.as_slice())
-            .filter(|rates| !rates.is_empty())
-            .unwrap_or(FALLBACK_REFRESH_RATES);
-        rates.iter().copied().map(|hz| RefreshOption {
-            hz,
-            safety: refresh_safety(hz),
-        })
+        self.selected_refresh_rates()
+            .iter()
+            .copied()
+            .map(|hz| RefreshOption {
+                hz,
+                safety: refresh_safety(hz),
+            })
     }
 
     pub fn apply_defaults(&mut self, ini_screen: Option<ScreenSettings>) {
@@ -280,15 +278,15 @@ impl DisplaySelection {
         self.modes.iter().find(|m| (m.width, m.height) == size)
     }
 
-    fn fix_refresh(&mut self) {
-        let Some(rates) = self
-            .mode(self.selected)
+    fn selected_refresh_rates(&self) -> &[u32] {
+        self.mode(self.selected)
             .map(|m| m.refresh_rates.as_slice())
             .filter(|rates| !rates.is_empty())
-        else {
-            self.refresh = SAFE_HZ;
-            return;
-        };
+            .unwrap_or(FALLBACK_REFRESH_RATES)
+    }
+
+    fn fix_refresh(&mut self) {
+        let rates = self.selected_refresh_rates();
         if !rates.contains(&self.refresh) {
             self.refresh = if rates.contains(&SAFE_HZ) {
                 SAFE_HZ

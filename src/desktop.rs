@@ -261,8 +261,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         };
         state.open_install(&initial_path);
         state.refresh_nvidia();
-        let ini_screen = state.install_status().and_then(|st| st.ini.screen());
-        state.display.apply_defaults(ini_screen);
+        state.apply_display_defaults();
         state
     }
 
@@ -324,12 +323,16 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         self.opened_install().map(GameInstall::root)
     }
 
+    fn apply_display_defaults(&mut self) {
+        let ini_screen = self.install_status().and_then(|st| st.ini.screen());
+        self.display.apply_defaults(ini_screen);
+    }
+
     /// Opens a **Game Installation** explicitly (Browse, Detected dropdown, or pressing Enter),
     /// discarding cached **HUD Template** / preview state and picking default display settings.
     pub fn open_game_dir(&mut self, path: &str) {
         self.open_install(path);
-        let ini_screen = self.install_status().and_then(|st| st.ini.screen());
-        self.display.apply_defaults(ini_screen);
+        self.apply_display_defaults();
     }
 
     /// Re-reads the **Game Installation** (reloading base GUI archives and **HUD Template**) and
@@ -353,8 +356,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                 (_, None) => false,
             };
             if root_changed {
-                let ini_screen = self.install_status().and_then(|st| st.ini.screen());
-                self.display.apply_defaults(ini_screen);
+                self.apply_display_defaults();
             }
         }
         self.refresh_nvidia();
