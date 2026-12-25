@@ -22,20 +22,18 @@
 //!   `swkotor.ini` (`crate::ini`, ADR-0005) uses fail-closed pre-flight planning with one-time
 //!   **Stock Backup** and atomic replacement.
 
+use crate::atomic_fs;
 use crate::patch::PatchId;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const APP_DIR_NAME: &str = "kotor-patcher-suite";
 const LEGACY_DIR_NAME: &str = "kotor-widescreen";
 const LAST_GAME_DIR_FILE: &str = "last-game-dir.txt";
 const SUITE_STABILITY_FILE: &str = "play-with.txt";
 const HISTORY_FILE: &str = "history.txt";
-pub(crate) const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const DRIVER_UNDO_FILE: &str = "nvidia-undo.txt";
 
 /// Primary and optional legacy file paths for the **Driver Undo Snapshot** (`nvidia-undo.txt`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,40 +205,8 @@ fn write_settings_file(dir: &Path, name: &str, content: &str) -> Result<(), Stri
     if !dir.as_os_str().is_empty() {
         fs::create_dir_all(dir).map_err(|e| format!("Couldn't create settings folder: {e}"))?;
     }
-    let parent = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    write_atomic_in_dir(parent, name, bytes)
-}
-
-fn write_atomic_in_dir(dir: &Path, target_name: &str, bytes: &[u8]) -> Result<(), String> {
-    let pid = std::process::id();
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".{target_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Couldn't save {target_name}: {e}")),
-        }
-    };
-
-    let write_res = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't save {target_name}: {e}"));
-    }
-
-    let dst = dir.join(target_name);
-    if let Err(e) = fs::rename(&tmp, &dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't save {target_name}: {e}"));
-    }
-    Ok(())
+    atomic_fs::write_atomic(&path, bytes)
+        .map_err(|e| format!("Couldn't save {name}: {}", e.io_error()))
 }
 
 fn platform_config_base() -> Option<PathBuf> {
@@ -561,7 +527,7 @@ fn parse_history_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
 

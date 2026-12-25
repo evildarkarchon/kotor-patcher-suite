@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod atomic_fs;
 mod cli;
 mod desktop;
 mod diagnose;

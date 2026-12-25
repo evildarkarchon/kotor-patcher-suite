@@ -26,7 +26,7 @@ mod imp {
             bi.pszDisplayName = display_name.as_mut_ptr();
             bi.lpszTitle = title_w.as_ptr();
             bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
-            let pidl = SHBrowseForFolderW(&mut bi);
+            let pidl = SHBrowseForFolderW(&bi);
             if pidl.is_null() {
                 return None;
             }

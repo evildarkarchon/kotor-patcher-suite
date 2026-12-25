@@ -1,9 +1,5 @@
-//! Minimal PE32 image helper: VA <-> file offset translation, PE checksum recomputation,
-//! and atomic file replacement.
-
-use std::fs;
-use std::io::Write;
-use std::path::Path;
+//! Minimal pure in-memory PE32 image helper: VA <-> file offset translation and PE checksum
+//! recomputation.
 
 /// One PE section header reduced to address translation needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,45 +151,6 @@ impl PeImage {
         let sum = self.compute_checksum();
         self.data[self.checksum_offset..self.checksum_offset + 4].copy_from_slice(&sum.to_le_bytes());
     }
-}
-
-/// Writes `bytes` atomically to `path` via a temporary file in the same directory, then renames
-/// it over `path`. Prevents half-written executables if the process is interrupted or the target
-/// is locked.
-///
-/// # Errors
-/// Returns a readable message if creating, writing, or replacing the file fails.
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("swkotor.exe");
-    let pid = std::process::id();
-    let mut tmp = parent.join(format!(".{file_name}.{pid}.tmp"));
-    let mut attempt = 0u32;
-    while tmp.exists() {
-        attempt += 1;
-        tmp = parent.join(format!(".{file_name}.{pid}.{attempt}.tmp"));
-    }
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("Couldn't write temporary file for {}: {e}", path.display()));
-    }
-
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Couldn't update {} (is the game still running, or is the folder read-only?): {e}",
-            path.display()
-        ));
-    }
-    Ok(())
 }
 
 fn u16_le(d: &[u8], at: usize) -> Result<u16, String> {

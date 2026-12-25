@@ -1,14 +1,12 @@
 //! Machine-wide `swkotor.exe` **NVIDIA Driver Profile** and **Driver Undo Snapshot**
 //! lifecycle via NVAPI DRS (`nvapi64.dll` / `nvapi.dll`).
 
-use crate::prefs::{DRIVER_UNDO_FILE, DriverUndoPaths, UserPrefs};
+use crate::atomic_fs::StagedFile;
+use crate::prefs::{DriverUndoPaths, UserPrefs};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const THREADED_OPTIMIZATION: u32 = 0x20C1_221E;
 const PRESENT_METHOD: u32 = 0x20D6_90F8;
@@ -228,7 +226,7 @@ impl<B: DrsBackend> NvidiaProfile<B> {
             return Ok(ApplyOutcome { changed: false, undo_warning: None });
         }
 
-        let staged: Option<(PathBuf, PathBuf)> = match self.inspect_undo() {
+        let staged: Option<(StagedFile, &Path)> = match self.inspect_undo() {
             SnapshotState::Valid { .. } => None,
             SnapshotState::Absent => {
                 let Some(DriverUndoPaths { primary, .. }) = self.undo_paths.as_ref() else {
@@ -237,8 +235,8 @@ impl<B: DrsBackend> NvidiaProfile<B> {
                     );
                 };
                 let snapshot_text = format_undo_snapshot(&before);
-                let tmp = stage_undo_temp_file(primary, snapshot_text.as_bytes())?;
-                Some((tmp, primary.clone()))
+                let staged = stage_undo_snapshot(primary, snapshot_text.as_bytes())?;
+                Some((staged, primary.as_path()))
             }
             SnapshotState::Corrupt { path, reason } => {
                 return Err(format!(
@@ -249,25 +247,20 @@ impl<B: DrsBackend> NvidiaProfile<B> {
         };
 
         let safe_pairs = MANAGED_SETTINGS.map(|spec| (spec.id, spec.safe_value));
-        let write_result = self
-            .backend
-            .write_settings(&safe_pairs)
-            .and_then(|readback| verify_readback(&safe_pairs, &readback));
-        if let Err(err) = write_result {
-            if let Some((tmp, _)) = &staged {
-                let _ = fs::remove_file(tmp);
-            }
-            return Err(err);
-        }
+        let readback = self.backend.write_settings(&safe_pairs)?;
+        verify_readback(&safe_pairs, &readback)?;
 
         let undo_warning = match staged {
-            Some((tmp, primary)) => match fs::rename(&tmp, &primary) {
+            Some((staged, primary)) => match staged.commit() {
                 Ok(()) => None,
-                Err(e) => Some(format!(
-                    "Couldn't finalize Driver Undo Snapshot at {} ({e}); your pre-change snapshot is preserved at {}.",
-                    primary.display(),
-                    tmp.display()
-                )),
+                Err(err) => {
+                    let (tmp, e) = err.retain_temp();
+                    Some(format!(
+                        "Couldn't finalize Driver Undo Snapshot at {} ({e}); your pre-change snapshot is preserved at {}.",
+                        primary.display(),
+                        tmp.display()
+                    ))
+                }
             },
             None => None,
         };
@@ -490,46 +483,18 @@ fn format_undo_snapshot(raw: &RawProfile) -> String {
     out
 }
 
-fn stage_undo_temp_file(primary: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
-    let parent = primary
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("Couldn't create settings folder {}: {e}", parent.display()))?;
-    let target_name = primary
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(DRIVER_UNDO_FILE);
-    let pid = std::process::id();
-    let (tmp, mut file) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{target_name}.{pid}.{seq}.tmp"));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(format!(
-                    "Couldn't stage Driver Undo Snapshot in {}: {e}",
-                    parent.display()
-                ));
-            }
-        }
-    };
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!(
-            "Couldn't write staged Driver Undo Snapshot {}: {e}",
-            tmp.display()
-        ));
+fn stage_undo_snapshot(primary: &Path, bytes: &[u8]) -> Result<StagedFile, String> {
+    let non_empty_parent = primary.parent().filter(|p| !p.as_os_str().is_empty());
+    // Gate create_dir_all so invalid filename-less paths never create directories before StagedFile::stage rejects them.
+    if primary.file_name().is_some()
+        && let Some(dir) = non_empty_parent
+    {
+        fs::create_dir_all(dir)
+            .map_err(|e| format!("Couldn't create settings folder {}: {e}", dir.display()))?;
     }
-    Ok(tmp)
+    let parent = non_empty_parent.unwrap_or_else(|| Path::new("."));
+    StagedFile::stage(primary, bytes)
+        .map_err(|e| format!("Couldn't stage Driver Undo Snapshot in {}: {e}", parent.display()))
 }
 
 fn describe(id: u32, value: Option<u32>) -> String {
@@ -1862,5 +1827,69 @@ mod tests {
         assert_eq!(adapter.write_calls().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_safe_rejects_filenameless_undo_path_and_supports_bare_relative_filename() {
+        const CHILD_ENV: &str = "KOTOR_NVIDIA_BARE_AND_EMPTY_UNDO_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // 1. Filename-less primary undo path ("") must fail closed before calling NVAPI or
+            //    creating any sibling .tmp file in the working directory.
+            let empty_adapter = MockDrsAdapter::without_profile();
+            let empty_prof = NvidiaProfile::new(empty_adapter.clone(), Some(PathBuf::from("")));
+            assert!(
+                empty_prof.apply_safe().is_err(),
+                "filename-less primary undo path must fail closed in pre-flight"
+            );
+            assert!(
+                empty_adapter.write_calls().is_empty(),
+                "filename-less primary undo path must not mutate NVAPI"
+            );
+            assert_eq!(
+                fs::read_dir(".").unwrap().count(),
+                0,
+                "filename-less primary undo path must not leave any files in CWD"
+            );
+
+            // 2. Bare relative primary undo filename ("nvidia-undo.txt") stages, commits, and
+            //    restores cleanly in the current directory with zero .tmp leftovers.
+            let bare_adapter = MockDrsAdapter::without_profile();
+            let bare_prof =
+                NvidiaProfile::new(bare_adapter.clone(), Some(PathBuf::from("nvidia-undo.txt")));
+            assert_eq!(
+                bare_prof.apply_safe().unwrap(),
+                ApplyOutcome { changed: true, undo_warning: None }
+            );
+            assert_eq!(
+                fs::read_to_string("nvidia-undo.txt").unwrap(),
+                "20c1221e=default\n20d690f8=default\n"
+            );
+            assert!(list_tmp_files(Path::new(".")).is_empty());
+
+            assert_eq!(bare_prof.restore().unwrap(), RestoreOutcome { undo_warning: None });
+            assert_eq!(fs::read_dir(".").unwrap().count(), 0);
+            return;
+        }
+
+        let dir = temp_dir("bare-and-empty-undo");
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "nvidia::tests::apply_safe_rejects_filenameless_undo_path_and_supports_bare_relative_filename",
+            ])
+            .env(CHILD_ENV, "1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(
+            output.status.success(),
+            "isolated bare/empty undo child failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 }
