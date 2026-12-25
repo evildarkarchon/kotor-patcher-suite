@@ -107,13 +107,6 @@ impl IniSnapshot {
         Self { settings: Err(reason.into()), backup: None }
     }
 
-    /// Attaches a **Stock Backup** path to this snapshot (for in-memory tests).
-    #[cfg(test)]
-    pub fn with_backup(mut self, path: impl Into<PathBuf>) -> Self {
-        self.backup = Some(path.into());
-        self
-    }
-
     /// Returns parsed display settings, or `None` when unset or unreadable.
     pub fn screen(&self) -> Option<ScreenSettings> {
         self.settings.as_ref().ok().and_then(|s| s.screen)
