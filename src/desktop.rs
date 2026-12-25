@@ -10,7 +10,7 @@ use crate::hud::{self, OverrideHudStatus};
 use crate::ini::{IniCommit, IniSnapshot, ScreenSettings};
 use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
 use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus, UndoState};
-use crate::patch::{ExeReport, PatchId, PatchState};
+use crate::patch::{ExeBuildStatus, ExeReport, PatchId, PatchState};
 use crate::prefs::UserPrefs;
 use std::path::Path;
 
@@ -589,22 +589,28 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     }
 
     pub fn header_badge(&self) -> Badge {
-        match self.install_status() {
-            Some(st) if st.exe.is_known_original() => {
+        let Some(st) = self.install_status() else {
+            return Badge { text: "No Game Selected".into(), tone: Tone::Warn };
+        };
+        match st.exe.build_status() {
+            ExeBuildStatus::StockOriginal => {
                 Badge { text: "GOG v1.03 Stock".into(), tone: Tone::Ok }
             }
-            Some(st) if st.exe.states.iter().any(|(_, s)| *s == PatchState::Legacy) => {
+            ExeBuildStatus::LegacyPatched { .. } => {
                 Badge { text: "Legacy Patch Detected".into(), tone: Tone::Cyan }
             }
-            Some(st) if st.exe.total_applied() > 0 => Badge {
-                text: format!("GOG v1.03 · {} Active", st.exe.total_applied()),
-                tone: Tone::Gold,
-            },
-            Some(st) if st.exe.all_widescreen_recognised() && st.exe.all_pazaak_recognised() => {
+            ExeBuildStatus::PartiallyPatched { .. } => {
+                Badge { text: "Partial Patch Detected".into(), tone: Tone::Warn }
+            }
+            ExeBuildStatus::Patched { applied } => {
+                Badge { text: format!("GOG v1.03 · {applied} Active"), tone: Tone::Gold }
+            }
+            ExeBuildStatus::Recognised => {
                 Badge { text: "v1.03 Recognised".into(), tone: Tone::Ok }
             }
-            Some(_) => Badge { text: "Unrecognised Exe".into(), tone: Tone::Danger },
-            None => Badge { text: "No Game Selected".into(), tone: Tone::Warn },
+            ExeBuildStatus::Unrecognised => {
+                Badge { text: "Unrecognised Exe".into(), tone: Tone::Danger }
+            }
         }
     }
 
@@ -676,7 +682,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
                     checksum_valid: st.exe.checksum_valid,
                 },
                 st.exe.all_widescreen_recognised(),
-                st.exe.total_applied() > 0 || st.hud_status.has_suite_files(),
+                st.exe.has_removable_patches() || st.hud_status.has_suite_files(),
             ),
             OpenedInstall::Unopened(err) | OpenedInstall::Opened { status: Err(err), .. } => {
                 (QuickInstallSummary::Unavailable(err.clone()), false, false)
@@ -1836,6 +1842,92 @@ mod tests {
         assert!(!qa_bad.can_apply_suite);
         assert!(!qa_bad.can_undo);
         assert!(matches!(qa_bad.summary, QuickInstallSummary::Unavailable(ref msg) if msg.contains("PE")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_patch_executable_surfaces_warning_badge_enables_full_undo_and_recovers_cleanly() {
+        use crate::install::ApplyRequest;
+
+        let dir = temp_dir("partial-badge-and-undo");
+        let game = make_game_dir(&dir.join("partial-only"));
+        let exe = game.join("swkotor.exe");
+        let stock_exe = fs::read(&exe).unwrap();
+        let original_ini = fs::read(game.join("swkotor.ini")).unwrap();
+        patch::tests::make_partial_patch_site(&exe, PatchId::PazaakAlternateFirstTurn);
+
+        let mut state = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                modes: standard_modes(),
+                desktop: Some((2560, 1440, 60)),
+                initial_game: Some(game.to_string_lossy().into_owned()),
+                initial_tab: None,
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_drs(),
+        );
+
+        // Partial-only executable with no Override HUD: warning badge + Full Undo enabled.
+        let st = state.install_status().expect("valid partial install");
+        assert_eq!(st.exe.state(PatchId::PazaakAlternateFirstTurn), PatchState::Partial);
+        assert_eq!(st.exe.total_applied(), 0);
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "Partial Patch Detected".into(), tone: Tone::Warn }
+        );
+        let qa = state.quick_actions();
+        assert!(qa.can_apply_suite);
+        assert!(qa.can_undo, "Full Undo must be enabled for Partial-only executables");
+
+        // Full Undo recovers cleanly back to stock bytes while preserving swkotor.ini (ADR-0001).
+        state.full_undo();
+        assert_eq!(fs::read(&exe).unwrap(), stock_exe);
+        assert_eq!(fs::read(game.join("swkotor.ini")).unwrap(), original_ini);
+        assert!(state.activity_notes().iter().all(|n| n.ok));
+        assert!(
+            state.activity_notes().iter().any(|n| n.text.contains("Restored 1 binary patch")),
+            "unexpected activity notes: {:?}",
+            state.activity_notes()
+        );
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "v1.03 Recognised".into(), tone: Tone::Ok }
+        );
+        assert!(!state.quick_actions().can_undo);
+
+        // Applied + Partial executable still warns with Partial Patch Detected (precedence over Active)
+        // and Full Undo restores both patches cleanly.
+        let direct = GameInstall::open(&game).unwrap();
+        direct.apply(&ApplyRequest::patches(vec![PatchId::ResolutionGate])).unwrap();
+        patch::tests::make_partial_patch_site(&exe, PatchId::PazaakAlternateFirstTurn);
+        state.refresh_status();
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "Partial Patch Detected".into(), tone: Tone::Warn }
+        );
+        assert!(state.quick_actions().can_undo);
+        state.full_undo();
+        assert_eq!(fs::read(&exe).unwrap(), stock_exe);
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "v1.03 Recognised".into(), tone: Tone::Ok }
+        );
+        assert!(!state.quick_actions().can_undo);
+
+        // Legacy + Partial executable keeps Legacy Patch Detected precedence.
+        let legacy_partial_dir = dir.join("legacy-plus-partial");
+        fs::create_dir_all(&legacy_partial_dir).unwrap();
+        let legacy_exe = patch::tests::write_legacy_pazaak_reseed_exe(&legacy_partial_dir);
+        patch::tests::make_partial_patch_site(&legacy_exe, PatchId::PazaakAlternateFirstTurn);
+        state.open_game_dir(&legacy_partial_dir.to_string_lossy());
+        assert_eq!(
+            state.header_badge(),
+            Badge { text: "Legacy Patch Detected".into(), tone: Tone::Cyan }
+        );
+        assert!(state.quick_actions().can_undo);
 
         let _ = fs::remove_dir_all(&dir);
     }
