@@ -35,14 +35,14 @@
 //!    actionable error hinting that upgrading or restoring `reseed-shuffle` frees `0x73cf00`.
 
 mod catalog;
+mod game_exe;
 mod pe;
 mod x86;
 
+pub use self::game_exe::{ExeCommit, ExeEdit, ExePlan, ExeSnapshot, GameExe};
+
 use self::pe::PeImage;
-use crate::atomic_fs::{self, AtomicWriteError};
 use sha2::{Digest, Sha256};
-use std::fs;
-use std::path::{Path, PathBuf};
 
 /// Logical group of a binary **Patch** in the suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +185,7 @@ pub enum ExeBuildStatus {
 }
 
 /// Pure in-memory inspection report for `swkotor.exe`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExeReport {
     pub sha256: String,
     pub states: Vec<(PatchId, PatchState)>,
@@ -228,11 +228,7 @@ impl ExeReport {
     }
 
     pub fn state(&self, id: PatchId) -> PatchState {
-        self.states
-            .iter()
-            .find(|(k, _)| *k == id)
-            .map(|(_, s)| *s)
-            .unwrap_or(PatchState::Conflict)
+        lookup_patch_state(&self.states, id)
     }
 
     pub fn category_recognised(&self, ids: &[PatchId]) -> bool {
@@ -502,94 +498,12 @@ fn state_in(pe: &PeImage, id: PatchId) -> PatchState {
     }
 }
 
-// --- Thin Disk Wrappers ---------------------------------------------------------------------------
-
-/// Primary one-time **Stock Backup** path written next to `swkotor.exe`.
-fn backup_path(exe: &Path) -> PathBuf {
-    exe.with_file_name("swkotor.exe.suite-backup")
-}
-
-/// Finds any existing **Stock Backup** written by this suite or either legacy standalone patcher.
-pub fn find_backup(exe: &Path) -> Option<PathBuf> {
-    for name in [
-        "swkotor.exe.suite-backup",
-        "swkotor.exe.widescreen-backup",
-        "swkotor.exe.pazaak-backup",
-    ] {
-        let p = exe.with_file_name(name);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// Inspects `swkotor.exe` in a single read with zero buffer cloning, failing fast on invalid PE32
-/// images.
-pub fn inspect(exe: &Path) -> Result<ExeReport, String> {
-    let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
-    Ok(ExeImage::from_bytes(bytes)?.inspect())
-}
-
-/// Pre-validated in-memory executable patch transaction ready to commit to disk.
-pub struct PatchPlan {
-    changed: Vec<PatchId>,
-    needs_stock_backup: bool,
-    patched_bytes: Option<Vec<u8>>,
-}
-
-/// Validates and computes executable edits entirely in memory without touching disk.
-pub fn plan_patches(exe: &Path, ids: &[PatchId], enable: bool) -> Result<PatchPlan, String> {
-    let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
-    let mut image = ExeImage::from_bytes(bytes)?;
-
-    let all_stock = PatchId::ALL.iter().all(|&id| image.state(id) == PatchState::Stock);
-    let changed = if enable { image.apply(ids)? } else { image.restore(ids)? };
-
-    if changed.is_empty() {
-        return Ok(PatchPlan { changed, needs_stock_backup: false, patched_bytes: None });
-    }
-
-    let needs_stock_backup = enable && all_stock && find_backup(exe).is_none();
-    Ok(PatchPlan { changed, needs_stock_backup, patched_bytes: Some(image.into_bytes()) })
-}
-
-/// Commits a previously validated [`PatchPlan`] to disk, backing up stock bytes first if needed.
-pub fn commit_patches(exe: &Path, plan: PatchPlan) -> Result<Vec<PatchId>, String> {
-    let Some(bytes) = plan.patched_bytes else {
-        return Ok(plan.changed);
-    };
-    if plan.needs_stock_backup && find_backup(exe).is_none() {
-        let bpath = backup_path(exe);
-        fs::copy(exe, &bpath)
-            .map_err(|e| format!("Couldn't create backup {}: {e}", bpath.display()))?;
-    }
-    write_exe_atomic(exe, &bytes)?;
-    Ok(plan.changed)
-}
-
-/// **Full Undo** on disk: reads `swkotor.exe` once without SHA-256 hashing, restores every
-/// modifiable patch back to stock bytes, and atomically replaces the file only if bytes changed.
-pub fn restore_all(exe: &Path) -> Result<Vec<PatchId>, String> {
-    let bytes = fs::read(exe).map_err(|e| format!("Couldn't read {}: {e}", exe.display()))?;
-    let mut image = ExeImage::from_bytes(bytes)?;
-    let restored = image.restore_all()?;
-    if !restored.is_empty() {
-        write_exe_atomic(exe, image.as_bytes())?;
-    }
-    Ok(restored)
-}
-
-fn write_exe_atomic(exe: &Path, bytes: &[u8]) -> Result<(), String> {
-    atomic_fs::write_atomic(exe, bytes).map_err(|err| match err {
-        AtomicWriteError::Stage(e) => {
-            format!("Couldn't write temporary file for {}: {e}", exe.display())
-        }
-        AtomicWriteError::Commit(e) => format!(
-            "Couldn't update {} (is the game still running, or is the folder read-only?): {e}",
-            exe.display()
-        ),
-    })
+pub(super) fn lookup_patch_state(states: &[(PatchId, PatchState)], id: PatchId) -> PatchState {
+    states
+        .iter()
+        .find(|(k, _)| *k == id)
+        .map(|(_, s)| *s)
+        .unwrap_or(PatchState::Conflict)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -599,6 +513,8 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     /// Builds a minimal synthetic PE32 image with `.text` mapped at `text_rva` -> `text_raw_offset`,
     /// populated with stock GOG v1.03 bytes for all 8 patches and a valid PE checksum.
@@ -648,7 +564,7 @@ pub(crate) mod tests {
         pe.data
     }
 
-    fn synthetic_stock_pe() -> Vec<u8> {
+    pub(super) fn synthetic_stock_pe() -> Vec<u8> {
         synthetic_stock_pe_with_layout(0x1000, 0x1000)
     }
 
@@ -865,7 +781,7 @@ pub(crate) mod tests {
 
     /// Plants standalone Python `pazaak_patcher.py`'s `reseed-shuffle` layout (helper at `0x73CF00`,
     /// colliding with `release-held-keys`) into a 1:1 synthetic PE32 image.
-    fn plant_legacy_python_reseed(bytes: &mut [u8]) {
+    pub(super) fn plant_legacy_python_reseed(bytes: &mut [u8]) {
         bytes[0x2E_4730..0x2E_4730 + 6].copy_from_slice(&[0xE9, 0x2B, 0x88, 0x05, 0x00, 0x90]);
         bytes[0x2E_4580..0x2E_4580 + 8]
             .copy_from_slice(&[0xE9, 0xFB, 0x89, 0x05, 0x00, 0x90, 0x90, 0x90]);
@@ -1373,237 +1289,5 @@ pub(crate) mod tests {
             checksum_valid: true,
         };
         assert_eq!(stock_precedence.build_status(), ExeBuildStatus::StockOriginal);
-    }
-
-    // --- Focused thin disk-seam tests (temp directories only for disk-boundary behavior) ---------
-
-    fn temp_dir(label: &str) -> PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("kotor-patch-disk-{label}-{}-{n}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn disk_inspect_fails_fast_on_non_pe_and_truncated_files() {
-        let dir = temp_dir("inspect-invalid");
-        let exe = dir.join("swkotor.exe");
-        fs::write(&exe, b"not a valid pe executable").unwrap();
-
-        let err = inspect(&exe).unwrap_err();
-        assert!(err.contains("Not a PE executable"), "unexpected error: {err}");
-
-        fs::write(&exe, &synthetic_stock_pe()[..0xB0]).unwrap();
-        let err = inspect(&exe).unwrap_err();
-        assert!(err.contains("truncated"), "unexpected error: {err}");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_find_backup_recognizes_suite_and_legacy_backups_in_precedence_order() {
-        let dir = temp_dir("find-backup");
-        let exe = dir.join("swkotor.exe");
-        fs::write(&exe, b"").unwrap();
-        assert_eq!(find_backup(&exe), None);
-
-        let pz = dir.join("swkotor.exe.pazaak-backup");
-        fs::write(&pz, b"pz").unwrap();
-        assert_eq!(find_backup(&exe), Some(pz.clone()));
-
-        let ws = dir.join("swkotor.exe.widescreen-backup");
-        fs::write(&ws, b"ws").unwrap();
-        assert_eq!(find_backup(&exe), Some(ws.clone()));
-
-        let suite = dir.join("swkotor.exe.suite-backup");
-        fs::write(&suite, b"suite").unwrap();
-        assert_eq!(find_backup(&exe), Some(suite));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_plan_and_commit_replace_atomically_and_create_stock_backup_only_on_first_diff_from_stock() {
-        let dir = temp_dir("commit-backup");
-        let exe = fake_stock_exe(&dir);
-        let stock = fs::read(&exe).unwrap();
-
-        // Empty diff on stock (with stale checksum) skips both backup creation and disk writes
-        let mut stale = stock.clone();
-        for b in &mut stale[0xD8..0xDC] {
-            *b ^= 0xFF;
-        }
-        fs::write(&exe, &stale).unwrap();
-        let noop_plan = plan_patches(&exe, &[PatchId::ResolutionGate], false).unwrap();
-        assert!(commit_patches(&exe, noop_plan).unwrap().is_empty());
-        assert!(find_backup(&exe).is_none());
-        assert_eq!(fs::read(&exe).unwrap(), stale);
-
-        // Error path 1: corrupted patch site aborts plan_patches with zero disk writes, no .tmp, and no Stock Backup
-        fs::write(&exe, &stock).unwrap();
-        corrupt_patch_site(&exe, PatchId::HudRouting);
-        let corrupted = fs::read(&exe).unwrap();
-        let err = plan_patches(&exe, &[PatchId::ResolutionGate, PatchId::HudRouting], true)
-            .err()
-            .expect("plan_patches must fail on corrupted site");
-        assert!(err.contains("unexpected bytes"), "unexpected error: {err}");
-        assert_eq!(fs::read(&exe).unwrap(), corrupted);
-        assert!(find_backup(&exe).is_none());
-        let entries: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["swkotor.exe"]);
-
-        // Error path 2: single-patch ReleaseHeldKeys against Legacy Patch reseed-shuffle leaves disk untouched
-        let mut legacy_reseed = stock.clone();
-        plant_legacy_python_reseed(&mut legacy_reseed);
-        fs::write(&exe, &legacy_reseed).unwrap();
-        let err = plan_patches(&exe, &[PatchId::ReleaseHeldKeys], true)
-            .err()
-            .expect("plan_patches must refuse ReleaseHeldKeys when legacy reseed occupies 0x73cf00");
-        assert!(err.contains("reseed-shuffle"), "missing reseed-shuffle hint: {err}");
-        assert!(err.contains("0x73cf00"), "missing 0x73cf00 hint: {err}");
-        assert_eq!(fs::read(&exe).unwrap(), legacy_reseed);
-        assert!(find_backup(&exe).is_none());
-        let entries: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries, vec!["swkotor.exe"]);
-
-        // First actual diff from stock creates swkotor.exe.suite-backup and leaves zero .tmp files
-        fs::write(&exe, &stock).unwrap();
-        let plan = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
-        let changed = commit_patches(&exe, plan).unwrap();
-        assert_eq!(changed, vec![PatchId::ResolutionGate]);
-        let bpath = backup_path(&exe);
-        assert_eq!(fs::read(&bpath).unwrap(), stock);
-        assert_eq!(find_backup(&exe), Some(bpath.clone()));
-        assert_eq!(inspect(&exe).unwrap().state(PatchId::ResolutionGate), PatchState::Applied);
-        let entries: Vec<String> = fs::read_dir(&dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(entries.len(), 2, "expected only exe and suite-backup, got {entries:?}");
-
-        // Already-patched exe without a backup does NOT create a misleading stock backup on later edits
-        fs::remove_file(&bpath).unwrap();
-        let plan2 = plan_patches(&exe, &[PatchId::TooltipRouting], true).unwrap();
-        assert_eq!(commit_patches(&exe, plan2).unwrap(), vec![PatchId::TooltipRouting]);
-        assert!(find_backup(&exe).is_none());
-
-        // Existing legacy backup prevents creating a redundant .suite-backup from stock
-        fs::write(&exe, &stock).unwrap();
-        let legacy_backup = dir.join("swkotor.exe.widescreen-backup");
-        fs::write(&legacy_backup, &stock).unwrap();
-        let plan3 = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
-        assert_eq!(commit_patches(&exe, plan3).unwrap(), vec![PatchId::ResolutionGate]);
-        assert!(!bpath.exists());
-        assert_eq!(find_backup(&exe), Some(legacy_backup));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_restore_all_restores_atomically_and_is_no_op_when_already_stock() {
-        let dir = temp_dir("restore-all");
-        let exe = fake_stock_exe(&dir);
-        let stock = fs::read(&exe).unwrap();
-
-        let plan = plan_patches(&exe, PatchId::ALL, true).unwrap();
-        commit_patches(&exe, plan).unwrap();
-        assert_ne!(fs::read(&exe).unwrap(), stock);
-
-        let restored = restore_all(&exe).unwrap();
-        assert_eq!(restored.len(), PatchId::ALL.len());
-        assert_eq!(fs::read(&exe).unwrap(), stock);
-        let tmp_count = fs::read_dir(&dir)
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
-            .count();
-        assert_eq!(tmp_count, 0);
-
-        // No-op restore_all on stock with stale checksum leaves bytes untouched
-        let mut stale = stock;
-        for b in &mut stale[0xD8..0xDC] {
-            *b ^= 0xFF;
-        }
-        fs::write(&exe, &stale).unwrap();
-        assert!(restore_all(&exe).unwrap().is_empty());
-        assert_eq!(fs::read(&exe).unwrap(), stale);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_commit_and_restore_preserve_stage_vs_commit_error_copy_with_zero_tmp_leftovers() {
-        let dir = temp_dir("error-copy");
-        let exe = fake_stock_exe(&dir);
-        // Pre-create Stock Backup so commit_patches goes straight to atomic replacement.
-        fs::write(backup_path(&exe), fs::read(&exe).unwrap()).unwrap();
-
-        // 1. Commit error (obstructed target) preserves the game-running / read-only hint and cleans up .tmp.
-        let plan_obstructed = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
-        fs::remove_file(&exe).unwrap();
-        fs::create_dir(&exe).unwrap();
-        let commit_err = commit_patches(&exe, plan_obstructed).unwrap_err();
-        assert!(
-            commit_err.contains("Couldn't update")
-                && commit_err.contains("is the game still running, or is the folder read-only?"),
-            "unexpected commit error: {commit_err}"
-        );
-        let tmp_count = fs::read_dir(&dir)
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
-            .count();
-        assert_eq!(tmp_count, 0);
-
-        // 2. Stage error (missing parent directory) preserves temporary-file copy without recreating dir.
-        fs::remove_dir(&exe).unwrap();
-        fake_stock_exe(&dir);
-        let plan_missing_dir = plan_patches(&exe, &[PatchId::ResolutionGate], true).unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-        let stage_err = commit_patches(&exe, plan_missing_dir).unwrap_err();
-        assert!(
-            stage_err.contains("Couldn't write temporary file for"),
-            "unexpected stage error: {stage_err}"
-        );
-        assert!(!dir.exists(), "failed commit must not recreate a deleted Game Installation dir");
-
-        // 3. On Windows, restore_all against a read-only-shared open swkotor.exe surfaces the commit hint
-        //    and leaves zero .tmp files.
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-
-            let lock_dir = temp_dir("restore-locked");
-            let lock_exe = fake_stock_exe(&lock_dir);
-            let plan = plan_patches(&lock_exe, &[PatchId::ResolutionGate], true).unwrap();
-            commit_patches(&lock_exe, plan).unwrap();
-
-            // Hold swkotor.exe open with FILE_SHARE_READ (1) only so fs::read succeeds while rename fails.
-            let _running_handle = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1)
-                .open(&lock_exe)
-                .unwrap();
-            let err = restore_all(&lock_exe).unwrap_err();
-            assert!(
-                err.contains("Couldn't update")
-                    && err.contains("is the game still running, or is the folder read-only?"),
-                "unexpected restore_all commit error: {err}"
-            );
-            let tmp_count = fs::read_dir(&lock_dir)
-                .unwrap()
-                .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".tmp"))
-                .count();
-            assert_eq!(tmp_count, 0);
-            drop(_running_handle);
-            let _ = fs::remove_dir_all(&lock_dir);
-        }
     }
 }
