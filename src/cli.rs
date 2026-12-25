@@ -9,7 +9,7 @@ use crate::display;
 use crate::hud::OverrideHudStatus;
 use crate::ini::{IniSnapshot, ScreenSettings};
 use crate::install::{ApplyRequest, GameInstall, HudOutcome, ScreenOutcome};
-use crate::nvidia::{DrsBackend, NvidiaProfile, RawProfile, UndoState};
+use crate::nvidia::{DrsBackend, NvidiaProfile, UndoState};
 use crate::patch::{self, ExeBuildStatus, ExeReport, PatchId};
 use crate::prefs::UserPrefs;
 use std::io::Write;
@@ -73,6 +73,18 @@ enum Command {
     NvidiaStatus,
 }
 
+struct CliIo<'a> {
+    prefs: &'a UserPrefs,
+    stdout: &'a mut dyn Write,
+    stderr: &'a mut dyn Write,
+}
+
+impl CliIo<'_> {
+    fn open_install(&self, game_path: &str) -> Result<GameInstall, String> {
+        Ok(GameInstall::open(game_path)?.with_prefs(self.prefs))
+    }
+}
+
 /// Parses `args` strictly and executes CLI commands or returns validated [`GuiOptions`].
 ///
 /// Exit codes:
@@ -95,108 +107,72 @@ pub fn dispatch<B: DrsBackend>(
         }
     };
 
-    match cmd {
+    let mut io = CliIo { prefs, stdout, stderr };
+    let result = match cmd {
         Command::Help => {
-            let _ = writeln!(stdout, "{USAGE}");
-            Outcome::Exit(0)
+            let _ = writeln!(io.stdout, "{USAGE}");
+            return Outcome::Exit(0);
         }
-        Command::Gui(opts) => Outcome::LaunchGui(opts),
-        Command::Status { game_path } => Outcome::Exit(run_status(&game_path, prefs, stdout, stderr)),
+        Command::Gui(opts) => return Outcome::LaunchGui(opts),
+        Command::Status { game_path } => run_status(&game_path, &mut io),
         Command::Apply { game_path, patches, screen } => {
-            Outcome::Exit(run_apply(&game_path, patches, screen, prefs, stdout, stderr))
+            run_apply(&game_path, patches, screen, &mut io)
         }
         Command::Restore { game_path, patches } => {
-            Outcome::Exit(run_restore(&game_path, patches.as_deref(), prefs, stdout, stderr))
+            run_restore(&game_path, patches.as_deref(), &mut io)
         }
-        Command::NvidiaStatus => Outcome::Exit(run_nvidia_status(prefs, drs, stdout, stderr)),
+        Command::NvidiaStatus => run_nvidia_status(drs, &mut io),
+    };
+
+    match result {
+        Ok(()) => Outcome::Exit(0),
+        Err(e) => {
+            let _ = writeln!(io.stderr, "error: {e}");
+            Outcome::Exit(1)
+        }
     }
 }
 
-struct DrsRef<'a, B: DrsBackend>(&'a B);
-
-impl<B: DrsBackend> DrsBackend for DrsRef<'_, B> {
-    fn read_profile(&self) -> Result<RawProfile, String> {
-        self.0.read_profile()
+fn run_nvidia_status<B: DrsBackend>(drs: &B, io: &mut CliIo<'_>) -> Result<(), String> {
+    let status = NvidiaProfile::with_prefs(drs, io.prefs).status()?;
+    let _ = writeln!(
+        io.stdout,
+        "NVIDIA Driver Profile (swkotor.exe): {}",
+        if status.has_profile { "present" } else { "absent" }
+    );
+    for setting in &status.settings {
+        let _ = writeln!(
+            io.stdout,
+            "  {} ({}): {}",
+            setting.label, setting.hex_id, setting.value_description
+        );
     }
-
-    fn write_settings(&self, values: &[(u32, u32)]) -> Result<RawProfile, String> {
-        self.0.write_settings(values)
-    }
-}
-
-fn run_nvidia_status<B: DrsBackend>(
-    prefs: &UserPrefs,
-    drs: &B,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> i32 {
-    match NvidiaProfile::with_prefs(DrsRef(drs), prefs).status() {
-        Ok(status) => {
+    match &status.undo {
+        UndoState::None => {
+            let _ = writeln!(io.stdout, "Driver Undo Snapshot: none");
+        }
+        UndoState::Available => {
+            let _ = writeln!(io.stdout, "Driver Undo Snapshot: available");
+        }
+        UndoState::Corrupt { path, reason } => {
             let _ = writeln!(
-                stdout,
-                "NVIDIA Driver Profile (swkotor.exe): {}",
-                if status.has_profile { "present" } else { "absent" }
+                io.stdout,
+                "Driver Undo Snapshot: corrupt ({}: {reason})",
+                path.display()
             );
-            for setting in &status.settings {
-                let _ = writeln!(
-                    stdout,
-                    "  {} ({}): {}",
-                    setting.label, setting.hex_id, setting.value_description
-                );
-            }
-            match &status.undo {
-                UndoState::None => {
-                    let _ = writeln!(stdout, "Driver Undo Snapshot: none");
-                }
-                UndoState::Available => {
-                    let _ = writeln!(stdout, "Driver Undo Snapshot: available");
-                }
-                UndoState::Corrupt { path, reason } => {
-                    let _ = writeln!(
-                        stdout,
-                        "Driver Undo Snapshot: corrupt ({}: {reason})",
-                        path.display()
-                    );
-                }
-            }
-            0
-        }
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            1
         }
     }
+    Ok(())
 }
 
-fn open_install(game_path: &str, prefs: &UserPrefs) -> Result<GameInstall, String> {
-    Ok(GameInstall::open(game_path)?.with_prefs(prefs))
-}
-
-fn run_status(
-    game_path: &str,
-    prefs: &UserPrefs,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> i32 {
-    let install = match open_install(game_path, prefs) {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            return 1;
-        }
-    };
-    let status = match install.inspect() {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            return 1;
-        }
-    };
+fn run_status(game_path: &str, io: &mut CliIo<'_>) -> Result<(), String> {
+    let install = io.open_install(game_path)?;
+    let status = install.inspect()?;
     let report = &status.exe;
     let build = format_build_status(report);
-    let _ = writeln!(stdout, "{}: {build}", install.exe_path().display());
+    let _ = writeln!(io.stdout, "{}: {build}", install.exe_path().display());
     let _ = writeln!(
-        stdout,
+        io.stdout,
         "  PE checksum: {}   Stock Backup: {}",
         if report.checksum_valid { "valid" } else { "mismatch" },
         status
@@ -207,16 +183,16 @@ fn run_status(
             .unwrap_or("none")
     );
     if let Some(line) = format_override_hud_status(&status.hud_status) {
-        let _ = writeln!(stdout, "  {line}");
+        let _ = writeln!(io.stdout, "  {line}");
     }
     if let Some(line) = format_ini_status(&status.ini) {
-        let _ = writeln!(stdout, "  {line}");
+        let _ = writeln!(io.stdout, "  {line}");
     }
     for &id in PatchId::ALL {
         let meta = id.meta();
         let st = report.state(id);
         let _ = writeln!(
-            stdout,
+            io.stdout,
             "  {:22} [{:16}] {:10} {}",
             meta.slug,
             meta.category.label(),
@@ -224,7 +200,7 @@ fn run_status(
             meta.name
         );
     }
-    0
+    Ok(())
 }
 
 fn format_build_status(report: &ExeReport) -> String {
@@ -301,112 +277,89 @@ fn run_apply(
     game_path: &str,
     patches: Vec<PatchId>,
     screen: Option<ScreenSettings>,
-    prefs: &UserPrefs,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> i32 {
-    let install = match open_install(game_path, prefs) {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            return 1;
-        }
-    };
+    io: &mut CliIo<'_>,
+) -> Result<(), String> {
+    let install = io.open_install(game_path)?;
     let req = match screen {
         Some(s) => ApplyRequest::with_screen(patches, s),
         None => ApplyRequest::patches(patches),
     };
-    match install.apply(&req) {
-        Ok(out) => {
-            if out.patches_changed.is_empty()
-                && out.hud == HudOutcome::Unchanged
-                && !matches!(out.screen, ScreenOutcome::Saved(_))
-            {
-                let _ = writeln!(stdout, "Nothing to do; selected patches are already applied.");
-            } else {
-                for id in &out.patches_changed {
-                    let _ = writeln!(stdout, "Applied {}", id.meta().slug);
-                }
-                match out.hud {
-                    HudOutcome::Installed { width, height } => {
-                        let _ = writeln!(stdout, "Generated {width}x{height} Override HUD files.");
-                    }
-                    HudOutcome::RemovedForBuiltin { width, height, removed_any: true } => {
-                        let _ = writeln!(
-                            stdout,
-                            "Removed generated Override HUD files ({width}x{height} uses the Built-in HUD)."
-                        );
-                    }
-                    HudOutcome::RemovedForBuiltin { width, height, removed_any: false } => {
-                        let _ = writeln!(
-                            stdout,
-                            "{width}x{height} uses the Built-in HUD; no Override HUD files needed."
-                        );
-                    }
-                    HudOutcome::SkippedNoResolution => {
-                        let _ = writeln!(
-                            stdout,
-                            "Note: hud-routing enabled without --size; no Override HUD or swkotor.ini screen size was written."
-                        );
-                    }
-                    HudOutcome::Unchanged => {}
-                }
-            }
-            if let Some(msg) = out.screen.status_message() {
-                let _ = writeln!(stdout, "{msg}");
-            }
-            if let Some(w) = out.history_warning {
-                let _ = writeln!(stderr, "warning: couldn't record Patch History: {w}");
-            }
-            0
+    let out = install.apply(&req)?;
+    if out.patches_changed.is_empty()
+        && out.hud == HudOutcome::Unchanged
+        && !matches!(out.screen, ScreenOutcome::Saved(_))
+    {
+        let _ = writeln!(io.stdout, "Nothing to do; selected patches are already applied.");
+    } else {
+        for id in &out.patches_changed {
+            let _ = writeln!(io.stdout, "Applied {}", id.meta().slug);
         }
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            1
+        match out.hud {
+            HudOutcome::Installed { width, height } => {
+                let _ = writeln!(io.stdout, "Generated {width}x{height} Override HUD files.");
+            }
+            HudOutcome::RemovedForBuiltin { width, height, removed_any: true } => {
+                let _ = writeln!(
+                    io.stdout,
+                    "Removed generated Override HUD files ({width}x{height} uses the Built-in HUD)."
+                );
+            }
+            HudOutcome::RemovedForBuiltin { width, height, removed_any: false } => {
+                let _ = writeln!(
+                    io.stdout,
+                    "{width}x{height} uses the Built-in HUD; no Override HUD files needed."
+                );
+            }
+            HudOutcome::SkippedNoResolution => {
+                let _ = writeln!(
+                    io.stdout,
+                    "Note: hud-routing enabled without --size; no Override HUD or swkotor.ini screen size was written."
+                );
+            }
+            HudOutcome::Unchanged => {}
         }
     }
+    if let Some(msg) = out.screen.status_message() {
+        let _ = writeln!(io.stdout, "{msg}");
+    }
+    if let Some(w) = out.history_warning {
+        let _ = writeln!(io.stderr, "warning: couldn't record Patch History: {w}");
+    }
+    Ok(())
 }
 
 fn run_restore(
     game_path: &str,
     patches: Option<&[PatchId]>,
-    prefs: &UserPrefs,
-    stdout: &mut impl Write,
-    stderr: &mut impl Write,
-) -> i32 {
-    let install = match open_install(game_path, prefs) {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            return 1;
-        }
+    io: &mut CliIo<'_>,
+) -> Result<(), String> {
+    let install = io.open_install(game_path)?;
+    let out = match patches {
+        Some(ids) => install.restore(ids)?,
+        None => install.undo_all()?,
     };
-    let res = match patches {
-        Some(ids) => install.restore(ids),
-        None => install.undo_all(),
-    };
-    match res {
-        Ok(out) => {
-            if out.patches_restored.is_empty() && !out.hud_removed {
-                let _ = writeln!(stdout, "Nothing to do; selected patches are already at stock.");
-            } else {
-                for id in &out.patches_restored {
-                    let _ = writeln!(stdout, "Restored {}", id.meta().slug);
-                }
-                if out.hud_removed {
-                    let _ = writeln!(stdout, "Removed generated Override HUD files.");
-                }
-            }
-            if let Some(w) = out.history_warning {
-                let _ = writeln!(stderr, "warning: couldn't record Patch History: {w}");
-            }
-            0
+    if out.patches_restored.is_empty() && !out.hud_removed {
+        let _ = writeln!(io.stdout, "Nothing to do; selected patches are already at stock.");
+    } else {
+        for id in &out.patches_restored {
+            let _ = writeln!(io.stdout, "Restored {}", id.meta().slug);
         }
-        Err(e) => {
-            let _ = writeln!(stderr, "error: {e}");
-            1
+        if out.hud_removed {
+            let _ = writeln!(io.stdout, "Removed generated Override HUD files.");
         }
     }
+    if let Some(w) = out.history_warning {
+        let _ = writeln!(io.stderr, "warning: couldn't record Patch History: {w}");
+    }
+    Ok(())
+}
+
+enum Invocation {
+    NvidiaStatus,
+    Status,
+    Apply,
+    Restore,
+    Gui,
 }
 
 fn is_help_token(tok: &str) -> bool {
@@ -418,62 +371,61 @@ fn is_gui_flag_token(tok: &str) -> bool {
     matches!(name, "--game" | "--exe" | "--tab" | "--screenshot")
 }
 
+fn parse_help(rest: &[String]) -> Result<Command, String> {
+    match rest {
+        [] => Ok(Command::Help),
+        [topic]
+            if matches!(
+                topic.as_str(),
+                "status" | "apply" | "restore" | "--nvidia-status"
+            ) =>
+        {
+            Ok(Command::Help)
+        }
+        [topic] => Err(format!("unknown help topic \"{topic}\"")),
+        [topic, extra, ..] => {
+            Err(format!("unexpected argument \"{extra}\" after \"help {topic}\""))
+        }
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first().map(String::as_str) else {
         return Ok(Command::Gui(GuiOptions::default()));
     };
     let rest = &args[1..];
-    match first {
+    let invocation = match first {
         "-h" | "--help" => {
-            if rest.is_empty() {
-                Ok(Command::Help)
-            } else {
-                Err(format!("unexpected argument \"{}\" after {first}", rest[0]))
-            }
+            return match rest.first() {
+                None => Ok(Command::Help),
+                Some(extra) => Err(format!("unexpected argument \"{extra}\" after {first}")),
+            };
         }
-        "help" => match rest {
-            [] => Ok(Command::Help),
-            [topic] if matches!(topic.as_str(), "status" | "apply" | "restore" | "--nvidia-status") => {
-                Ok(Command::Help)
+        "help" => return parse_help(rest),
+        "--nvidia-status" => Invocation::NvidiaStatus,
+        "status" => Invocation::Status,
+        "apply" => Invocation::Apply,
+        "restore" => Invocation::Restore,
+        tok if is_gui_flag_token(tok) => Invocation::Gui,
+        other if other.starts_with('-') => return Err(format!("unknown option \"{other}\"")),
+        other => return Err(format!("unknown command \"{other}\"")),
+    };
+
+    if rest.iter().any(|t| is_help_token(t)) {
+        return Ok(Command::Help);
+    }
+
+    match invocation {
+        Invocation::NvidiaStatus => match rest.first() {
+            Some(extra) => {
+                Err(format!("--nvidia-status does not take arguments (unexpected \"{extra}\")"))
             }
-            [topic] => Err(format!("unknown help topic \"{topic}\"")),
-            [topic, extra, ..] => Err(format!("unexpected argument \"{extra}\" after \"help {topic}\"")),
+            None => Ok(Command::NvidiaStatus),
         },
-        "--nvidia-status" => {
-            if rest.iter().any(|t| is_help_token(t)) {
-                return Ok(Command::Help);
-            }
-            if let Some(extra) = rest.first() {
-                return Err(format!("--nvidia-status does not take arguments (unexpected \"{extra}\")"));
-            }
-            Ok(Command::NvidiaStatus)
-        }
-        "status" => {
-            if rest.iter().any(|t| is_help_token(t)) {
-                return Ok(Command::Help);
-            }
-            parse_status(rest)
-        }
-        "apply" => {
-            if rest.iter().any(|t| is_help_token(t)) {
-                return Ok(Command::Help);
-            }
-            parse_apply(rest)
-        }
-        "restore" => {
-            if rest.iter().any(|t| is_help_token(t)) {
-                return Ok(Command::Help);
-            }
-            parse_restore(rest)
-        }
-        tok if is_gui_flag_token(tok) => {
-            if rest.iter().any(|t| is_help_token(t)) {
-                return Ok(Command::Help);
-            }
-            parse_gui(args)
-        }
-        other if other.starts_with('-') => Err(format!("unknown option \"{other}\"")),
-        other => Err(format!("unknown command \"{other}\"")),
+        Invocation::Status => parse_status(rest),
+        Invocation::Apply => parse_apply(rest),
+        Invocation::Restore => parse_restore(rest),
+        Invocation::Gui => parse_gui(args),
     }
 }
 
@@ -494,122 +446,149 @@ fn split_option(tok: &str) -> Result<(&str, Option<&str>), String> {
     }
 }
 
-fn take_value<'a>(
-    flag: &str,
-    inline: Option<&'a str>,
-    args: &'a [String],
-    idx: &mut usize,
-) -> Result<&'a str, String> {
-    if let Some(val) = inline {
-        if val.trim().is_empty() {
-            return Err(format!("missing value for {flag}"));
+#[derive(Default)]
+struct GamePathArg<'a>(Option<(&'a str, &'a str)>);
+
+impl<'a> GamePathArg<'a> {
+    fn set(&mut self, flag: &'a str, val: &'a str) -> Result<(), String> {
+        if let Some((prev, _)) = self.0 {
+            if prev == flag {
+                return Err(format!("duplicate option {flag}"));
+            }
+            return Err(format!("cannot specify both {prev} and {flag}"));
         }
-        return Ok(val);
+        self.0 = Some((flag, val));
+        Ok(())
     }
-    let Some(next) = args.get(*idx + 1).map(String::as_str) else {
-        return Err(format!("missing value for {flag}"));
-    };
-    if next.trim().is_empty() {
-        return Err(format!("missing value for {flag}"));
+
+    fn into_option(self) -> Option<String> {
+        self.0.map(|(_, path)| path.to_string())
     }
-    if next.starts_with('-') {
-        return Err(format!(
-            "missing value for {flag} (found option \"{next}\"; use {flag}={next} if the value starts with '-')"
-        ));
+
+    fn into_path_or_cwd(self) -> String {
+        self.0.map_or_else(|| ".".to_string(), |(_, path)| path.to_string())
     }
-    *idx += 1;
-    Ok(next)
 }
 
-fn set_game_path(
-    slot: &mut Option<(&'static str, String)>,
-    flag: &'static str,
-    val: &str,
-) -> Result<(), String> {
-    if let Some((prev, _)) = *slot {
-        if prev == flag {
+struct ArgCursor<'a> {
+    args: &'a [String],
+    pos: usize,
+    current_flag: &'a str,
+    current_inline: Option<&'a str>,
+}
+
+impl<'a> ArgCursor<'a> {
+    fn new(args: &'a [String]) -> Self {
+        Self { args, pos: 0, current_flag: "", current_inline: None }
+    }
+
+    fn next_option(&mut self) -> Option<Result<&'a str, String>> {
+        let tok = self.args.get(self.pos)?.as_str();
+        self.pos += 1;
+        match split_option(tok) {
+            Ok((name, inline)) => {
+                self.current_flag = name;
+                self.current_inline = inline;
+                Some(Ok(name))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    fn for_each_option(
+        &mut self,
+        mut handle: impl FnMut(&mut Self, &'a str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        while let Some(flag) = self.next_option().transpose()? {
+            handle(self, flag)?;
+        }
+        Ok(())
+    }
+
+    fn take_value(&mut self) -> Result<&'a str, String> {
+        let flag = self.current_flag;
+        if let Some(val) = self.current_inline.take() {
+            if val.trim().is_empty() {
+                return Err(format!("missing value for {flag}"));
+            }
+            return Ok(val);
+        }
+        let Some(next) = self.args.get(self.pos).map(String::as_str) else {
+            return Err(format!("missing value for {flag}"));
+        };
+        if next.trim().is_empty() {
+            return Err(format!("missing value for {flag}"));
+        }
+        if next.starts_with('-') {
+            return Err(format!(
+                "missing value for {flag} (found option \"{next}\"; use {flag}={next} if the value starts with '-')"
+            ));
+        }
+        self.pos += 1;
+        Ok(next)
+    }
+
+    fn take_flag(&mut self, slot: &mut bool) -> Result<(), String> {
+        let flag = self.current_flag;
+        if self.current_inline.take().is_some() {
+            return Err(format!("{flag} does not take a value"));
+        }
+        if *slot {
             return Err(format!("duplicate option {flag}"));
         }
-        return Err(format!("cannot specify both {prev} and {flag}"));
+        *slot = true;
+        Ok(())
     }
-    *slot = Some((flag, val.to_string()));
-    Ok(())
+
+    fn take_unique<T>(
+        &mut self,
+        slot: &mut Option<T>,
+        parse: impl FnOnce(&'a str) -> Result<T, String>,
+    ) -> Result<(), String> {
+        let flag = self.current_flag;
+        if slot.is_some() {
+            return Err(format!("duplicate option {flag}"));
+        }
+        let val = self.take_value()?;
+        *slot = Some(parse(val)?);
+        Ok(())
+    }
+
+    fn take_game_path(&mut self, slot: &mut GamePathArg<'a>) -> Result<(), String> {
+        let flag = self.current_flag;
+        let val = self.take_value()?;
+        slot.set(flag, val)
+    }
+
+    fn take_only(&mut self, slot: &mut Option<Vec<PatchId>>) -> Result<(), String> {
+        self.take_unique(slot, patch::resolve_selector)
+    }
 }
 
 fn parse_status(args: &[String]) -> Result<Command, String> {
-    let mut game: Option<(&'static str, String)> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_option(&args[i])?;
-        match flag {
-            "--exe" => {
-                let val = take_value("--exe", inline, args, &mut i)?;
-                set_game_path(&mut game, "--exe", val)?;
-            }
-            "--game" => {
-                let val = take_value("--game", inline, args, &mut i)?;
-                set_game_path(&mut game, "--game", val)?;
-            }
-            other => return Err(format!("unknown option \"{other}\" for status")),
-        }
-        i += 1;
-    }
-    Ok(Command::Status { game_path: game.map_or_else(|| ".".to_string(), |(_, p)| p) })
+    let mut game = GamePathArg::default();
+    ArgCursor::new(args).for_each_option(|cur, flag| match flag {
+        "--exe" | "--game" => cur.take_game_path(&mut game),
+        other => Err(format!("unknown option \"{other}\" for status")),
+    })?;
+    Ok(Command::Status { game_path: game.into_path_or_cwd() })
 }
 
 fn parse_apply(args: &[String]) -> Result<Command, String> {
-    let mut game: Option<(&'static str, String)> = None;
-    let mut only: Option<Vec<PatchId>> = None;
-    let mut size: Option<(u32, u32)> = None;
-    let mut refresh: Option<u32> = None;
+    let mut game = GamePathArg::default();
+    let mut only = None;
+    let mut size = None;
+    let mut refresh = None;
     let mut windowed = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_option(&args[i])?;
-        match flag {
-            "--exe" => {
-                let val = take_value("--exe", inline, args, &mut i)?;
-                set_game_path(&mut game, "--exe", val)?;
-            }
-            "--game" => {
-                let val = take_value("--game", inline, args, &mut i)?;
-                set_game_path(&mut game, "--game", val)?;
-            }
-            "--only" => {
-                if only.is_some() {
-                    return Err("duplicate option --only".into());
-                }
-                let val = take_value("--only", inline, args, &mut i)?;
-                only = Some(patch::resolve_selector(val)?);
-            }
-            "--size" => {
-                if size.is_some() {
-                    return Err("duplicate option --size".into());
-                }
-                let val = take_value("--size", inline, args, &mut i)?;
-                size = Some(parse_size(val)?);
-            }
-            "--refresh" => {
-                if refresh.is_some() {
-                    return Err("duplicate option --refresh".into());
-                }
-                let val = take_value("--refresh", inline, args, &mut i)?;
-                refresh = Some(parse_refresh(val)?);
-            }
-            "--windowed" => {
-                if inline.is_some() {
-                    return Err("--windowed does not take a value".into());
-                }
-                if windowed {
-                    return Err("duplicate option --windowed".into());
-                }
-                windowed = true;
-            }
-            other => return Err(format!("unknown option \"{other}\" for apply")),
-        }
-        i += 1;
-    }
+    ArgCursor::new(args).for_each_option(|cur, flag| match flag {
+        "--exe" | "--game" => cur.take_game_path(&mut game),
+        "--only" => cur.take_only(&mut only),
+        "--size" => cur.take_unique(&mut size, parse_size),
+        "--refresh" => cur.take_unique(&mut refresh, parse_refresh),
+        "--windowed" => cur.take_flag(&mut windowed),
+        other => Err(format!("unknown option \"{other}\" for apply")),
+    })?;
 
     let screen = match size {
         Some((width, height)) => Some(ScreenSettings {
@@ -633,92 +612,53 @@ fn parse_apply(args: &[String]) -> Result<Command, String> {
     });
 
     Ok(Command::Apply {
-        game_path: game.map_or_else(|| ".".to_string(), |(_, p)| p),
+        game_path: game.into_path_or_cwd(),
         patches,
         screen,
     })
 }
 
 fn parse_restore(args: &[String]) -> Result<Command, String> {
-    let mut game: Option<(&'static str, String)> = None;
-    let mut only: Option<Vec<PatchId>> = None;
+    let mut game = GamePathArg::default();
+    let mut only = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_option(&args[i])?;
-        match flag {
-            "--exe" => {
-                let val = take_value("--exe", inline, args, &mut i)?;
-                set_game_path(&mut game, "--exe", val)?;
-            }
-            "--game" => {
-                let val = take_value("--game", inline, args, &mut i)?;
-                set_game_path(&mut game, "--game", val)?;
-            }
-            "--only" => {
-                if only.is_some() {
-                    return Err("duplicate option --only".into());
-                }
-                let val = take_value("--only", inline, args, &mut i)?;
-                only = Some(patch::resolve_selector(val)?);
-            }
-            other => return Err(format!("unknown option \"{other}\" for restore")),
-        }
-        i += 1;
-    }
+    ArgCursor::new(args).for_each_option(|cur, flag| match flag {
+        "--exe" | "--game" => cur.take_game_path(&mut game),
+        "--only" => cur.take_only(&mut only),
+        other => Err(format!("unknown option \"{other}\" for restore")),
+    })?;
 
     Ok(Command::Restore {
-        game_path: game.map_or_else(|| ".".to_string(), |(_, p)| p),
+        game_path: game.into_path_or_cwd(),
         patches: only,
     })
 }
 
 fn parse_gui(args: &[String]) -> Result<Command, String> {
-    let mut game: Option<(&'static str, String)> = None;
-    let mut tab: Option<Tab> = None;
-    let mut screenshot: Option<PathBuf> = None;
+    let mut game = GamePathArg::default();
+    let mut tab = None;
+    let mut screenshot = None;
 
-    let mut i = 0;
-    while i < args.len() {
-        let (flag, inline) = split_option(&args[i])?;
-        match flag {
-            "--game" => {
-                let val = take_value("--game", inline, args, &mut i)?;
-                set_game_path(&mut game, "--game", val)?;
-            }
-            "--exe" => {
-                let val = take_value("--exe", inline, args, &mut i)?;
-                set_game_path(&mut game, "--exe", val)?;
-            }
-            "--tab" => {
-                if tab.is_some() {
-                    return Err("duplicate option --tab".into());
-                }
-                let val = take_value("--tab", inline, args, &mut i)?;
-                let parsed = Tab::from_str(val.trim()).ok_or_else(|| {
-                    format!(
-                        "invalid --tab \"{val}\"; valid values: widescreen, pazaak, stability, diagnostics"
-                    )
-                })?;
-                tab = Some(parsed);
-            }
-            "--screenshot" => {
-                if screenshot.is_some() {
-                    return Err("duplicate option --screenshot".into());
-                }
-                let val = take_value("--screenshot", inline, args, &mut i)?;
-                screenshot = Some(PathBuf::from(val));
-            }
-            other => return Err(format!("unknown option \"{other}\"")),
-        }
-        i += 1;
-    }
+    ArgCursor::new(args).for_each_option(|cur, flag| match flag {
+        "--game" | "--exe" => cur.take_game_path(&mut game),
+        "--tab" => cur.take_unique(&mut tab, parse_tab),
+        "--screenshot" => cur.take_unique(&mut screenshot, |val| Ok(PathBuf::from(val))),
+        other => Err(format!("unknown option \"{other}\"")),
+    })?;
 
     Ok(Command::Gui(GuiOptions {
-        initial_game: game.map(|(_, p)| p),
+        initial_game: game.into_option(),
         initial_tab: tab,
         screenshot,
     }))
+}
+
+fn parse_tab(raw: &str) -> Result<Tab, String> {
+    Tab::from_str(raw.trim()).ok_or_else(|| {
+        format!(
+            "invalid --tab \"{raw}\"; valid values: widescreen, pazaak, stability, diagnostics"
+        )
+    })
 }
 
 fn parse_size(raw: &str) -> Result<(u32, u32), String> {
@@ -1156,6 +1096,13 @@ mod tests {
         assert!(out.contains("PE checksum: mismatch"), "stdout:\n{out}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_build_status_formats_stock_original() {
+        let report = patch::tests::stock_original_report();
+        assert_eq!(report.build_status(), ExeBuildStatus::StockOriginal);
+        assert_eq!(format_build_status(&report), "GOG v1.03 (stock)");
     }
 
     #[test]

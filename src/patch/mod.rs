@@ -148,6 +148,11 @@ impl PatchState {
         !matches!(self, Self::Conflict)
     }
 
+    /// Returns `true` when this state has non-stock patch bytes that **Full Undo** can revert.
+    pub fn is_removable(self) -> bool {
+        matches!(self, Self::Applied | Self::Legacy | Self::Partial)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Stock => "Stock",
@@ -252,12 +257,7 @@ impl ExeReport {
     /// Returns `true` when any **Patch** is `Applied`, `Legacy`, or `Partial` and can therefore be
     /// reverted by [`ExeImage::restore_all`].
     pub fn has_removable_patches(&self) -> bool {
-        PatchId::ALL.iter().any(|&id| {
-            matches!(
-                self.state(id),
-                PatchState::Applied | PatchState::Legacy | PatchState::Partial
-            )
-        })
+        PatchId::ALL.iter().any(|&id| self.state(id).is_removable())
     }
 
     #[cfg(test)]
@@ -319,7 +319,7 @@ impl ExeImage {
         let removable: Vec<PatchId> = PatchId::ALL
             .iter()
             .copied()
-            .filter(|&id| matches!(self.state(id), PatchState::Applied | PatchState::Legacy | PatchState::Partial))
+            .filter(|&id| self.state(id).is_removable())
             .collect();
         self.restore(&removable)
     }
@@ -673,6 +673,17 @@ pub(crate) mod tests {
         let bytes = fs::read(exe).unwrap();
         let mutated = with_partial_patch(bytes, id);
         fs::write(exe, &mutated).unwrap();
+    }
+
+    /// Builds an in-memory [`ExeReport`] carrying `KNOWN_ORIGINAL_SHA256` and all-stock patch
+    /// states (for verifying `ExeBuildStatus::StockOriginal` formatting without forging a SHA-256
+    /// preimage on disk).
+    pub(crate) fn stock_original_report() -> ExeReport {
+        ExeReport {
+            sha256: catalog::KNOWN_ORIGINAL_SHA256.to_string(),
+            states: PatchId::ALL.iter().map(|&id| (id, PatchState::Stock)).collect(),
+            checksum_valid: true,
+        }
     }
 
     #[test]
@@ -1137,16 +1148,17 @@ pub(crate) mod tests {
         assert_eq!(PatchId::ResolutionGate.meta().cave_addresses, None);
 
         // Glossary-aligned PatchState labels and predicates
-        for (state, label, applied, modifiable) in [
-            (PatchState::Stock, "Stock", false, true),
-            (PatchState::Applied, "Applied", true, true),
-            (PatchState::Legacy, "Legacy", true, true),
-            (PatchState::Partial, "Partial", false, true),
-            (PatchState::Conflict, "Conflict", false, false),
+        for (state, label, applied, modifiable, removable) in [
+            (PatchState::Stock, "Stock", false, true, false),
+            (PatchState::Applied, "Applied", true, true, true),
+            (PatchState::Legacy, "Legacy", true, true, true),
+            (PatchState::Partial, "Partial", false, true, true),
+            (PatchState::Conflict, "Conflict", false, false, false),
         ] {
             assert_eq!(state.label(), label);
             assert_eq!(state.is_applied(), applied);
             assert_eq!(state.is_modifiable(), modifiable);
+            assert_eq!(state.is_removable(), removable);
         }
     }
 
