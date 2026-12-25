@@ -168,19 +168,14 @@ fn run_nvidia_status<B: DrsBackend>(drs: &B, io: &mut CliIo<'_>) -> Result<(), S
 fn run_status(game_path: &str, io: &mut CliIo<'_>) -> Result<(), String> {
     let install = io.open_install(game_path)?;
     let status = install.inspect()?;
-    let report = &status.exe;
+    let report = &status.exe.report;
     let build = format_build_status(report);
     let _ = writeln!(io.stdout, "{}: {build}", install.exe_path().display());
     let _ = writeln!(
         io.stdout,
         "  PE checksum: {}   Stock Backup: {}",
         if report.checksum_valid { "valid" } else { "mismatch" },
-        status
-            .exe_backup
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("none")
+        status.exe.backup_file_name().unwrap_or("none")
     );
     if let Some(line) = format_override_hud_status(&status.hud_status) {
         let _ = writeln!(io.stdout, "  {line}");
@@ -1085,7 +1080,8 @@ mod tests {
         let unrec_dir = make_game_dir(&dir.join("unrecognised"));
         let unrec_exe = unrec_dir.join("swkotor.exe");
         patch::tests::corrupt_patch_site(&unrec_exe, PatchId::ResolutionGate);
-        let expected_sha_prefix = patch::inspect(&unrec_exe).unwrap().sha256[..16].to_string();
+        let expected_sha_prefix =
+            patch::GameExe::new(&unrec_dir).inspect().unwrap().report.sha256[..16].to_string();
         let (outcome, out, err) =
             run_cli(&["status", "--exe", &unrec_dir.to_string_lossy()], &prefs, &drs);
         assert_eq!(outcome, Outcome::Exit(0), "stderr={err}");
@@ -1216,9 +1212,9 @@ mod tests {
             "stdout:\n{out}"
         );
         let st = GameInstall::open(&game).unwrap().inspect().unwrap();
-        assert_eq!(st.exe.applied_count(PatchId::WIDESCREEN), PatchId::WIDESCREEN.len());
-        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), PatchId::PAZAAK.len());
-        assert_eq!(st.exe.applied_count(PatchId::STABILITY), 0);
+        assert_eq!(st.exe.report.applied_count(PatchId::WIDESCREEN), PatchId::WIDESCREEN.len());
+        assert_eq!(st.exe.report.applied_count(PatchId::PAZAAK), PatchId::PAZAAK.len());
+        assert_eq!(st.exe.report.applied_count(PatchId::STABILITY), 0);
 
         // 2. Apply `--only experiments` enables release-held-keys + movies-keep-screen
         let (outcome, out, err) = run_cli(
@@ -1321,8 +1317,8 @@ mod tests {
         assert!(out.contains("Restored reseed-shuffle"), "stdout:\n{out}");
         assert!(!out.contains("Removed generated Override HUD files."), "stdout:\n{out}");
         let st = GameInstall::open(&game).unwrap().inspect().unwrap();
-        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), 0);
-        assert_eq!(st.exe.applied_count(PatchId::WIDESCREEN), PatchId::WIDESCREEN.len());
+        assert_eq!(st.exe.report.applied_count(PatchId::PAZAAK), 0);
+        assert_eq!(st.exe.report.applied_count(PatchId::WIDESCREEN), PatchId::WIDESCREEN.len());
         assert_eq!(st.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
         assert_eq!(fs::read(game.join("swkotor.ini")).unwrap(), ini_before_restore);
 
@@ -1551,13 +1547,27 @@ mod tests {
                 run_cli(&["apply", "--exe", &game_str, "--only", "pazaak"], &prefs, &drs);
             assert_eq!(outcome, Outcome::Exit(0), "stderr={err}");
             assert_eq!(
-                GameInstall::open(&game_str).unwrap().inspect().unwrap().exe.applied_count(PatchId::PAZAAK),
+                GameInstall::open(&game_str)
+                    .unwrap()
+                    .inspect()
+                    .unwrap()
+                    .exe
+                    .report
+                    .applied_count(PatchId::PAZAAK),
                 PatchId::PAZAAK.len()
             );
 
             let (outcome, _, err) = run_cli(&["restore", "--exe", &game_str], &prefs, &drs);
             assert_eq!(outcome, Outcome::Exit(0), "stderr={err}");
-            assert!(GameInstall::open(&game_str).unwrap().inspect().unwrap().exe.all_stock());
+            assert!(
+                GameInstall::open(&game_str)
+                    .unwrap()
+                    .inspect()
+                    .unwrap()
+                    .exe
+                    .report
+                    .all_stock()
+            );
 
             // Ephemeral UserPrefs runs apply/restore cleanly without creating history files
             let ephemeral = UserPrefs::ephemeral();

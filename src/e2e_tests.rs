@@ -17,8 +17,8 @@ fn full_suite_flow_on_scratch_copy() {
 
     let stock_bytes = std::fs::read(install.exe_path()).unwrap();
     let initial = install.inspect().unwrap();
-    assert!(initial.exe.is_known_original(), "scratch copy must start as stock GOG v1.03");
-    assert!(initial.exe.checksum_valid, "stock GOG v1.03 checksum must match algorithm");
+    assert!(initial.exe.report.is_known_original(), "scratch copy must start as stock GOG v1.03");
+    assert!(initial.exe.report.checksum_valid, "stock GOG v1.03 checksum must match algorithm");
 
     // Apply ALL 8 patches + 2560x1440 Override HUD + swkotor.ini through GameInstall
     let screen = ScreenSettings { width: 2560, height: 1440, refresh: 60, fullscreen: true };
@@ -28,9 +28,9 @@ fn full_suite_flow_on_scratch_copy() {
     assert_eq!(out.screen, ScreenOutcome::Saved(screen));
 
     let after = install.inspect().unwrap();
-    assert_eq!(after.exe.total_applied(), PatchId::ALL.len());
-    assert!(after.exe.checksum_valid, "patched executable must have a valid PE checksum");
-    assert!(after.exe_backup.is_some());
+    assert_eq!(after.exe.report.total_applied(), PatchId::ALL.len());
+    assert!(after.exe.report.checksum_valid, "patched executable must have a valid PE checksum");
+    assert!(after.exe.has_backup());
     assert!(after.ini.has_backup());
     assert_eq!(after.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
     assert_eq!(after.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
@@ -54,5 +54,5 @@ fn full_suite_flow_on_scratch_copy() {
         stock_bytes,
         "Full Undo must return exact stock swkotor.exe"
     );
-    assert!(install.inspect().unwrap().exe.is_known_original());
+    assert!(install.inspect().unwrap().exe.report.is_known_original());
 }

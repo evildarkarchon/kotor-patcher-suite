@@ -293,8 +293,8 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         let game = match &self.install {
             OpenedInstall::Opened { status: Ok(st), .. } => Some(diagnose::GameDiagnosticsInput {
                 ini: &st.ini,
-                large_address_aware: st.exe.state(PatchId::LargeAddressAware).is_applied(),
-                any_patch_applied: st.exe.total_applied() > 0,
+                large_address_aware: st.exe.report.state(PatchId::LargeAddressAware).is_applied(),
+                any_patch_applied: st.exe.report.total_applied() > 0,
             }),
             _ => None,
         };
@@ -524,7 +524,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         let Some(st) = self.install_status() else {
             return Badge { text: "No Game Selected".into(), tone: Tone::Warn };
         };
-        match st.exe.build_status() {
+        match st.exe.report.build_status() {
             ExeBuildStatus::StockOriginal => {
                 Badge { text: "GOG v1.03 Stock".into(), tone: Tone::Ok }
             }
@@ -550,7 +550,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         let Some(st) = self.install_status() else {
             return Badge { text: "—".into(), tone: Tone::Muted };
         };
-        let r = &st.exe;
+        let r = &st.exe.report;
         match tab {
             Tab::Widescreen => {
                 let ws_c = r.applied_count(PatchId::WIDESCREEN);
@@ -609,12 +609,12 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         let (summary, can_apply_suite, can_undo) = match &self.install {
             OpenedInstall::Opened { status: Ok(st), .. } => (
                 QuickInstallSummary::Ready {
-                    exe_backup_protected: st.exe_backup.is_some(),
+                    exe_backup_protected: st.exe.has_backup(),
                     ini_backup_preserved: st.ini.has_backup(),
-                    checksum_valid: st.exe.checksum_valid,
+                    checksum_valid: st.exe.report.checksum_valid,
                 },
-                st.exe.all_widescreen_recognised(),
-                st.exe.has_removable_patches() || st.hud_status.has_suite_files(),
+                st.exe.report.all_widescreen_recognised(),
+                st.exe.report.has_removable_patches() || st.hud_status.has_suite_files(),
             ),
             OpenedInstall::Unopened(err) | OpenedInstall::Opened { status: Err(err), .. } => {
                 (QuickInstallSummary::Unavailable(err.clone()), false, false)
@@ -1072,7 +1072,7 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
     }
 
     pub fn exe_report(&self) -> Option<&ExeReport> {
-        self.install_status().map(|st| &st.exe)
+        self.install_status().map(|st| &st.exe.report)
     }
 
     fn hud_status(&self) -> &OverrideHudStatus {
@@ -1340,10 +1340,10 @@ mod tests {
             assert!(state.install_status().is_some());
             assert_eq!(state.game_dir(), game_dir);
             state.apply_suite();
-            assert!(state.install_status().unwrap().exe.total_applied() > 0);
+            assert!(state.install_status().unwrap().exe.report.total_applied() > 0);
             state.toggle_single_patch(PatchId::LargeAddressAware, true);
             state.full_undo();
-            assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+            assert_eq!(state.install_status().unwrap().exe.report.total_applied(), 0);
             return;
         }
 
@@ -1767,8 +1767,8 @@ mod tests {
 
         // Partial-only executable with no Override HUD: warning badge + Full Undo enabled.
         let st = state.install_status().expect("valid partial install");
-        assert_eq!(st.exe.state(PatchId::PazaakAlternateFirstTurn), PatchState::Partial);
-        assert_eq!(st.exe.total_applied(), 0);
+        assert_eq!(st.exe.report.state(PatchId::PazaakAlternateFirstTurn), PatchState::Partial);
+        assert_eq!(st.exe.report.total_applied(), 0);
         assert_eq!(
             state.header_badge(),
             Badge { text: "Partial Patch Detected".into(), tone: Tone::Warn }
@@ -1864,11 +1864,11 @@ mod tests {
         // Apply Suite: Widescreen (3) + Pazaak (2) + LargeAddressAware (1) = 6 patches + 2560x1440 HUD + INI.
         state.apply_suite();
         let st = state.install_status().expect("valid install after Apply Suite");
-        assert_eq!(st.exe.applied_count(PatchId::WIDESCREEN), 3);
-        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), 2);
-        assert_eq!(st.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
-        assert_eq!(st.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
-        assert_eq!(st.exe.state(PatchId::MoviesKeepScreen), PatchState::Stock);
+        assert_eq!(st.exe.report.applied_count(PatchId::WIDESCREEN), 3);
+        assert_eq!(st.exe.report.applied_count(PatchId::PAZAAK), 2);
+        assert_eq!(st.exe.report.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(st.exe.report.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        assert_eq!(st.exe.report.state(PatchId::MoviesKeepScreen), PatchState::Stock);
         assert_eq!(st.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
         assert_eq!(st.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
         assert!(!state.activity_notes().is_empty());
@@ -1887,9 +1887,9 @@ mod tests {
         assert!(!game.join("Override/mipc28x6.gui").exists());
         assert!(fs::read_to_string(&ini_path).unwrap().contains("Music Volume=42"));
         let after_undo = state.install_status().unwrap();
-        assert_eq!(after_undo.exe.total_applied(), 0);
+        assert_eq!(after_undo.exe.report.total_applied(), 0);
         assert_eq!(after_undo.hud_status, OverrideHudStatus::None);
-        assert!(after_undo.exe_backup.is_some());
+        assert!(after_undo.exe.has_backup());
         assert!(after_undo.ini.has_backup());
         assert!(state.activity_notes().iter().all(|n| n.ok));
         state.select_resolution(1920, 1080);
@@ -1908,9 +1908,9 @@ mod tests {
         state.select_resolution(1024, 768); // Built-in HUD size
         state.apply_suite();
         let after_no_pazaak = state.install_status().unwrap();
-        assert_eq!(after_no_pazaak.exe.applied_count(PatchId::WIDESCREEN), 3);
-        assert_eq!(after_no_pazaak.exe.applied_count(PatchId::PAZAAK), 0);
-        assert_eq!(after_no_pazaak.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_no_pazaak.exe.report.applied_count(PatchId::WIDESCREEN), 3);
+        assert_eq!(after_no_pazaak.exe.report.applied_count(PatchId::PAZAAK), 0);
+        assert_eq!(after_no_pazaak.exe.report.state(PatchId::LargeAddressAware), PatchState::Applied);
         assert_eq!(after_no_pazaak.hud_status, OverrideHudStatus::None);
 
         let _ = fs::remove_dir_all(&dir);
@@ -1965,8 +1965,8 @@ mod tests {
         state.select_resolution(2560, 1440);
         state.toggle_single_patch(PatchId::HudRouting, true);
         let st = state.install_status().unwrap();
-        assert_eq!(st.exe.state(PatchId::HudRouting), PatchState::Applied);
-        assert_eq!(st.exe.state(PatchId::ResolutionGate), PatchState::Stock);
+        assert_eq!(st.exe.report.state(PatchId::HudRouting), PatchState::Applied);
+        assert_eq!(st.exe.report.state(PatchId::ResolutionGate), PatchState::Stock);
         assert_eq!(st.hud_status, OverrideHudStatus::Installed { width: 2560, height: 1440 });
         assert_eq!(fs::read(game.join("swkotor.ini")).unwrap(), ini_before);
         assert!(state.activity_notes().iter().all(|n| n.ok));
@@ -1974,19 +1974,19 @@ mod tests {
         // Toggling hud-routing off restores only hud-routing and removes suite Override HUD.
         state.toggle_single_patch(PatchId::HudRouting, false);
         let st = state.install_status().unwrap();
-        assert_eq!(st.exe.state(PatchId::HudRouting), PatchState::Stock);
+        assert_eq!(st.exe.report.state(PatchId::HudRouting), PatchState::Stock);
         assert_eq!(st.hud_status, OverrideHudStatus::None);
         assert!(!game.join("Override/mipc28x6.gui").exists());
 
         // Toggling a non-HUD patch affects only that patch.
         state.toggle_single_patch(PatchId::LargeAddressAware, true);
         assert_eq!(
-            state.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+            state.install_status().unwrap().exe.report.state(PatchId::LargeAddressAware),
             PatchState::Applied
         );
-        assert_eq!(state.install_status().unwrap().exe.total_applied(), 1);
+        assert_eq!(state.install_status().unwrap().exe.report.total_applied(), 1);
         state.toggle_single_patch(PatchId::LargeAddressAware, false);
-        assert_eq!(state.install_status().unwrap().exe.total_applied(), 0);
+        assert_eq!(state.install_status().unwrap().exe.report.total_applied(), 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2497,9 +2497,9 @@ mod tests {
         // Apply Suite honors the persisted opt-ins.
         state.apply_suite();
         let st = state.install_status().unwrap();
-        assert_eq!(st.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
-        assert_eq!(st.exe.state(PatchId::MoviesKeepScreen), PatchState::Applied);
-        assert_eq!(st.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        assert_eq!(st.exe.report.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(st.exe.report.state(PatchId::MoviesKeepScreen), PatchState::Applied);
+        assert_eq!(st.exe.report.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
 
         // Disabling both clears play-with.txt and reports the empty-opt-ins note.
         state.set_stability_in_suite(PatchId::MoviesKeepScreen, false);
@@ -2544,7 +2544,7 @@ mod tests {
             );
             state.apply_suite();
             assert_eq!(
-                state.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+                state.install_status().unwrap().exe.report.state(PatchId::LargeAddressAware),
                 PatchState::Applied
             );
             state.set_stability_in_suite(PatchId::LargeAddressAware, false);
@@ -2580,7 +2580,7 @@ mod tests {
         assert!(!blocked.activity_notes()[0].ok);
         blocked.apply_suite();
         assert_eq!(
-            blocked.install_status().unwrap().exe.state(PatchId::LargeAddressAware),
+            blocked.install_status().unwrap().exe.report.state(PatchId::LargeAddressAware),
             PatchState::Stock,
             "rolled-back opt-in must not be applied by Apply Suite"
         );
@@ -2619,8 +2619,8 @@ mod tests {
 
         existing.apply_suite();
         let after_apply = existing.install_status().unwrap();
-        assert_eq!(after_apply.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
-        assert_eq!(after_apply.exe.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
+        assert_eq!(after_apply.exe.report.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_apply.exe.report.state(PatchId::ReleaseHeldKeys), PatchState::Stock);
         existing.full_undo();
 
         // Case C: Ephemeral mode succeeds in memory and writes zero files to APPDATA or CWD.
@@ -3383,8 +3383,8 @@ mod tests {
         assert!(applied_view.override_hud.conflict_banner.is_none());
         // apply_widescreen touches ONLY Widescreen patches (leaves Pazaak and Stability at Stock).
         let st = state.install_status().unwrap();
-        assert_eq!(st.exe.applied_count(PatchId::PAZAAK), 0);
-        assert_eq!(st.exe.applied_count(PatchId::STABILITY), 0);
+        assert_eq!(st.exe.report.applied_count(PatchId::PAZAAK), 0);
+        assert_eq!(st.exe.report.applied_count(PatchId::STABILITY), 0);
         assert_eq!(st.ini.screen().map(|s| (s.width, s.height)), Some((2560, 1440)));
         assert!(state.activity_notes().iter().all(|n| n.ok));
 
@@ -3467,9 +3467,9 @@ mod tests {
 
         state.restore_widescreen_only();
         let after_restore = state.install_status().unwrap();
-        assert_eq!(after_restore.exe.applied_count(PatchId::WIDESCREEN), 0);
-        assert_eq!(after_restore.exe.applied_count(PatchId::PAZAAK), 2);
-        assert_eq!(after_restore.exe.state(PatchId::LargeAddressAware), PatchState::Applied);
+        assert_eq!(after_restore.exe.report.applied_count(PatchId::WIDESCREEN), 0);
+        assert_eq!(after_restore.exe.report.applied_count(PatchId::PAZAAK), 2);
+        assert_eq!(after_restore.exe.report.state(PatchId::LargeAddressAware), PatchState::Applied);
         assert_eq!(after_restore.hud_status, OverrideHudStatus::None);
         assert!(!clean_game.join("Override/mipc28x6.gui").exists());
         assert_eq!(fs::read(clean_game.join("swkotor.ini")).unwrap(), ini_before_restore);
@@ -3553,7 +3553,7 @@ mod tests {
         assert_eq!(applied.applied_tone, Tone::Ok);
         assert!(applied.legacy_reseed_banner.is_none());
         assert_eq!(applied.apply_label, "Apply All Pazaak Fixes");
-        assert_eq!(state.install_status().unwrap().exe.applied_count(PatchId::WIDESCREEN), 0);
+        assert_eq!(state.install_status().unwrap().exe.report.applied_count(PatchId::WIDESCREEN), 0);
         assert_eq!(
             state.activity_notes(),
             &[Note {
@@ -3576,7 +3576,7 @@ mod tests {
         assert_eq!(restored.applied_count, 0);
         assert_eq!(restored.applied_tone, Tone::Muted);
         assert_eq!(
-            state.install_status().unwrap().exe.state(PatchId::ResolutionGate),
+            state.install_status().unwrap().exe.report.state(PatchId::ResolutionGate),
             PatchState::Applied
         );
         assert_eq!(
@@ -3633,7 +3633,7 @@ mod tests {
 
         state.toggle_single_patch(PatchId::ReleaseHeldKeys, true);
         assert_eq!(
-            state.install_status().unwrap().exe.state(PatchId::ReleaseHeldKeys),
+            state.install_status().unwrap().exe.report.state(PatchId::ReleaseHeldKeys),
             PatchState::Applied,
             "upgrading legacy reseed-shuffle must free 0x73cf00 for ReleaseHeldKeys"
         );
