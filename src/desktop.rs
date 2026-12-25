@@ -9,7 +9,10 @@ pub use crate::display::RefreshSafety;
 use crate::display::{self, DisplaySelection};
 use crate::hud::{self, OverrideHudStatus};
 use crate::ini::IniCommit;
-use crate::install::{ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome};
+use crate::install::{
+    ApplyOutcome, ApplyRequest, GameInstall, HudOutcome, InstallStatus, RestoreOutcome,
+    WriteProbeError,
+};
 use crate::nvidia::{DrsBackend, NvapiAdapter, NvidiaProfile, NvidiaStatus, UndoState};
 use crate::patch::{ExeBuildStatus, ExeReport, PatchId, PatchState};
 use crate::prefs::UserPrefs;
@@ -852,6 +855,14 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
         self.refresh_nvidia();
     }
 
+    pub fn open_keyboard_settings(&mut self) {
+        let res = self
+            .host
+            .open_keyboard_settings()
+            .map(|()| "Opened Windows Keyboard Settings.".to_string());
+        self.set_single_result(res);
+    }
+
     pub fn enable_hud_in_screenshots(&mut self) {
         let Some(inst) = self.ready_install().cloned() else {
             self.set_single_result(Err(NO_INSTALL_ERROR.into()));
@@ -870,23 +881,13 @@ impl<H: HostEnv, B: DrsBackend> DesktopState<H, B> {
             self.set_single_result(Err(NO_INSTALL_ERROR.into()));
             return;
         };
-        let res = diagnose::folder_writable(inst.root())
-            .map(|()| "Game Installation is writable — TGA screenshot saves are allowed.".to_string())
-            .map_err(|e| {
-                format!("Cannot write files in Game Installation ({e}); check Windows Controlled Folder Access.")
-            });
+        let res = format_write_probe_result(inst.check_writable());
         self.set_single_result(res);
     }
 
     pub fn inspect_crashes(&mut self) {
         let history = self.prefs.patch_history();
         self.crash_reports = Some(diagnose::inspect_crashes(5, history.as_ref(), &self.host));
-    }
-
-    /// Replaces the activity banner with the outcome of an external OS shell action (e.g.
-    /// launching Windows Keyboard Settings from the thin `ui` shell).
-    pub fn record_external_result(&mut self, res: Result<String, String>) {
-        self.set_single_result(res);
     }
 
     fn set_single_result(&mut self, res: Result<String, String>) {
@@ -1214,6 +1215,19 @@ fn override_hud_display(status: &OverrideHudStatus) -> OverrideHudDisplay {
                 )),
             }
         }
+    }
+}
+
+fn format_write_probe_result(res: Result<(), WriteProbeError>) -> Result<String, String> {
+    match res {
+        Ok(()) => Ok("Game Installation is writable — TGA screenshot saves are allowed.".to_string()),
+        Err(WriteProbeError::Write(err)) => Err(format!(
+            "Cannot write files in Game Installation ({err}); check Windows Controlled Folder Access."
+        )),
+        Err(WriteProbeError::Cleanup { path, reason }) => Err(format!(
+            "Game Installation accepted a write probe, but could not delete temporary file {} ({reason}); remove it manually and check folder permissions.",
+            path.display()
+        )),
     }
 }
 
@@ -3091,9 +3105,15 @@ mod tests {
                 .any(|item| !item.ok && item.text.contains("Could not read swkotor.ini"))
         );
 
-        // 4. test_install_write_access probes a writable Game Installation cleanly with no leftover files.
+        // 4. test_install_write_access probes a writable Game Installation cleanly with no leftover
+        //    files, preserving any pre-existing kotor-suite-write-test.tmp and not creating Override/.
+        let pre_existing_probe = game.join("kotor-suite-write-test.tmp");
+        fs::write(&pre_existing_probe, b"keep-player-tmp").unwrap();
+        assert!(!game.join("Override").exists());
         let entries_before = fs::read_dir(&game).unwrap().count();
+        let scans_before_probe = state.host().process_names_call_count();
         state.test_install_write_access();
+        assert_eq!(state.host().process_names_call_count(), scans_before_probe);
         assert_eq!(
             state.activity_notes(),
             &[Note {
@@ -3102,28 +3122,92 @@ mod tests {
             }]
         );
         assert_eq!(fs::read_dir(&game).unwrap().count(), entries_before);
+        assert_eq!(fs::read(&pre_existing_probe).unwrap(), b"keep-player-tmp");
+        assert!(!game.join("Override").exists());
 
-        // 5. test_install_write_access surfaces Controlled Folder Access guidance on write failure.
+        // 5. test_install_write_access surfaces Controlled Folder Access guidance on write failure
+        //    without tearing down the open Game Installation state or rescanning host processes.
         fs::remove_dir_all(&game).unwrap();
         state.test_install_write_access();
+        assert_eq!(state.host().process_names_call_count(), scans_before_probe);
         assert_eq!(state.activity_notes().len(), 1);
         assert!(!state.activity_notes()[0].ok);
         assert!(state.activity_notes()[0].text.contains("Cannot write files in Game Installation"));
         assert!(state.activity_notes()[0].text.contains("Controlled Folder Access"));
+        assert!(state.diagnostics_view().can_run_install_checks);
+        assert_eq!(state.diagnostics_view().exe.unwrap().sha256, original_sha);
 
-        // 6. record_external_result replaces prior notes for Ok and Err, and dismiss_notes clears them.
-        state.record_external_result(Ok("Opened Windows Keyboard Settings.".into()));
+        // 5b. WriteProbeError::Cleanup formats a distinct banner naming the stranded temporary file.
+        let stranded = PathBuf::from(r"E:\Games\KotOR\.kotor-suite-write-test.42.0.tmp");
+        assert_eq!(
+            format_write_probe_result(Err(WriteProbeError::Cleanup {
+                path: stranded.clone(),
+                reason: "access denied".into(),
+            })),
+            Err(format!(
+                "Game Installation accepted a write probe, but could not delete temporary file {} (access denied); remove it manually and check folder permissions.",
+                stranded.display()
+            ))
+        );
+
+        // 6. open_keyboard_settings routes through HostEnv for Ok and Err without rescanning
+        //    processes (both with and without an open Game Installation), replaces prior notes,
+        //    and dismiss_notes clears them.
+        let scans_before_kb = state.host().process_names_call_count();
+        assert_eq!(state.host().open_keyboard_settings_call_count(), 0);
+        state.open_keyboard_settings();
+        assert_eq!(state.host().open_keyboard_settings_call_count(), 1);
+        assert_eq!(state.host().process_names_call_count(), scans_before_kb);
         assert_eq!(
             state.activity_notes(),
             &[Note { ok: true, text: "Opened Windows Keyboard Settings.".into() }]
         );
-        state.record_external_result(Err("Couldn't open Windows Settings: blocked".into()));
+
+        state.host_mut().open_keyboard_settings_result =
+            Err("Couldn't open Windows Settings: blocked".into());
+        state.open_keyboard_settings();
+        assert_eq!(state.host().open_keyboard_settings_call_count(), 2);
+        assert_eq!(state.host().process_names_call_count(), scans_before_kb);
         assert_eq!(
             state.activity_notes(),
             &[Note { ok: false, text: "Couldn't open Windows Settings: blocked".into() }]
         );
         state.dismiss_notes();
         assert!(state.activity_notes().is_empty());
+
+        // 7. open_keyboard_settings also works with no Game Installation selected and triggers
+        //    zero extra host process scans.
+        let mut unopened = DesktopState::with_env(
+            DesktopStartup {
+                detected_dirs: Vec::new(),
+                display: standard_display(),
+                initial_game: None,
+                initial_tab: Some(Tab::Diagnostics),
+            },
+            UserPrefs::ephemeral(),
+            MockHost::default(),
+            test_drs(),
+        );
+        let unopened_scans = unopened.host().process_names_call_count();
+        unopened.open_keyboard_settings();
+        assert_eq!(unopened.host().open_keyboard_settings_call_count(), 1);
+        assert_eq!(unopened.host().process_names_call_count(), unopened_scans);
+        assert_eq!(
+            unopened.activity_notes(),
+            &[Note { ok: true, text: "Opened Windows Keyboard Settings.".into() }]
+        );
+        unopened.host_mut().open_keyboard_settings_result =
+            Err("Windows Keyboard Settings is only available on Windows.".into());
+        unopened.open_keyboard_settings();
+        assert_eq!(unopened.host().open_keyboard_settings_call_count(), 2);
+        assert_eq!(unopened.host().process_names_call_count(), unopened_scans);
+        assert_eq!(
+            unopened.activity_notes(),
+            &[Note {
+                ok: false,
+                text: "Windows Keyboard Settings is only available on Windows.".into(),
+            }]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

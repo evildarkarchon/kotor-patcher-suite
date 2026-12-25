@@ -1,10 +1,9 @@
-//! Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
+//! Thin Unified Binary Patch Inspector, Input Checks, and Screenshot/Crash Diagnostics view.
 //!
-//! Renders solely from [`DesktopState::diagnostics_view`] and invokes explicit commands after
-//! read borrows end, keeping only the OS shell launch to Windows Keyboard Settings here.
+//! Renders solely from [`DesktopState::diagnostics_view`] and dispatches explicit commands after
+//! read borrows end.
 
 use crate::desktop::DesktopState;
-use crate::diagnose;
 use crate::patch::PatchId;
 use crate::ui::theme;
 use eframe::egui::{self, RichText};
@@ -25,11 +24,7 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     match action {
         Action::TogglePatch(id, on) => state.toggle_single_patch(id, on),
         Action::RefreshDiagnostics => state.refresh_diagnostics(),
-        Action::OpenKeyboardSettings => {
-            let res = diagnose::open_keyboard_settings()
-                .map(|()| "Opened Windows Keyboard Settings.".to_string());
-            state.record_external_result(res);
-        }
+        Action::OpenKeyboardSettings => state.open_keyboard_settings(),
         Action::EnableHudInScreenshots => state.enable_hud_in_screenshots(),
         Action::TestWriteAccess => state.test_install_write_access(),
         Action::InspectCrashes => state.inspect_crashes(),
