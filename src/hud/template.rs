@@ -432,7 +432,7 @@ impl<'a> Gff<'a> {
         Ok(out)
     }
 
-    fn controls(&self) -> Result<(Option<Extent>, Vec<(String, Extent)>), String> {
+    fn controls(&self) -> Result<GffControls, String> {
         let root = self.extent(0)?;
         let mut visited = vec![false; self.struct_count];
         visited[0] = true;
@@ -452,8 +452,15 @@ impl<'a> Gff<'a> {
             }
             stack.extend(self.children(si)?);
         }
-        Ok((root, out))
+        Ok(GffControls { root, controls: out })
     }
+}
+
+type NamedExtent = (String, Extent);
+
+struct GffControls {
+    root: Option<Extent>,
+    controls: Vec<NamedExtent>,
 }
 
 fn check_gff_span(total: usize, off: usize, count: usize, elem_size: usize) -> Result<(), String> {
@@ -478,8 +485,8 @@ fn quantise(delta: i64, extra: i64) -> f32 {
 }
 
 fn measure_anchors(
-    base: &[(String, Extent)],
-    wide: &[(String, Extent)],
+    base: &[NamedExtent],
+    wide: &[NamedExtent],
     extra: (i64, i64),
 ) -> HashMap<String, Anchor> {
     let wide: HashMap<&str, &Extent> = wide.iter().map(|(t, e)| (t.as_str(), e)).collect();
@@ -559,7 +566,7 @@ fn classify_preview_control(tag: &str) -> Option<ControlKind> {
     }
 }
 
-fn to_preview_controls(ctrls: &[(String, Extent)]) -> Vec<PreviewControl> {
+fn to_preview_controls(ctrls: &[NamedExtent]) -> Vec<PreviewControl> {
     ctrls
         .iter()
         .filter_map(|(tag, ext)| {
@@ -618,8 +625,8 @@ impl HudTemplate {
     ) -> Result<Self, String> {
         let base_gff = Gff::new(base)?;
         let wide_gff = Gff::new(wide)?;
-        let (base_root, base_ctrls) = base_gff.controls()?;
-        let (wide_root, wide_ctrls) = wide_gff.controls()?;
+        let GffControls { root: base_root, controls: base_ctrls } = base_gff.controls()?;
+        let GffControls { root: wide_root, controls: wide_ctrls } = wide_gff.controls()?;
         let base_root = base_root.ok_or("The 800x600 HUD has no size.")?;
         let wide_root = wide_root.ok_or("The 1600x1200 HUD has no size.")?;
         let base_size = (base_root.rect[2], base_root.rect[3]);
@@ -655,7 +662,7 @@ impl HudTemplate {
         builtin_previews.insert((wide_size.0 as u32, wide_size.1 as u32), wide_preview_controls);
         for &(size, bytes) in builtins {
             let gff = Gff::new(bytes)?;
-            let (root, ctrls) = gff.controls()?;
+            let GffControls { root, controls: ctrls } = gff.controls()?;
             if root.is_none() {
                 return Err("A built-in HUD layout has no size.".into());
             }
@@ -776,11 +783,16 @@ pub(super) mod tests {
     use super::*;
     use crate::hud::tests::temp_hud_dir;
 
+    type TypedBifResource<'a> = (&'a str, u16, &'a [u8]);
+    type TypedBifSpec<'a> = (&'a str, &'a [TypedBifResource<'a>]);
+    type GuiBifResource<'a> = (&'a str, &'a [u8]);
+    type GuiBifSpec<'a> = (&'a str, &'a [GuiBifResource<'a>]);
+
     /// Writes a synthetic `chitin.key` and one or more `.bif` archives containing GUI resources.
     /// Each entry in `bifs` is `(relative_bif_path, &[(resref, res_type, payload)])`.
     fn write_key_and_bifs_typed(
         install_dir: &Path,
-        bifs: &[(&str, &[(&str, u16, &[u8])])],
+        bifs: &[TypedBifSpec<'_>],
     ) {
         let mut bif_sizes: Vec<u32> = Vec::with_capacity(bifs.len());
         let mut key_entries: Vec<(&str, u16, u32)> = Vec::new();
@@ -858,15 +870,15 @@ pub(super) mod tests {
     }
 
     /// Writes a synthetic `chitin.key` and `.bif` archives containing GUI resources (`RESTYPE_GUI`).
-    fn write_key_and_bifs(install_dir: &Path, bifs: &[(&str, &[(&str, &[u8])])]) {
-        let typed_owned: Vec<(&str, Vec<(&str, u16, &[u8])>)> = bifs
+    fn write_key_and_bifs(install_dir: &Path, bifs: &[GuiBifSpec<'_>]) {
+        let typed_owned: Vec<(&str, Vec<TypedBifResource<'_>>)> = bifs
             .iter()
             .map(|&(path, entries)| {
                 let v = entries.iter().map(|&(r, b)| (r, RESTYPE_GUI, b)).collect();
                 (path, v)
             })
             .collect();
-        let typed_refs: Vec<(&str, &[(&str, u16, &[u8])])> =
+        let typed_refs: Vec<TypedBifSpec<'_>> =
             typed_owned.iter().map(|(p, v)| (*p, v.as_slice())).collect();
         write_key_and_bifs_typed(install_dir, &typed_refs);
     }

@@ -97,7 +97,7 @@ fn group(raw: Vec<(u32, u32, u32)>) -> Vec<Mode> {
     for m in &mut modes {
         m.refresh_rates.sort_unstable_by(|a, b| b.cmp(a));
     }
-    modes.sort_by(|a, b| (b.width * b.height, b.width).cmp(&(a.width * a.height, a.width)));
+    modes.sort_by_key(|m| std::cmp::Reverse((m.width * m.height, m.width)));
     modes
 }
 
