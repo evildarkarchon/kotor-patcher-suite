@@ -5,7 +5,7 @@
 //! pre-flight validation, `hud-routing` ↔ Override HUD synchronization, Full Undo, and
 //! history recording have a single home.
 
-use crate::atomic_fs::{self, ProbeWriteError};
+use crate::atomic_fs;
 use crate::display::ScreenSettings;
 use crate::hud::{HudCommit, HudPlan, HudPreview, HudTemplate, OverrideHudStatus, OverrideStore};
 use crate::ini::{GameIni, IniCommit, IniEdit, IniSnapshot};
@@ -160,7 +160,7 @@ impl fmt::Display for WriteProbeError {
         match self {
             Self::Write(reason) => f.write_str(reason),
             Self::Cleanup { path, reason } => {
-                write!(f, "could not delete temporary file {} ({reason})", path.display())
+                write!(f, "could not delete temporary file {}: {reason}", path.display())
             }
         }
     }
@@ -382,8 +382,10 @@ impl GameInstall {
     /// `Override/`.
     pub fn check_writable(&self) -> Result<(), WriteProbeError> {
         atomic_fs::probe_writable(&self.root).map_err(|err| match err {
-            ProbeWriteError::Write(source) => WriteProbeError::Write(source.to_string()),
-            ProbeWriteError::Cleanup { path, source } => WriteProbeError::Cleanup {
+            atomic_fs::ProbeWriteError::Write(source) => {
+                WriteProbeError::Write(source.to_string())
+            }
+            atomic_fs::ProbeWriteError::Cleanup { path, source } => WriteProbeError::Cleanup {
                 path,
                 reason: source.to_string(),
             },
@@ -1254,14 +1256,16 @@ mod tests {
         );
         assert_eq!(fs::read(&dir).unwrap(), b"not-a-directory");
 
-        // 4. Cleanup variant Display surfaces both the stranded temp file path and reason.
+        // 4. Cleanup variant Display aligns with atomic_fs::ProbeWriteError punctuation and
+        //    surfaces both the stranded temp file path and reason.
         let cleanup_err = WriteProbeError::Cleanup {
             path: PathBuf::from("C:/KotOR/.kotor-suite-write-test.1.0.tmp"),
             reason: "sharing violation".into(),
         };
-        let cleanup_display = cleanup_err.to_string();
-        assert!(cleanup_display.contains(".kotor-suite-write-test.1.0.tmp"));
-        assert!(cleanup_display.contains("sharing violation"));
+        assert_eq!(
+            cleanup_err.to_string(),
+            "could not delete temporary file C:/KotOR/.kotor-suite-write-test.1.0.tmp: sharing violation"
+        );
 
         let _ = fs::remove_file(&dir);
     }

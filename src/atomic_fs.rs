@@ -745,13 +745,12 @@ mod tests {
             ProbeWriteError::Cleanup { path, source } => {
                 assert_eq!(path, expected_tmp);
                 assert_eq!(source.kind(), io_kind);
-                assert!(
-                    display.contains(&expected_tmp.to_string_lossy().into_owned()),
-                    "Display should include leftover temp path: {display}"
-                );
-                assert!(
-                    display.contains(&io_msg),
-                    "Display should include underlying IO error: {display}"
+                assert_eq!(
+                    display,
+                    format!(
+                        "could not delete temporary file {}: {io_msg}",
+                        expected_tmp.display()
+                    )
                 );
             }
             ProbeWriteError::Write(other) => {
