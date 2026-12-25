@@ -176,40 +176,46 @@ fn draw_turn_order_diagram(ui: &mut egui::Ui) {
     let col_gap = 10.0;
     let col_w = ((width - label_w - pad * 2.0 - col_gap * (cols as f32 - 1.0)) / cols as f32).max(80.0);
 
-    let rows: [(&str, Color32, [(&str, bool); 4]); 2] = [
-        (
-            "Stock KotOR",
-            theme::WARN,
-            [
+    struct TurnOrderRow {
+        title: &'static str,
+        title_col: Color32,
+        sets: [(&'static str, bool); 4],
+    }
+
+    let rows = [
+        TurnOrderRow {
+            title: "Stock KotOR",
+            title_col: theme::WARN,
+            sets: [
                 ("Set 1: You → AI", false),
                 ("Set 2: You → AI", false),
                 ("Set 3: You → AI", false),
                 ("Set 4: You → AI", false),
             ],
-        ),
-        (
-            "Patched (Fair)",
-            theme::OK,
-            [
+        },
+        TurnOrderRow {
+            title: "Patched (Fair)",
+            title_col: theme::OK,
+            sets: [
                 ("Set 1: You → AI", false),
                 ("Set 2: AI → You", true),
                 ("Set 3: You → AI", false),
                 ("Set 4: AI → You", true),
             ],
-        ),
+        },
     ];
 
-    for (r_idx, (title, title_col, sets)) in rows.iter().enumerate() {
+    for (r_idx, row) in rows.iter().enumerate() {
         let y0 = rect.min.y + pad + r_idx as f32 * (row_h + pad);
         p.text(
             Pos2::new(rect.min.x + pad, y0 + row_h * 0.5),
             egui::Align2::LEFT_CENTER,
-            *title,
+            row.title,
             egui::FontId::proportional(13.0),
-            *title_col,
+            row.title_col,
         );
 
-        for (c_idx, (text, player_second)) in sets.iter().enumerate() {
+        for (c_idx, (text, player_second)) in row.sets.iter().enumerate() {
             let x0 = rect.min.x + label_w + c_idx as f32 * (col_w + col_gap);
             let box_rect = Rect::from_min_size(Pos2::new(x0, y0 + 4.0), Vec2::new(col_w, row_h - 8.0));
             let col = if *player_second { theme::OK } else if r_idx == 0 { theme::WARN } else { theme::CYAN };

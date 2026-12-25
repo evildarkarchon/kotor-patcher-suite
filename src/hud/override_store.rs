@@ -154,10 +154,10 @@ impl OverrideStore {
         }
         let entries = fs::read_dir(&self.override_dir).ok()?;
         for entry in entries.flatten() {
-            if let Some(fname) = entry.file_name().to_str() {
-                if fname.eq_ignore_ascii_case(name) {
-                    return Some(entry.path());
-                }
+            if let Some(fname) = entry.file_name().to_str()
+                && fname.eq_ignore_ascii_case(name)
+            {
+                return Some(entry.path());
             }
         }
         None
@@ -243,15 +243,15 @@ impl OverrideStore {
             }
         }
         for &managed in &OVERRIDE_GUI_FILENAMES {
-            if !m.files.iter().any(|f| f.name.eq_ignore_ascii_case(managed)) {
-                if let Some(path) = self.resolve_existing_file(managed) {
-                    let is_prev_ours = matches!(
-                        sha256_file(&path),
-                        Ok(ref hash) if m.matches_prev_hash(managed, hash)
-                    );
-                    if !is_prev_ours {
-                        conflicts.push(managed.to_string());
-                    }
+            if !m.files.iter().any(|f| f.name.eq_ignore_ascii_case(managed))
+                && let Some(path) = self.resolve_existing_file(managed)
+            {
+                let is_prev_ours = matches!(
+                    sha256_file(&path),
+                    Ok(ref hash) if m.matches_prev_hash(managed, hash)
+                );
+                if !is_prev_ours {
+                    conflicts.push(managed.to_string());
                 }
             }
         }
@@ -436,11 +436,11 @@ impl OverrideStore {
             MarkerState::Legacy(m) => {
                 let mut removed_any = false;
                 for name in &m.files {
-                    if let Some(path) = self.resolve_existing_file(name) {
-                        if path.is_file() {
-                            fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
-                            removed_any = true;
-                        }
+                    if let Some(path) = self.resolve_existing_file(name)
+                        && path.is_file()
+                    {
+                        fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
+                        removed_any = true;
                     }
                 }
                 removed_any |= self.remove_marker_file()?;
@@ -455,11 +455,11 @@ impl OverrideStore {
                 }
                 let mut removed_any = false;
                 for name in &names {
-                    if let Some(path) = self.resolve_existing_file(name) {
-                        if matches!(sha256_file(&path), Ok(ref hash) if m.matches_any_hash(name, hash)) {
-                            fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
-                            removed_any = true;
-                        }
+                    if let Some(path) = self.resolve_existing_file(name)
+                        && matches!(sha256_file(&path), Ok(ref hash) if m.matches_any_hash(name, hash))
+                    {
+                        fs::remove_file(&path).map_err(|e| format!("Couldn't remove {name}: {e}"))?;
+                        removed_any = true;
                     }
                 }
                 removed_any |= self.remove_marker_file()?;
@@ -589,8 +589,8 @@ fn parse_legacy_marker(text: &str) -> MarkerState {
 fn parse_resolution_token_in_line(line: &str) -> Option<(u32, u32)> {
     for raw in line.split_whitespace() {
         let token = raw
-            .trim_start_matches(|c: char| matches!(c, '(' | '['))
-            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | ')' | ']'));
+            .trim_start_matches(['(', '['])
+            .trim_end_matches(['.', ',', ';', ':', ')', ']']);
         let sep = if token.contains('×') {
             '×'
         } else if token.contains('X') {
@@ -937,7 +937,7 @@ mod tests {
         let dir = temp_hud_dir("override-corrupt-binary");
         let ov = dir.join("Override");
         fs::create_dir_all(&ov).unwrap();
-        fs::write(ov.join("kotor-widescreen-files.txt"), &[0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        fs::write(ov.join("kotor-widescreen-files.txt"), [0xFF, 0xFE, 0x00, 0x80]).unwrap();
         fs::write(ov.join("tooltip6X4.gui"), b"FOREIGN_TIP").unwrap();
         let store = OverrideStore::new(&dir);
         assert_eq!(
