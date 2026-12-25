@@ -3832,6 +3832,24 @@ mod tests {
             state.hud_preview().is_none(),
             "corrupt swkotor.exe must not render a HUD preview even when GUI archives exist"
         );
+        {
+            let ws = state.widescreen_view();
+            assert_eq!(ws.patches, None);
+            assert!(!ws.can_apply);
+            assert!(!ws.can_restore);
+        }
+        {
+            let pz = state.pazaak_view();
+            assert_eq!(pz.patches, None);
+            assert!(!pz.can_apply);
+            assert!(!pz.can_restore);
+        }
+        assert_eq!(state.stability_view().patches, None);
+        {
+            let dv = state.diagnostics_view();
+            assert_eq!(dv.exe, None);
+            assert!(!dv.can_run_install_checks);
+        }
 
         let expected_err = [Note {
             ok: false,

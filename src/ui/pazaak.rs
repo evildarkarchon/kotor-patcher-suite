@@ -10,7 +10,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Stroke, St
 
 enum Action {
     TogglePatch(PatchId, bool),
-    ApplyPazaakAll(bool),
+    ApplyPazaakAll,
+    RestorePazaakOnly,
 }
 
 pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
@@ -19,7 +20,8 @@ pub fn show(state: &mut DesktopState, ui: &mut egui::Ui) {
     };
     match action {
         Action::TogglePatch(id, on) => state.toggle_single_patch(id, on),
-        Action::ApplyPazaakAll(enable) => state.apply_pazaak_all(enable),
+        Action::ApplyPazaakAll => state.apply_pazaak_all(true),
+        Action::RestorePazaakOnly => state.apply_pazaak_all(false),
     }
     ui.ctx().request_repaint();
 }
@@ -104,10 +106,10 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.add_enabled(view.can_apply, theme::primary_button(view.apply_label, 210.0)).clicked() {
-                action = Some(Action::ApplyPazaakAll(true));
+                action = Some(Action::ApplyPazaakAll);
             }
             if ui.add_enabled(view.can_restore, theme::secondary_button("Restore Pazaak Only", 175.0)).clicked() {
-                action = Some(Action::ApplyPazaakAll(false));
+                action = Some(Action::RestorePazaakOnly);
             }
         });
     });

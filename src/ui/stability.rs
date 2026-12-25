@@ -1,4 +1,4 @@
-//! Thin Stability, **NVIDIA Driver Profile**, and Experimental Executable Fixes view.
+//! Thin Stability, **NVIDIA Driver Profile**, and Experimental Executable **Patch**es view.
 //!
 //! Renders solely from [`DesktopState::stability_view`] and dispatches explicit commands after
 //! read borrows end.
@@ -83,31 +83,22 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let mut apply_resp = ui.add_enabled(
+                    if action_button(
+                        ui,
                         nv.controls.can_apply,
                         theme::primary_button("Apply Old-Game-Safe NVIDIA Settings", 250.0),
-                    );
-                    if let Some(tip) = nv.controls.apply_hover {
-                        apply_resp = apply_resp.on_hover_text(tip);
-                    }
-                    if let Some(tip) = &nv.controls.apply_disabled_hover {
-                        apply_resp = apply_resp.on_disabled_hover_text(tip);
-                    }
-                    if apply_resp.clicked() {
+                        nv.controls.apply_hover,
+                        nv.controls.apply_disabled_hover.as_deref(),
+                    ) {
                         action = Some(Action::ApplyNvidia);
                     }
-
-                    let mut restore_resp = ui.add_enabled(
+                    if action_button(
+                        ui,
                         nv.controls.can_restore,
                         theme::secondary_button("Restore Previous Settings", 190.0),
-                    );
-                    if let Some(tip) = nv.controls.restore_hover {
-                        restore_resp = restore_resp.on_hover_text(tip);
-                    }
-                    if let Some(tip) = &nv.controls.restore_disabled_hover {
-                        restore_resp = restore_resp.on_disabled_hover_text(tip);
-                    }
-                    if restore_resp.clicked() {
+                        nv.controls.restore_hover,
+                        nv.controls.restore_disabled_hover.as_deref(),
+                    ) {
                         action = Some(Action::RestoreNvidia);
                     }
                 });
@@ -173,4 +164,21 @@ fn render(state: &DesktopState, ui: &mut egui::Ui) -> Option<Action> {
     });
 
     action
+}
+
+fn action_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'_>,
+    hover: Option<&str>,
+    disabled_hover: Option<&str>,
+) -> bool {
+    let mut resp = ui.add_enabled(enabled, button);
+    if let Some(tip) = hover {
+        resp = resp.on_hover_text(tip);
+    }
+    if let Some(tip) = disabled_hover {
+        resp = resp.on_disabled_hover_text(tip);
+    }
+    resp.clicked()
 }
